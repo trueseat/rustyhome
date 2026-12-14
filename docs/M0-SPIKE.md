@@ -39,12 +39,12 @@ targetSdk 36, Samsung keyboard, rotation/split-screen checks.
 
 ## CI status
 
-Pending: the `gh` token on the build machine lacks the `workflow`
-scope, so `.github/workflows/android.yml` could not be pushed yet
-(commit exists locally; a device-flow scope refresh code expired
-unused). Everything else is on `main`. Once the workflow lands,
-this section gets the run URL, conclusion, and APK size; the
-artifact is `rustyhome-m0-debug-apk` on the run page.
+Green (2026-12-14): workflow pushed after the `gh` token gained the
+`workflow` scope (`589a6cf`, plus two CI fixes: explicit SDK
+packages `33cef14`, vendored Java sourceDir path `82ad9e2`).
+Run https://github.com/trueseat/rustyhome/actions/runs/49401030768
+succeeded; artifact `rustyhome-m0-debug-apk`, `app-debug.apk`
+13,569,803 bytes, privacy gates passed.
 
 Local build verified instead (2026-12-14, Rust 1.100.1, NDK r27,
 JDK 21, SDK 35): cargo-ndk release build green; `librustyhome.so`
@@ -59,7 +59,7 @@ the Gradle/AGP path is verified only once CI runs.
 
 ## Install on your phone
 
-Option A — CI artifact (once CI is green):
+Option A — CI artifact:
 1. Open the Actions run → artifact `rustyhome-m0-debug-apk` → unzip.
 2. `adb install -r app-debug.apk` (or copy to phone and tap; allow
    install from that source).
