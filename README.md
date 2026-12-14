@@ -56,8 +56,9 @@ with none of the baggage:
 ## Status
 
 Research and planning done 2026-12-14: see
-[docs/RESEARCH.md](docs/RESEARCH.md) (GPUI-on-Android state, gpui-mobile
-trust audit, alternatives, launcher APIs/policy, performance, privacy)
-and [docs/PLAN.md](docs/PLAN.md) (decisions, open questions, milestones
-M0 spike → M3 release). No app code yet. First milestone M0 is a
-measured spike with kill criteria before any feature work.
+[docs/RESEARCH.md](docs/RESEARCH.md) and [docs/PLAN.md](docs/PLAN.md).
+Owner decision 2026-12-14: GPUI is a hard requirement — M0 spikes the
+GPUI track only (vendored/pinned gpui-mobile, stripped, behind our
+platform crate). M0 spike code is in `crates/`, `android/`, `vendor/`;
+see [docs/M0-SPIKE.md](docs/M0-SPIKE.md) for build/install/measurement
+instructions. Not a usable launcher yet.

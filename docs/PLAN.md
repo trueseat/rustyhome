@@ -10,7 +10,13 @@ features, no telemetry/reporting/ads/internet/log scraping (no
 
 ## Decisions (recommended defaults; owner rules by exception)
 
-### D1. UI path — two-track spike, then decide (the big one)
+### D1. UI path — RESOLVED 2026-12-14: GPUI is a hard requirement
+
+Owner decision (2026-12-14): GPUI is a hard requirement. M0 spikes the
+GPUI track only; the Compose track below is not built. GPUI risks
+(IME/TalkBack/insets maturity, widget overlay sync, pre-1.0 churn,
+APK size) are accepted explicitly. Kill criteria still apply as
+measurements to report honestly, not as an automatic track switch.
 
 - **Option GPUI:** vendored/pinned gpui-mobile (itsbalamurali main,
   Apache-2.0 election) on official `gpui =0.3.0` (PR #107 or its merge
@@ -87,8 +93,8 @@ opt-in for frequency ranking. Local bounded logs, user-export only.
 
 ## Open questions for owner
 
-1. Is GPUI a hard requirement, or is "super fast/efficient" the
-   requirement and GPUI the current best guess? (Decides D1 shape.)
+1. ~~Is GPUI a hard requirement?~~ Resolved 2026-12-14: yes, GPUI
+   track only (D1).
 2. Widgets in v1, or can v1 ship without and add in v1.1? (Widgets
    are the strongest argument against canvas UI.)
 3. TalkBack/accessibility: release-blocking or best-effort v1?
