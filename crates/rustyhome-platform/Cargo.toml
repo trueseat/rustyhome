@@ -1,0 +1,16 @@
+[package]
+name = "rustyhome-platform"
+version = "0.0.1"
+edition = "2021"
+publish = false
+description = "Only crate naming gpui-mobile / JNI types (exit-strategy boundary, PLAN D2)"
+
+[dependencies]
+gpui.workspace = true
+log.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+gpui-mobile = { path = "../../vendor/gpui-mobile", default-features = false }
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+android_logger = "0.15"
+jni = "0.22"
