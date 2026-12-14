@@ -1,0 +1,85 @@
+name: Android
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Privacy gates (manifest allow-list, telemetry grep)
+        run: |
+          set -e
+          if grep -q 'uses-permission' android/app/src/main/AndroidManifest.xml; then
+            echo "FAIL: manifest declares a permission (allow-list is empty)"
+            grep 'uses-permission' android/app/src/main/AndroidManifest.xml
+            exit 1
+          fi
+          if grep -rniE 'reqwest|hyper|TcpStream|UdpSocket|analytics|telemetry|crashlytics|sentry|firebase' \
+              crates vendor/gpui-mobile/src android/app/src/main/java; then
+            echo "FAIL: network/telemetry marker found"
+            exit 1
+          fi
+          echo "privacy gates ok"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages (platform 35, build-tools, NDK r27)
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - name: Set up Rust (stable, aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Rust cdylib (arm64-v8a, release)
+        run: |
+          cargo ndk -t arm64-v8a --platform 26 \
+            -o android/app/src/main/jniLibs \
+            build --release -p rustyhome
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/
+
+      - name: Build debug APK (installable; release Rust .so inside)
+        working-directory: android
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: APK report
+        run: |
+          APK=android/app/build/outputs/apk/debug/app-debug.apk
+          ls -lh "$APK"
+          echo "APK size bytes: $(stat -c%s "$APK")" >> "$GITHUB_STEP_SUMMARY"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump permissions "$APK" || true
+          unzip -l "$APK" | tail -20
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustyhome-m0-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
