@@ -1,0 +1,45 @@
+# Vendored gpui-mobile, stripped to the Android platform core.
+# See VENDOR.md for upstream rev, strip list, patches, and audit notes.
+[package]
+name = "gpui-mobile"
+version = "0.1.0"
+edition = "2021"
+authors = ["Balamurali Pandranki <balamurali@live.com>"]
+license = "Apache-2.0"
+description = "Mobile platform support for GPUI — Android (wgpu/Vulkan). Vendored, stripped."
+repository = "https://github.com/itsbalamurali/gpui-mobile"
+publish = false
+
+[features]
+default = []
+
+[lib]
+name = "gpui_mobile"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+log = { version = "0.4", features = ["kv_unstable_serde", "serde"] }
+parking_lot = "0.12"
+futures = "0.3"
+raw-window-handle = "0.6"
+gpui = { version = "=0.3.0", default-features = false }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+libc = "0.2"
+ndk = { version = "0.9", features = ["nativewindow"] }
+ndk-context = "0.1"
+ndk-sys = "0.6"
+accesskit_android = { version = "=0.7.5", features = ["embedded-dex"] }
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+android_logger = "0.15"
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }
+rustc-hash = "2"
+uuid = { version = "1", features = ["v5"] }
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("android", "ios"))'] }
