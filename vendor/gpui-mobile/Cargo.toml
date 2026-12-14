@@ -15,7 +15,7 @@ default = []
 
 [lib]
 name = "gpui_mobile"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [dependencies]
 anyhow = "1"

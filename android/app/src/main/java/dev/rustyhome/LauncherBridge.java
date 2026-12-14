@@ -12,7 +12,6 @@ import android.graphics.Canvas;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Debug;
-import android.os.Process;
 import android.os.UserHandle;
 import android.os.UserManager;
 import android.provider.Settings;
@@ -133,8 +132,8 @@ public final class LauncherBridge {
 
     /** Total PSS of this process in KiB, as a decimal string. */
     public static String pssKb(Activity activity) {
-        Debug.MemoryInfo[] infos = new Debug.MemoryInfo[1];
-        Debug.getMemoryInfo(Process.myPid(), infos);
-        return infos[0] != null ? String.valueOf(infos[0].getTotalPss()) : "0";
+        Debug.MemoryInfo info = new Debug.MemoryInfo();
+        Debug.getMemoryInfo(info);
+        return String.valueOf(info.getTotalPss());
     }
 }

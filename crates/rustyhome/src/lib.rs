@@ -187,6 +187,7 @@ impl Render for Home {
         let bottom_pad = self.insets.bottom.max(12.0);
 
         let mut grid = div()
+            .id("app-grid")
             .flex()
             .flex_wrap()
             .w_full()
@@ -313,8 +314,20 @@ impl Render for Home {
 }
 
 pub fn open_home(cx: &mut App) {
-    cx.open_window(WindowOptions::default(), |_window, cx| cx.new(|_| Home::new()))
-        .expect("open home window");
+    // open_window returns a Task; dropping it cancels the request.
+    let open_window = cx.open_window(
+        WindowOptions {
+            window_bounds: None,
+            ..Default::default()
+        },
+        |_window, cx| cx.new(|_| Home::new()),
+    );
+    cx.spawn(async move |_cx| match open_window.await {
+        Ok(_) => log::info!("home window opened t={}ms", platform::elapsed_ms()),
+        Err(e) => log::error!("open_window failed: {e:#}"),
+    })
+    .detach();
+    cx.activate(true);
 }
 
 #[cfg(target_os = "android")]
