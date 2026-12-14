@@ -36,7 +36,7 @@ android {
         getByName("main") {
             jniLibs.srcDirs("src/main/jniLibs")
             // Cherry-picked vendored Java (GpuiInputActivity only).
-            java.srcDir(file("../../../vendor/gpui-mobile/src/android/java"))
+            java.srcDir(file("../../vendor/gpui-mobile/src/android/java"))
         }
     }
 
