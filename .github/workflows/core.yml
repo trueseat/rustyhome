@@ -1,0 +1,36 @@
+name: Core
+
+on:
+  push:
+    branches: [main, m1-prep]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # rustyhome-core is zero-dependency pure Rust; this job proves it
+      # stays that way and keeps the model/search/persistence tests
+      # green without an Android toolchain.
+      - name: Format check (core only)
+        run: cargo fmt -p rustyhome-core -- --check
+
+      - name: Clippy (core only)
+        run: cargo clippy -p rustyhome-core --all-targets -- -D warnings
+
+      - name: Test (core only)
+        run: cargo test -p rustyhome-core

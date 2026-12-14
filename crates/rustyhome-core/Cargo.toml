@@ -1,0 +1,12 @@
+[package]
+name = "rustyhome-core"
+version = "0.0.1"
+edition = "2021"
+publish = false
+description = "rustyhome UI-free core: launcher model, search, persistence, icon-cache policy"
+
+# Zero dependencies by design: the core must stay auditable, must not
+# grow the APK, and must not pull anything that could talk to a network.
+# JSON for the layout format is hand-rolled in persist.rs and tested.
+
+[dependencies]

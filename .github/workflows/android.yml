@@ -2,7 +2,7 @@ name: Android
 
 on:
   push:
-    branches: [main]
+    branches: [main, m1-prep]
   pull_request:
   workflow_dispatch:
 
