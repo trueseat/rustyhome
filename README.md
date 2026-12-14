@@ -55,7 +55,9 @@ with none of the baggage:
 
 ## Status
 
-Just started. First milestone: a GPUI spike proving a full-screen
-home activity on a real device — render, touch, momentum scroll,
-IME/search input, and launching an app from a grid — before any
-feature work.
+Research and planning done 2026-12-14: see
+[docs/RESEARCH.md](docs/RESEARCH.md) (GPUI-on-Android state, gpui-mobile
+trust audit, alternatives, launcher APIs/policy, performance, privacy)
+and [docs/PLAN.md](docs/PLAN.md) (decisions, open questions, milestones
+M0 spike → M3 release). No app code yet. First milestone M0 is a
+measured spike with kill criteria before any feature work.
