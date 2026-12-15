@@ -1255,7 +1255,7 @@ impl Home {
                         div()
                             .text_xs()
                             .text_color(rgb(0xbbbbbb))
-                            .child("No telemetry, no ads, no internet permission. Layout stays on this device."),
+                            .child("No tracking, no ads, no internet permission. Layout stays on this device."),
                     )
                     .child(
                         div()
@@ -1524,7 +1524,7 @@ impl Home {
                 div()
                     .text_xs()
                     .text_color(rgb(0xaaaaaa))
-                    .child("Privacy: no telemetry, no reporting, no ads, no internet permission, no log scraping. Zero permissions. Layout and icon cache stay on this device."),
+                    .child("Privacy: no tracking, no reporting, no ads, no internet permission, no log scraping. Zero permissions. Layout and icon cache stay on this device."),
             )
             .child(self.chip("settings-close", "Back".into(), cx, |this, _cx| {
                 this.screen = Screen::Home;
