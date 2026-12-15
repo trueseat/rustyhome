@@ -18,11 +18,27 @@ jobs:
       - name: Privacy gates (manifest allow-list, telemetry grep)
         run: |
           set -e
-          if grep -q 'uses-permission' android/app/src/main/AndroidManifest.xml; then
-            echo "FAIL: manifest declares a permission (allow-list is empty)"
-            grep 'uses-permission' android/app/src/main/AndroidManifest.xml
-            exit 1
-          fi
+          # Exact permission allow-list: the two signature-level,
+          # HOME-role permissions widget hosting / private space need
+          # (see manifest comments). Anything else, INTERNET above
+          # all, fails the build.
+          python3 - <<'PYEOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          ns = "{http://schemas.android.com/apk/res/android}name"
+          root = ET.parse("android/app/src/main/AndroidManifest.xml").getroot()
+          declared = {el.get(ns) for el in root.iter("uses-permission")}
+          allowed = {
+              "android.permission.BIND_APPWIDGET",
+              "android.permission.ACCESS_HIDDEN_PROFILES",
+          }
+          if declared != allowed:
+              print(f"FAIL: manifest permissions {sorted(declared)} "
+                    f"!= allow-list {sorted(allowed)}")
+              sys.exit(1)
+          print("manifest permission allow-list ok:", sorted(declared))
+          PYEOF
           if grep -rniE 'reqwest|hyper|TcpStream|UdpSocket|analytics|telemetry|crashlytics|sentry|firebase' \
               crates vendor/gpui-mobile/src android/app/src/main/java; then
             echo "FAIL: network/telemetry marker found"
@@ -83,6 +99,6 @@ jobs:
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: rustyhome-m1-debug-apk
+          name: rustyhome-m2-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error

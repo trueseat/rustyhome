@@ -1,15 +1,49 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  rustyhome manifest. Privacy by construction: NO permissions at all,
-  in particular no INTERNET (ever). Package visibility via narrow
-  <queries> only; no QUERY_ALL_PACKAGES (PLAN D4).
+  rustyhome manifest. Privacy by construction: no INTERNET (ever), no
+  runtime/dangerous permissions, allowBackup=false. The only two
+  uses-permission entries are the allow-listed signature-level ones
+  below (enforced by the CI privacy gate in android.yml). Package
+  visibility via narrow <queries> only; no QUERY_ALL_PACKAGES (PLAN D4).
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!--
+      Widget hosting. BIND_APPWIDGET is signature/privileged level:
+      it is never granted through a runtime prompt, and declaring it
+      is the documented AppWidgetHost pattern. Holding the HOME role
+      is what lets bindAppWidgetIdIfAllowed succeed without the
+      system consent UI; without the role, binding falls back to
+      that consent UI. It grants no data access.
+    -->
+    <uses-permission android:name="android.permission.BIND_APPWIDGET" />
+    <!--
+      Private Space visibility. ACCESS_HIDDEN_PROFILES is
+      signature/privileged level and is granted via the HOME role
+      (API 35+); it lets LauncherApps expose the private-space
+      profile to the default launcher. Without the role it is simply
+      not granted and private space stays hidden from us.
+    -->
+    <uses-permission android:name="android.permission.ACCESS_HIDDEN_PROFILES" />
 
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <!-- Widget providers (picker enumeration). -->
+        <intent>
+            <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        </intent>
+        <!-- Icon packs (ADW/GO theme conventions + icon picker). -->
+        <intent>
+            <action android:name="org.adw.launcher.THEMES" />
+        </intent>
+        <intent>
+            <action android:name="com.gau.go.launcherex.theme" />
+        </intent>
+        <intent>
+            <action android:name="org.adw.launcher.icons.ACTION_PICK_ICON" />
         </intent>
     </queries>
 
@@ -49,6 +83,27 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Pin widget/shortcut confirmation from other apps. -->
+            <intent-filter>
+                <action android:name="android.content.pm.action.CONFIRM_PIN_SHORTCUT" />
+                <action android:name="android.content.pm.action.CONFIRM_PIN_APPWIDGET" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
+
+        <!--
+          Notification listener for app badges. Inert until the user
+          grants notification access in system settings; the service
+          itself is implemented in BadgeListenerService.java.
+        -->
+        <service
+            android:name=".BadgeListenerService"
+            android:exported="true"
+            android:label="rustyhome badges"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>
