@@ -119,3 +119,13 @@ wallpaper alpha (wgpu surface may be opaque), momentum feel, frame
 pacing on Adreno vs Mali, HOME-role flow on your OEM skin, package
 enumeration completeness, cold/warm timings, PSS. CI proves only
 that it compiles and packages with zero permissions.
+
+## Owner device verdict (2026-12-15)
+
+Adam installed the M0 debug APK on his phone and reported:
+"Rustyhome works continue with rebuild the fully functional launcher."
+Verdict: **pass** — proceed to M1 on the GPUI track. Per-criterion
+numbers (cold start, scroll p95, PSS, IME, TalkBack, enumeration)
+were not recorded individually; M1 keeps the on-screen diagnostics
+so they can be captured during daily-driving. `m1-prep` merged to
+main on this verdict.

@@ -203,3 +203,24 @@ Acceptance: M1 exit criteria in PLAN.md, item by item, with numbers.
 7. Licence + repo visibility timing (open Q5); D2D backup (open Q6)
    can wait for M2 export.
 8. Default first-run layout: seeded apps or empty home.
+
+## Defaults chosen for M1 build (2026-12-15, owner may reverse)
+
+Chosen per plan recommendations so the build does not block; each is
+a one-line reversal:
+
+1. **D4 package visibility:** no `QUERY_ALL_PACKAGES`; LauncherApps +
+   narrow `<queries>` (M0 enumeration worked on owner's device).
+2. **TalkBack:** best-effort in M1 (roles/labels on every interactive
+   element, menu alternatives to drag), full audit in M3.
+3. **Widgets:** v1.1 / M2, not M1. Home geometry keeps axis-aligned
+   page-local rects for the future overlay.
+4. **Emoji:** no bundled emoji font; system font fallback only
+   (APK budget).
+5. **Permissions:** zero in M1 — no `EXPAND_STATUS_BAR`; swipe-down
+   opens search/settings instead of notifications.
+6. **Licence/visibility:** repo stays private, licence decision
+   deferred to first release (M3).
+7. **First run:** seeded layout (dock + first page from common apps
+   found on device, by package-name heuristics; empty cells stay
+   empty) + ROLE_HOME onboarding card, dismissible, no nagging.
