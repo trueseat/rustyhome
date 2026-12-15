@@ -1,18 +1,25 @@
-//! rustyhome M1 launcher: GPUI home activity.
+//! rustyhome launcher: GPUI home activity (M1 + M2).
 //!
 //! Home pages + dock + folders + drag & drop over the rustyhome-core
 //! model, app drawer with incremental search, long-press menus with
 //! app shortcuts, settings/onboarding, layout persistence, icon
-//! memory/disk caches. Android access only via rustyhome-platform.
-//! See docs/M1-PLAN.md; widgets/badges/icon packs are M2.
+//! memory/disk caches. M2 adds widgets (native AppWidgetHostView
+//! overlay synced to grid rects; hidden whenever a GPUI overlay is
+//! up, since native views always composite above the canvas),
+//! opt-in count-only notification badges, icon packs with per-app
+//! overrides, pin shortcut/widget confirmation, and SAF backup
+//! export/import. Android access only via rustyhome-platform.
+//! See docs/M1-PLAN.md and docs/M2-PLAN.md.
 
 use gpui::{
     div, img, prelude::*, px, rgb, rgba, App, Context, Div, ElementId, RenderImage, Window,
     WindowOptions,
 };
+use rustyhome_core::badges::BadgeCounts;
 use rustyhome_core::icon_cache::{DiskIconCache, IconKey, MemoryIconCache, DEFAULT_MEMORY_BUDGET};
 use rustyhome_core::model::{
     AppId, DrawerSort, FolderId, GridSpec, IconShape, Layout, Loc, Placement, ProfileId, Settings,
+    ShortcutPlacement, WidgetPlacement,
 };
 use rustyhome_core::search::SearchIndex;
 use rustyhome_platform as platform;
@@ -36,6 +43,8 @@ enum Screen {
     Home,
     Drawer,
     Settings,
+    Widgets,
+    OverridePicker,
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +58,7 @@ enum Source {
 enum PressKind {
     App(AppId, Source),
     Folder(FolderId, Loc),
+    Shortcut(ShortcutPlacement, Loc),
 }
 
 struct Press {
@@ -62,7 +72,8 @@ struct Press {
 
 struct Drag {
     placement: Placement,
-    from: Loc,
+    /// None when dragging in from the drawer (not yet placed).
+    from: Option<Loc>,
     pos: (f32, f32),
 }
 
@@ -70,6 +81,7 @@ struct Menu {
     title: String,
     app: Option<AppId>,
     folder: Option<FolderId>,
+    shortcut: Option<ShortcutPlacement>,
     source: Source,
     shortcuts: Vec<platform::Shortcut>,
 }
@@ -119,6 +131,21 @@ pub struct Home {
     last_render: Option<Instant>,
     poll_started: bool,
     last_launch: Option<(AppId, Instant)>,
+    // M2 state.
+    badges: BadgeCounts,
+    badge_access: bool,
+    widget_providers: Vec<platform::WidgetProvider>,
+    provider_icons: HashMap<String, Arc<RenderImage>>,
+    pending_widget: Option<(i32, platform::WidgetProvider)>,
+    pending_pin_widget: bool,
+    widget_menu: Option<i32>,
+    last_widget_spec: String,
+    pin_prompt: Option<String>,
+    icon_packs: Vec<platform::IconPack>,
+    override_app: Option<AppId>,
+    override_drawables: Vec<String>,
+    drawer_limit: usize,
+    last_drop_at: Option<Instant>,
 }
 
 fn decode_icon(png: &[u8]) -> Option<Arc<RenderImage>> {
@@ -138,7 +165,12 @@ fn decode_icon(png: &[u8]) -> Option<Arc<RenderImage>> {
 fn icon_key(app: &AppId, info: &AppInfo, settings: &Settings) -> IconKey {
     IconKey {
         app: app.clone(),
-        pack: None,
+        pack: match (&settings.icon_pack, settings.icon_overrides.get(app)) {
+            (Some(pack), Some(over)) => Some(format!("{pack}#{over}")),
+            (Some(pack), None) => Some(pack.clone()),
+            (None, Some(over)) => Some(format!("#{over}")),
+            (None, None) => None,
+        },
         shape: settings.icon_shape,
         themed: settings.themed_icons,
         theme_fg: 0x1a1a2e,
@@ -270,6 +302,20 @@ impl Home {
             last_render: None,
             poll_started: false,
             last_launch: None,
+            badges: BadgeCounts::new(),
+            badge_access: platform::notification_access_enabled(),
+            widget_providers: Vec::new(),
+            provider_icons: HashMap::new(),
+            pending_widget: None,
+            pending_pin_widget: false,
+            widget_menu: None,
+            last_widget_spec: String::new(),
+            pin_prompt: None,
+            icon_packs: Vec::new(),
+            override_app: None,
+            override_drawables: Vec::new(),
+            drawer_limit: 96,
+            last_drop_at: None,
         };
 
         // Layout first (seeded after apps load if no file), then apps.
@@ -292,6 +338,10 @@ impl Home {
             home.set_status("Welcome to rustyhome — long-press apps to arrange");
         }
         home.prune_layout();
+        if home.settings.icon_pack.is_some() || !home.settings.icon_overrides.is_empty() {
+            home.refresh_icons();
+        }
+        home.refresh_badges();
         home.pin_home_icons();
         home.load_ms = started.elapsed().as_millis();
         log::info!(
@@ -387,7 +437,12 @@ impl Home {
         let present_profiles: HashSet<ProfileId> = self.apps.keys().map(|a| a.profile).collect();
         let mut keep: HashSet<AppId> = self.apps.keys().cloned().collect();
         let mut collect = |p: &Placement| {
-            if let Placement::App(app) = p {
+            let app = match p {
+                Placement::App(app) => Some(app),
+                Placement::Shortcut(sc) => Some(&sc.app),
+                Placement::Folder(_) => None,
+            };
+            if let Some(app) = app {
                 if !present_profiles.contains(&app.profile) {
                     keep.insert(app.clone());
                 }
@@ -426,6 +481,9 @@ impl Home {
                     Placement::App(a) => {
                         pinned.insert(a.clone());
                     }
+                    Placement::Shortcut(sc) => {
+                        pinned.insert(sc.app.clone());
+                    }
                     Placement::Folder(id) => {
                         if let Some(f) = self.layout.folders.get(id) {
                             pinned.extend(f.items.iter().cloned());
@@ -435,8 +493,14 @@ impl Home {
             }
         }
         for p in self.layout.dock.iter().flatten() {
-            if let Placement::App(a) = p {
-                pinned.insert(a.clone());
+            match p {
+                Placement::App(a) => {
+                    pinned.insert(a.clone());
+                }
+                Placement::Shortcut(sc) => {
+                    pinned.insert(sc.app.clone());
+                }
+                Placement::Folder(_) => {}
             }
         }
         for app in pinned {
@@ -497,6 +561,7 @@ impl Home {
                     title: self.label_of(app),
                     app: Some(app.clone()),
                     folder: None,
+                    shortcut: None,
                     source: *source,
                     shortcuts,
                 });
@@ -512,6 +577,17 @@ impl Home {
                     title,
                     app: None,
                     folder: Some(*id),
+                    shortcut: None,
+                    source: Source::Home(*loc),
+                    shortcuts: Vec::new(),
+                });
+            }
+            PressKind::Shortcut(sc, loc) => {
+                self.menu = Some(Menu {
+                    title: sc.label.clone(),
+                    app: None,
+                    folder: None,
+                    shortcut: Some(sc.clone()),
                     source: Source::Home(*loc),
                     shortcuts: Vec::new(),
                 });
@@ -575,9 +651,11 @@ impl Home {
     }
 
     fn finish_drop(&mut self, drag: Drag, pos: (f32, f32)) {
-        // Drag to the header = remove from home/dock.
+        // Drag to the header = remove from home/dock (or cancel a
+        // drawer drag-in).
         if pos.1 < self.grid_top() - 8.0 {
-            match self.layout.remove_at(drag.from) {
+            let Some(from) = drag.from else { return };
+            match self.layout.remove_at(from) {
                 Ok(_) => {
                     self.set_status("Removed from home");
                     self.after_layout_change();
@@ -605,7 +683,11 @@ impl Home {
                     col,
                     row,
                 };
-                if self.layout.move_placement(drag.from, to).is_ok() {
+                let ok = match drag.from {
+                    Some(from) => self.layout.move_placement(from, to).is_ok(),
+                    None => self.layout.place(to, drag.placement.clone()).is_ok(),
+                };
+                if ok {
                     self.page = target_page;
                     self.after_layout_change();
                     return;
@@ -617,14 +699,20 @@ impl Home {
         let Some(to) = self.loc_at(pos) else {
             return;
         };
-        if to == drag.from {
+        if Some(to) == drag.from {
             return;
         }
-        let result = if self.placement_at(to).is_some() {
-            // Drop onto an occupied cell: folder create/merge/add.
-            self.layout.drop_on(drag.from, to, "Folder").map(|_| ())
-        } else {
-            self.layout.move_placement(drag.from, to)
+        let result = match drag.from {
+            Some(from) if self.placement_at(to).is_some() => {
+                // Drop onto an occupied cell: folder create/merge/add.
+                self.layout.drop_on(from, to, "Folder").map(|_| ())
+            }
+            Some(from) => self.layout.move_placement(from, to),
+            None if self.placement_at(to).is_some() => {
+                self.set_status("Cell occupied — drop on a free cell");
+                return;
+            }
+            None => self.layout.place(to, drag.placement.clone()),
         };
         match result {
             Ok(()) => self.after_layout_change(),
@@ -636,6 +724,11 @@ impl Home {
         // Drop trailing empty pages (keep at least one).
         while self.layout.pages.len() > 1
             && self.layout.pages.last().map(|p| p.cells.is_empty()) == Some(true)
+            && !self
+                .layout
+                .widgets
+                .iter()
+                .any(|w| w.page == self.layout.pages.len() - 1)
             && self.page < self.layout.pages.len() - 1
         {
             let last = self.layout.pages.len() - 1;
@@ -742,6 +835,60 @@ impl Home {
                 }
                 Some("resume") => {
                     self.insets = platform::safe_area();
+                    self.badge_access = platform::notification_access_enabled();
+                    self.refresh_badges();
+                    changed = true;
+                }
+                Some("badges") => {
+                    self.refresh_badges();
+                    changed = true;
+                }
+                Some("widget_ready") => {
+                    let id: i32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(-1);
+                    self.on_widget_ready(id);
+                    changed = true;
+                }
+                Some("widget_cancelled") => {
+                    self.pending_widget = None;
+                    self.pending_pin_widget = false;
+                    self.set_status("Widget setup cancelled");
+                    changed = true;
+                }
+                Some("widget_longpress") => {
+                    if let Some(id) = parts.next().and_then(|v| v.parse::<i32>().ok()) {
+                        self.widget_menu = Some(id);
+                        changed = true;
+                    }
+                }
+                Some("widget_gone") => {
+                    if let Some(id) = parts.next().and_then(|v| v.parse::<i32>().ok()) {
+                        if self.layout.remove_widget(id).is_some() {
+                            self.set_status("Widget provider gone — removed");
+                            self.after_layout_change();
+                        }
+                        changed = true;
+                    }
+                }
+                Some("pin_widget") => {
+                    self.pin_prompt = Some("widget".into());
+                    self.screen = Screen::Home;
+                    changed = true;
+                }
+                Some("pin_shortcut") => {
+                    self.pin_prompt = Some("shortcut".into());
+                    self.screen = Screen::Home;
+                    changed = true;
+                }
+                Some("export_done") => {
+                    self.set_status("Layout exported");
+                    changed = true;
+                }
+                Some("export_failed") => {
+                    self.set_status("Export failed");
+                    changed = true;
+                }
+                Some("import_ready") => {
+                    self.on_import_ready();
                     changed = true;
                 }
                 _ => {}
@@ -857,26 +1004,52 @@ impl Home {
             cx.notify();
             return;
         }
-        // Drag starts after long-press (menu open) + movement, or a
-        // slow deliberate move. Only home/dock placements drag in M1;
-        // drawer/folder items use menu actions (Add/Move to home).
+        // Drag starts after long-press (menu open) + movement.
+        // Home/dock placements drag in place; drawer apps drag in
+        // (drawer closes, drop places on home). Folder items keep
+        // menu actions.
         let long_enough = press.at.elapsed().as_millis() >= LONG_PRESS_MS;
         if long_enough && dist2 > 18.0 * 18.0 {
-            let from = match &press.kind {
-                PressKind::App(_, Source::Home(loc)) => Some(*loc),
-                PressKind::Folder(_, loc) => Some(*loc),
-                _ => None,
-            };
-            if let Some(from) = from {
-                if let Some(placement) = self.placement_at(from) {
+            match &press.kind {
+                PressKind::App(_, Source::Home(loc)) | PressKind::Folder(_, loc) => {
+                    let from = *loc;
+                    if let Some(placement) = self.placement_at(from) {
+                        self.menu = None;
+                        self.drag = Some(Drag {
+                            placement,
+                            from: Some(from),
+                            pos,
+                        });
+                        cx.notify();
+                    }
+                }
+                PressKind::Shortcut(_, loc) => {
+                    let from = *loc;
+                    if let Some(placement) = self.placement_at(from) {
+                        self.menu = None;
+                        self.drag = Some(Drag {
+                            placement,
+                            from: Some(from),
+                            pos,
+                        });
+                        cx.notify();
+                    }
+                }
+                PressKind::App(app, Source::Drawer) => {
+                    let app = app.clone();
                     self.menu = None;
+                    self.screen = Screen::Home;
+                    self.query.clear();
+                    self.search_focused = false;
+                    platform::hide_keyboard();
                     self.drag = Some(Drag {
-                        placement,
-                        from,
+                        placement: Placement::App(app),
+                        from: None,
                         pos,
                     });
                     cx.notify();
                 }
+                _ => {}
             }
         }
     }
@@ -885,6 +1058,7 @@ impl Home {
         self.page_offset = 0.0;
         if let Some(drag) = self.drag.take() {
             self.press = None;
+            self.last_drop_at = Some(Instant::now());
             self.finish_drop(drag, pos);
             cx.notify();
             return;
@@ -922,6 +1096,10 @@ impl Home {
                 PressKind::Folder(id, _) => {
                     self.open_folder = Some(*id);
                 }
+                PressKind::Shortcut(sc, _) => {
+                    let sc = sc.clone();
+                    self.launch_shortcut_placement(&sc);
+                }
             }
             cx.notify();
         } else if press.at.elapsed().as_millis() >= LONG_PRESS_MS && !press.menu_opened {
@@ -932,7 +1110,12 @@ impl Home {
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
-        if self.menu.is_some() {
+        if self.pin_prompt.is_some() {
+            platform::decline_pin();
+            self.pin_prompt = None;
+        } else if self.widget_menu.is_some() {
+            self.widget_menu = None;
+        } else if self.menu.is_some() {
             self.menu = None;
         } else if self.rename_folder.is_some() {
             self.rename_folder = None;
@@ -946,6 +1129,203 @@ impl Home {
             platform::hide_keyboard();
         }
         cx.notify();
+    }
+
+    // ---- M2 helpers ----
+    fn refresh_badges(&mut self) {
+        if self.settings.badges_enabled {
+            self.badges.set_counts(
+                platform::badge_counts()
+                    .into_iter()
+                    .map(|(pkg, profile, count)| (pkg, ProfileId(profile), count)),
+            );
+        } else {
+            self.badges.clear();
+        }
+    }
+
+    fn badge_count(&self, app: &AppId) -> u32 {
+        if self.settings.badges_enabled {
+            self.badges.count_for_app(app)
+        } else {
+            0
+        }
+    }
+
+    fn launch_shortcut_placement(&mut self, sc: &ShortcutPlacement) {
+        if let Some((last, at)) = &self.last_launch {
+            if last == &sc.app && at.elapsed() < Duration::from_millis(600) {
+                return;
+            }
+        }
+        let Some(info) = self.apps.get(&sc.app) else {
+            self.set_status("Shortcut app not available");
+            return;
+        };
+        let key = info.key.clone();
+        match platform::launch_shortcut(&key, &sc.shortcut_id) {
+            Ok(()) => {
+                self.last_launch = Some((sc.app.clone(), Instant::now()));
+                self.menu = None;
+                self.screen = Screen::Home;
+            }
+            Err(e) => self.set_status(format!("Shortcut failed: {e}")),
+        }
+    }
+
+    fn load_widget_providers(&mut self) {
+        self.widget_providers = platform::list_widget_providers();
+        self.provider_icons.clear();
+        for provider in &self.widget_providers {
+            if let Some(icon) = decode_icon(&provider.icon_png) {
+                self.provider_icons.insert(provider.key.clone(), icon);
+            }
+        }
+    }
+
+    fn widget_span(provider: &platform::WidgetProvider, grid: GridSpec) -> (u8, u8) {
+        let span = |target: i32, min_dp: i32, max_cells: u8| -> u8 {
+            let cells = if target > 0 {
+                target
+            } else if min_dp > 0 {
+                // ~70dp per cell is the platform sizing rule of thumb.
+                (min_dp + 30) / 70
+            } else {
+                2
+            };
+            cells.clamp(1, max_cells as i32) as u8
+        };
+        (
+            span(provider.target_cell_w, provider.min_width_dp, grid.cols),
+            span(provider.target_cell_h, provider.min_height_dp, grid.rows),
+        )
+    }
+
+    fn on_widget_ready(&mut self, id: i32) {
+        let Some((pending_id, provider)) = self.pending_widget.take() else {
+            return;
+        };
+        if pending_id != id {
+            platform::delete_widget(id);
+            return;
+        }
+        let (span_cols, span_rows) = Self::widget_span(&provider, self.layout.grid);
+        let mut page = self.page;
+        let spot = self
+            .layout
+            .first_free_rect(page, span_cols, span_rows)
+            .or_else(|| {
+                page = self.layout.add_page();
+                self.layout.first_free_rect(page, span_cols, span_rows)
+            });
+        let Some((col, row)) = spot else {
+            platform::delete_widget(id);
+            self.set_status("No room for that widget");
+            return;
+        };
+        let placement = WidgetPlacement {
+            app_widget_id: id,
+            provider_package: provider.package.clone(),
+            provider_class: provider.class.clone(),
+            profile: ProfileId(provider.profile_id),
+            page,
+            col,
+            row,
+            span_cols,
+            span_rows,
+        };
+        match self.layout.place_widget(placement) {
+            Ok(()) => {
+                self.page = page;
+                self.screen = Screen::Home;
+                self.after_layout_change();
+                self.set_status(format!("Widget added: {}", provider.label));
+                if self.pending_pin_widget {
+                    self.pending_pin_widget = false;
+                    self.pin_prompt = None;
+                    if let Err(e) = platform::accept_pin(id) {
+                        self.set_status(format!("Pin accept failed: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                platform::delete_widget(id);
+                self.set_status(format!("Could not place widget: {e}"));
+            }
+        }
+    }
+
+    fn on_import_ready(&mut self) {
+        let Some(text) = platform::take_imported_layout() else {
+            self.set_status("Import failed: empty file");
+            return;
+        };
+        match rustyhome_core::decode_export(&text).or_else(|_| rustyhome_core::decode_layout(&text))
+        {
+            Ok((layout, settings)) => {
+                // Widget ids are not portable across devices/installs:
+                // imported widgets need re-binding, so drop placements
+                // and say so (M2-PLAN WP9).
+                let dropped = layout.widgets.len();
+                let mut layout = layout;
+                layout.widgets.clear();
+                for w in &self.layout.widgets {
+                    platform::delete_widget(w.app_widget_id);
+                }
+                self.layout = layout;
+                self.settings = settings;
+                self.page = 0;
+                self.rebuild_index();
+                self.prune_layout();
+                self.refresh_icons();
+                self.refresh_badges();
+                self.after_layout_change();
+                if dropped > 0 {
+                    self.set_status(format!(
+                        "Layout imported ({dropped} widgets need re-adding)"
+                    ));
+                } else {
+                    self.set_status("Layout imported");
+                }
+            }
+            Err(e) => self.set_status(format!("Import failed: {e}")),
+        }
+    }
+
+    /// Sync the native widget overlay to grid geometry. Native views
+    /// composite above the GPUI canvas, so widgets are visible only
+    /// on the plain home screen (no drawer/folder/menu/settings/
+    /// pin prompt) — the documented M2 overlay rule.
+    fn sync_widget_overlay(&mut self) {
+        let visible_screen = self.screen == Screen::Home
+            && self.menu.is_none()
+            && self.open_folder.is_none()
+            && self.widget_menu.is_none()
+            && self.pin_prompt.is_none()
+            && self.drag.is_none();
+        let cw = self.cell_w();
+        let ch = self.cell_h();
+        let mut spec = String::new();
+        for w in &self.layout.widgets {
+            let visible = visible_screen && w.page == self.page;
+            let x = 16.0 + w.col as f32 * cw + self.page_offset + 4.0;
+            let y = self.grid_top() + w.row as f32 * ch + 4.0;
+            let width = w.span_cols as f32 * cw - 8.0;
+            let height = w.span_rows as f32 * ch - 8.0;
+            spec.push_str(&format!(
+                "{},{:.1},{:.1},{:.1},{:.1},{}\n",
+                w.app_widget_id,
+                x,
+                y,
+                width.max(1.0),
+                height.max(1.0),
+                if visible { 1 } else { 0 }
+            ));
+        }
+        if spec != self.last_widget_spec {
+            self.last_widget_spec = spec.clone();
+            platform::sync_widgets(&spec);
+        }
     }
 
     // ---- render helpers ----
@@ -988,6 +1368,37 @@ impl Home {
         mini.into_any_element()
     }
 
+    /// Visible options button (audit G2): TalkBack/accesskit has no
+    /// long-click, so when enabled each cell gets a real button that
+    /// opens the same menu as long-press.
+    fn options_button(
+        &self,
+        kind: PressKind,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id(ElementId::Name(format!("options-{label}").into()))
+            .role(gpui::Role::Button)
+            .aria_label(format!("Options for {label}"))
+            .absolute()
+            .top(px(0.0))
+            .right(px(2.0))
+            .size(px(28.0))
+            .rounded_full()
+            .bg(rgba(0x00000055))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(rgb(0xffffff))
+            .child("⋯")
+            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                cx.stop_propagation();
+                this.open_menu(&kind);
+                cx.notify();
+            }))
+    }
+
     fn app_cell(
         &self,
         app: &AppId,
@@ -999,12 +1410,14 @@ impl Home {
     ) -> gpui::Stateful<Div> {
         let label = self.label_of(app);
         let kind = PressKind::App(app.clone(), source);
+        let click_app = app.clone();
         let mut cell = div()
             .id(ElementId::Name(
                 format!("cell-{}-{:?}", app.component(), source_tag(source)).into(),
             ))
             .role(gpui::Role::Button)
             .aria_label(label.clone())
+            .relative()
             .flex()
             .flex_col()
             .items_center()
@@ -1012,14 +1425,33 @@ impl Home {
             .w(px(w))
             .h(px(h))
             .gap_1()
-            .child(self.icon_el(app, 52.0))
+            .child(self.icon_with_badge(app, 52.0))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
                     let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
                     this.on_press_down(kind.clone(), pos, cx);
                 }),
-            );
+            )
+            // TalkBack Action::Click path (audit G1): cells were
+            // mouse-down only, so screen readers could hear but not
+            // launch. Guards keep long-press/drag from double-firing;
+            // launch() itself debounces.
+            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                if this.menu.is_some() || this.drag.is_some() {
+                    return;
+                }
+                if let Some(at) = this.last_drop_at {
+                    if at.elapsed() < Duration::from_millis(400) {
+                        return;
+                    }
+                }
+                this.launch(&click_app);
+                cx.notify();
+            }));
+        if self.settings.show_options_buttons {
+            cell = cell.child(self.options_button(PressKind::App(app.clone(), source), &label, cx));
+        }
         if show_label {
             cell = cell.child(
                 div()
@@ -1029,6 +1461,109 @@ impl Home {
                     .truncate()
                     .text_color(rgb(0xffffff))
                     .child(label),
+            );
+        }
+        cell
+    }
+
+    fn badge_el(&self, count: u32) -> Option<Div> {
+        if count == 0 || !self.settings.badges_enabled {
+            return None;
+        }
+        let label = if self.settings.badge_numbers {
+            if count > 99 {
+                "99+".to_string()
+            } else {
+                count.to_string()
+            }
+        } else {
+            String::new()
+        };
+        Some(
+            div()
+                .absolute()
+                .top(px(-2.0))
+                .right(px(-6.0))
+                .min_w(px(if label.is_empty() { 12.0 } else { 20.0 }))
+                .h(px(if label.is_empty() { 12.0 } else { 20.0 }))
+                .px_1()
+                .rounded_full()
+                .bg(rgb(0xdc2626))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(0xffffff))
+                .child(label),
+        )
+    }
+
+    fn icon_with_badge(&self, app: &AppId, size: f32) -> Div {
+        let mut wrap = div()
+            .relative()
+            .size(px(size))
+            .child(self.icon_el(app, size));
+        if let Some(badge) = self.badge_el(self.badge_count(app)) {
+            wrap = wrap.child(badge);
+        }
+        wrap
+    }
+
+    fn shortcut_cell(
+        &self,
+        sc: &ShortcutPlacement,
+        loc: Loc,
+        w: f32,
+        h: f32,
+        show_label: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let kind = PressKind::Shortcut(sc.clone(), loc);
+        let click_sc = sc.clone();
+        let mut cell = div()
+            .id(ElementId::Name(
+                format!("shortcut-{}-{}", sc.app.component(), sc.shortcut_id).into(),
+            ))
+            .role(gpui::Role::Button)
+            .aria_label(sc.label.clone())
+            .relative()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .w(px(w))
+            .h(px(h))
+            .gap_1()
+            .child(self.icon_with_badge(&sc.app, 52.0))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
+                    let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
+                    this.on_press_down(kind.clone(), pos, cx);
+                }),
+            )
+            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                if this.menu.is_none() && this.drag.is_none() {
+                    this.launch_shortcut_placement(&click_sc);
+                    cx.notify();
+                }
+            }));
+        if self.settings.show_options_buttons {
+            cell = cell.child(self.options_button(
+                PressKind::Shortcut(sc.clone(), loc),
+                &sc.label,
+                cx,
+            ));
+        }
+        if show_label {
+            cell = cell.child(
+                div()
+                    .w(px(w - 6.0))
+                    .text_xs()
+                    .text_center()
+                    .truncate()
+                    .text_color(rgb(0xffffff))
+                    .child(sc.label.clone()),
             );
         }
         cell
@@ -1054,6 +1589,7 @@ impl Home {
             .id(ElementId::Name(format!("folder-{}", id.0).into()))
             .role(gpui::Role::Button)
             .aria_label(format!("Folder {name}"))
+            .relative()
             .flex()
             .flex_col()
             .items_center()
@@ -1061,14 +1597,41 @@ impl Home {
             .w(px(w))
             .h(px(h))
             .gap_1()
-            .child(self.folder_icon_el(id, 52.0))
+            .child({
+                let total = if self.settings.badges_enabled {
+                    self.layout
+                        .folders
+                        .get(&id)
+                        .map(|f| self.badges.total_for_apps(&f.items))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut wrap = div()
+                    .relative()
+                    .size(px(52.0))
+                    .child(self.folder_icon_el(id, 52.0));
+                if let Some(badge) = self.badge_el(total) {
+                    wrap = wrap.child(badge);
+                }
+                wrap
+            })
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _win, cx| {
                     let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
                     this.on_press_down(kind.clone(), pos, cx);
                 }),
-            );
+            )
+            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                if this.menu.is_none() && this.drag.is_none() {
+                    this.open_folder = Some(id);
+                    cx.notify();
+                }
+            }));
+        if self.settings.show_options_buttons {
+            cell = cell.child(self.options_button(PressKind::Folder(id, loc), &name, cx));
+        }
         if show_label {
             cell = cell.child(
                 div()
@@ -1102,6 +1665,9 @@ impl Home {
             ),
             Placement::Folder(id) => {
                 self.folder_cell(*id, loc, w, h, self.settings.show_home_labels, cx)
+            }
+            Placement::Shortcut(sc) => {
+                self.shortcut_cell(sc, loc, w, h, self.settings.show_home_labels, cx)
             }
         }
     }
@@ -1250,31 +1816,42 @@ impl Home {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().text_color(rgb(0xffffff)).child("Make rustyhome your home app"))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(0xbbbbbb))
-                            .child("No tracking, no ads, no internet permission. Layout stays on this device."),
+                            .text_color(rgb(0xffffff))
+                            .child("Make rustyhome your home app"),
                     )
+                    .child(div().text_xs().text_color(rgb(0xbbbbbb)).child(
+                        "No tracking, no ads, no internet permission. Layout stays on this device.",
+                    ))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .gap_2()
-                            .child(self.chip("onboard-set", "Set as default".into(), cx, |this, _cx| {
-                                platform::request_home_role();
-                                this.home_held = platform::is_home_role_held();
-                            }))
-                            .child(self.chip("onboard-dismiss", "Not now".into(), cx, |this, _cx| {
-                                this.onboarding_dismissed = true;
-                                if let Some(dir) = platform::files_dir() {
-                                    let _ = std::fs::write(
-                                        PathBuf::from(dir).join("onboarding-dismissed"),
-                                        b"1",
-                                    );
-                                }
-                            })),
+                            .child(self.chip(
+                                "onboard-set",
+                                "Set as default".into(),
+                                cx,
+                                |this, _cx| {
+                                    platform::request_home_role();
+                                    this.home_held = platform::is_home_role_held();
+                                },
+                            ))
+                            .child(self.chip(
+                                "onboard-dismiss",
+                                "Not now".into(),
+                                cx,
+                                |this, _cx| {
+                                    this.onboarding_dismissed = true;
+                                    if let Some(dir) = platform::files_dir() {
+                                        let _ = std::fs::write(
+                                            PathBuf::from(dir).join("onboarding-dismissed"),
+                                            b"1",
+                                        );
+                                    }
+                                },
+                            )),
                     ),
             );
         }
@@ -1298,7 +1875,9 @@ impl Home {
             .px_2()
             .overflow_y_scroll()
             .flex_1();
-        for hit in &hits {
+        // Render cap instead of full virtualization: GPUI scroll
+        // container + bounded element count; search narrows anyway.
+        for hit in hits.iter().take(self.drawer_limit) {
             grid = grid.child(self.app_cell(
                 &hit.app,
                 Source::Drawer,
@@ -1307,6 +1886,24 @@ impl Home {
                 self.settings.show_drawer_labels,
                 cx,
             ));
+        }
+        if hits.len() > self.drawer_limit {
+            let remaining = hits.len() - self.drawer_limit;
+            grid = grid.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .py_3()
+                    .child(self.chip(
+                        "drawer-more",
+                        format!("Show more ({remaining} more)"),
+                        cx,
+                        |this, _cx| {
+                            this.drawer_limit += 96;
+                        },
+                    )),
+            );
         }
         if hits.is_empty() {
             grid = grid.child(
@@ -1488,6 +2085,149 @@ impl Home {
                     this.save();
                 },
             ))
+            .child(self.menu_row(
+                "set-options-buttons".into(),
+                format!(
+                    "Options buttons on icons (TalkBack menus): {}",
+                    if self.settings.show_options_buttons {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ),
+                cx,
+                |this, _cx| {
+                    this.settings.show_options_buttons =
+                        !this.settings.show_options_buttons;
+                    this.save();
+                },
+            ))
+            .child(self.menu_row(
+                "set-widgets".into(),
+                "Add widget…".into(),
+                cx,
+                |this, _cx| {
+                    this.load_widget_providers();
+                    this.screen = Screen::Widgets;
+                },
+            ))
+            .child(self.menu_row(
+                "set-badges".into(),
+                format!(
+                    "Notification badges: {} (count only, on-device)",
+                    if self.settings.badges_enabled {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ),
+                cx,
+                |this, _cx| {
+                    this.settings.badges_enabled = !this.settings.badges_enabled;
+                    if this.settings.badges_enabled
+                        && !platform::notification_access_enabled()
+                    {
+                        platform::open_notification_access_settings();
+                        this.set_status(
+                            "Grant notification access for rustyhome badges",
+                        );
+                    }
+                    this.badge_access = platform::notification_access_enabled();
+                    this.refresh_badges();
+                    this.save();
+                },
+            ))
+            .child(self.menu_row(
+                "set-badge-style".into(),
+                format!(
+                    "Badge style: {}",
+                    if self.settings.badge_numbers {
+                        "number"
+                    } else {
+                        "dot"
+                    }
+                ),
+                cx,
+                |this, _cx| {
+                    this.settings.badge_numbers = !this.settings.badge_numbers;
+                    this.save();
+                },
+            ))
+            .child(self.menu_row(
+                "set-badge-access".into(),
+                format!(
+                    "Notification access: {}…",
+                    if self.badge_access {
+                        "granted"
+                    } else {
+                        "not granted"
+                    }
+                ),
+                cx,
+                |_this, _cx| {
+                    platform::open_notification_access_settings();
+                },
+            ))
+            .child(self.menu_row(
+                "set-icon-pack".into(),
+                format!(
+                    "Icon pack: {}",
+                    self.settings
+                        .icon_pack
+                        .clone()
+                        .unwrap_or_else(|| "system".into())
+                ),
+                cx,
+                |this, _cx| {
+                    if this.icon_packs.is_empty() {
+                        this.icon_packs = platform::list_icon_packs();
+                    }
+                    // Cycle: system -> each pack -> system.
+                    let current = this.settings.icon_pack.clone();
+                    let next = match &current {
+                        None => this.icon_packs.first().map(|p| p.package.clone()),
+                        Some(cur) => {
+                            let idx = this
+                                .icon_packs
+                                .iter()
+                                .position(|p| &p.package == cur);
+                            match idx {
+                                Some(i) if i + 1 < this.icon_packs.len() => {
+                                    Some(this.icon_packs[i + 1].package.clone())
+                                }
+                                _ => None,
+                            }
+                        }
+                    };
+                    if this.icon_packs.is_empty() {
+                        this.set_status("No icon packs installed");
+                    }
+                    this.settings.icon_pack = next;
+                    this.refresh_icons();
+                    this.save();
+                },
+            ))
+            .child(self.menu_row(
+                "set-export".into(),
+                "Export layout…".into(),
+                cx,
+                |this, _cx| {
+                    let text = rustyhome_core::encode_export(
+                        &this.layout,
+                        &this.settings,
+                        0,
+                    );
+                    platform::export_layout(&text);
+                },
+            ))
+            .child(self.menu_row(
+                "set-import".into(),
+                "Import layout…".into(),
+                cx,
+                |_this, _cx| {
+                    platform::import_layout();
+                },
+            ))
             .child(self.menu_row("set-wallpaper".into(), "Wallpaper…".into(), cx, |_this, _cx| {
                 platform::open_wallpaper_picker();
             }))
@@ -1508,6 +2248,9 @@ impl Home {
                 platform::open_home_settings();
             }))
             .child(self.menu_row("set-reset".into(), "Reset layout to defaults".into(), cx, |this, _cx| {
+                for w in &this.layout.widgets {
+                    platform::delete_widget(w.app_widget_id);
+                }
                 this.layout = seed_layout(&this.apps);
                 this.page = 0;
                 this.after_layout_change();
@@ -1524,13 +2267,448 @@ impl Home {
                 div()
                     .text_xs()
                     .text_color(rgb(0xaaaaaa))
-                    .child("Privacy: no tracking, no reporting, no ads, no internet permission, no log scraping. Zero permissions. Layout and icon cache stay on this device."),
+                    .child("Privacy: no tracking, no reporting, no ads, no internet permission, no log scraping. Badges are opt-in and count-only. Layout and icon cache stay on this device."),
             )
             .child(self.chip("settings-close", "Back".into(), cx, |this, _cx| {
                 this.screen = Screen::Home;
             }));
         col = col.child(div().h(px(8.0)));
         col
+    }
+
+    fn render_widgets(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let mut col = div()
+            .id("widgets-scroll")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .pb_4()
+            .overflow_y_scroll()
+            .flex_1()
+            .child(
+                div()
+                    .text_lg()
+                    .text_color(rgb(0xffffff))
+                    .child("Add widget"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xaaaaaa))
+                    .child("Widgets run in their own app; rustyhome only hosts them."),
+            );
+        if self.widget_providers.is_empty() {
+            col = col.child(
+                div()
+                    .py_8()
+                    .text_center()
+                    .text_color(rgb(0xcccccc))
+                    .child("No widget providers found"),
+            );
+        }
+        for provider in &self.widget_providers {
+            let (span_cols, span_rows) = Self::widget_span(provider, self.layout.grid);
+            let label = format!(
+                "{} · {}×{} · {}",
+                provider.label, span_cols, span_rows, provider.package
+            );
+            let key = provider.key.clone();
+            let icon = self.provider_icons.get(&provider.key).cloned();
+            let mut row = div()
+                .id(ElementId::Name(format!("widget-provider-{key}").into()))
+                .role(gpui::Role::Button)
+                .aria_label(label.clone())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .w_full()
+                .px_4()
+                .py_3()
+                .rounded_lg()
+                .bg(rgba(0xffffff14))
+                .text_color(rgb(0xffffff));
+            if let Some(icon) = icon {
+                row = row.child(img(icon).size(px(40.0)));
+            }
+            row = row.child(div().flex_1().truncate().child(label));
+            col = col.child(row.on_click(cx.listener(move |this, _ev, _win, cx| {
+                let Some(provider) = this.widget_providers.iter().find(|p| p.key == key).cloned()
+                else {
+                    return;
+                };
+                match platform::start_widget_bind(&key) {
+                    Ok(id) => {
+                        this.pending_widget = Some((id, provider));
+                        this.set_status("Setting up widget…");
+                    }
+                    Err(e) => this.set_status(format!("Widget bind failed: {e}")),
+                }
+                cx.notify();
+            })));
+        }
+        col.child(self.chip("widgets-close", "Back".into(), cx, |this, _cx| {
+            this.screen = Screen::Home;
+        }))
+    }
+
+    fn render_override_picker(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let app_label = self
+            .override_app
+            .as_ref()
+            .map(|a| self.label_of(a))
+            .unwrap_or_default();
+        let query = self.query.to_lowercase();
+        let mut col = div()
+            .id("override-scroll")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .pb_4()
+            .overflow_y_scroll()
+            .flex_1()
+            .child(
+                div()
+                    .text_lg()
+                    .text_color(rgb(0xffffff))
+                    .child(format!("Icon for {app_label}")),
+            )
+            .child(
+                div()
+                    .id("override-search")
+                    .role(gpui::Role::TextInput)
+                    .aria_label("Filter icons")
+                    .px_4()
+                    .py_3()
+                    .rounded_full()
+                    .bg(rgba(0xffffff2e))
+                    .text_color(rgb(0xffffff))
+                    .child(if self.query.is_empty() {
+                        "Filter icons…".to_string()
+                    } else {
+                        self.query.clone()
+                    })
+                    .on_click(cx.listener(|_this, _ev, _win, cx| {
+                        platform::show_keyboard();
+                        cx.notify();
+                    })),
+            )
+            .child(self.menu_row(
+                "override-clear".into(),
+                "Use pack default".into(),
+                cx,
+                |this, _cx| {
+                    if let Some(app) = this.override_app.take() {
+                        this.settings.icon_overrides.remove(&app);
+                        this.refresh_icons();
+                        this.save();
+                    }
+                    this.screen = Screen::Home;
+                    this.query.clear();
+                    platform::hide_keyboard();
+                },
+            ));
+        let mut shown = 0usize;
+        for name in &self.override_drawables {
+            if shown >= 200 {
+                break;
+            }
+            if !query.is_empty() && !name.to_lowercase().contains(&query) {
+                continue;
+            }
+            shown += 1;
+            let drawable = name.clone();
+            col = col.child(self.menu_row(
+                format!("override-{drawable}"),
+                drawable.clone(),
+                cx,
+                move |this, _cx| {
+                    if let Some(app) = this.override_app.take() {
+                        this.settings.icon_overrides.insert(app, drawable.clone());
+                        this.refresh_icons();
+                        this.save();
+                        this.set_status("Icon override set");
+                    }
+                    this.screen = Screen::Home;
+                    this.query.clear();
+                    platform::hide_keyboard();
+                },
+            ));
+        }
+        col.child(self.chip("override-close", "Back".into(), cx, |this, _cx| {
+            this.screen = Screen::Home;
+            this.query.clear();
+            platform::hide_keyboard();
+        }))
+    }
+
+    fn render_widget_menu(&self, id: i32, cx: &mut Context<Self>) -> Div {
+        let widget = self.layout.widget(id).cloned();
+        let title = widget
+            .as_ref()
+            .map(|w| format!("Widget · {}", w.provider_package))
+            .unwrap_or_else(|| "Widget".into());
+        let mut panel = div()
+            .mx_4()
+            .mb_4()
+            .p_4()
+            .rounded_3xl()
+            .bg(rgba(0x1c1c22f5))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_lg().text_color(rgb(0xffffff)).child(title));
+        if let Some(w) = widget {
+            let (sc, sr, page, col, row) = (w.span_cols, w.span_rows, w.page, w.col, w.row);
+            let actions: Vec<(String, String, Box<dyn Fn(&mut Self)>)> = vec![
+                (
+                    "w-wider".into(),
+                    format!("Wider ({sc} cols)"),
+                    Box::new(move |this: &mut Self| {
+                        if let Err(e) = this.layout.resize_widget(id, sc + 1, sr) {
+                            this.set_status(format!("Resize failed: {e}"));
+                        } else {
+                            this.after_layout_change();
+                        }
+                    }),
+                ),
+                (
+                    "w-narrower".into(),
+                    "Narrower".into(),
+                    Box::new(move |this: &mut Self| {
+                        if sc > 1 {
+                            if let Err(e) = this.layout.resize_widget(id, sc - 1, sr) {
+                                this.set_status(format!("Resize failed: {e}"));
+                            } else {
+                                this.after_layout_change();
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "w-taller".into(),
+                    format!("Taller ({sr} rows)"),
+                    Box::new(move |this: &mut Self| {
+                        if let Err(e) = this.layout.resize_widget(id, sc, sr + 1) {
+                            this.set_status(format!("Resize failed: {e}"));
+                        } else {
+                            this.after_layout_change();
+                        }
+                    }),
+                ),
+                (
+                    "w-shorter".into(),
+                    "Shorter".into(),
+                    Box::new(move |this: &mut Self| {
+                        if sr > 1 {
+                            if let Err(e) = this.layout.resize_widget(id, sc, sr - 1) {
+                                this.set_status(format!("Resize failed: {e}"));
+                            } else {
+                                this.after_layout_change();
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "w-left".into(),
+                    "Move left".into(),
+                    Box::new(move |this: &mut Self| {
+                        if col > 0 {
+                            if let Err(e) = this.layout.move_widget(id, page, col - 1, row) {
+                                this.set_status(format!("Move failed: {e}"));
+                            } else {
+                                this.after_layout_change();
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "w-right".into(),
+                    "Move right".into(),
+                    Box::new(move |this: &mut Self| {
+                        if let Err(e) = this.layout.move_widget(id, page, col + 1, row) {
+                            this.set_status(format!("Move failed: {e}"));
+                        } else {
+                            this.after_layout_change();
+                        }
+                    }),
+                ),
+                (
+                    "w-up".into(),
+                    "Move up".into(),
+                    Box::new(move |this: &mut Self| {
+                        if row > 0 {
+                            if let Err(e) = this.layout.move_widget(id, page, col, row - 1) {
+                                this.set_status(format!("Move failed: {e}"));
+                            } else {
+                                this.after_layout_change();
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "w-down".into(),
+                    "Move down".into(),
+                    Box::new(move |this: &mut Self| {
+                        if let Err(e) = this.layout.move_widget(id, page, col, row + 1) {
+                            this.set_status(format!("Move failed: {e}"));
+                        } else {
+                            this.after_layout_change();
+                        }
+                    }),
+                ),
+                (
+                    "w-next-page".into(),
+                    "Move to next page".into(),
+                    Box::new(move |this: &mut Self| {
+                        let target = if page + 1 < this.layout.pages.len() {
+                            page + 1
+                        } else {
+                            this.layout.add_page()
+                        };
+                        match this.layout.first_free_rect(target, sc, sr) {
+                            Some((c, r)) => {
+                                if this.layout.move_widget(id, target, c, r).is_ok() {
+                                    this.page = target;
+                                    this.after_layout_change();
+                                }
+                            }
+                            None => this.set_status("Next page has no room"),
+                        }
+                    }),
+                ),
+                (
+                    "w-remove".into(),
+                    "Remove widget".into(),
+                    Box::new(move |this: &mut Self| {
+                        this.layout.remove_widget(id);
+                        platform::delete_widget(id);
+                        this.widget_menu = None;
+                        this.after_layout_change();
+                        this.set_status("Widget removed");
+                    }),
+                ),
+            ];
+            for (row_id, label, action) in actions {
+                panel = panel.child(self.menu_row(row_id, label, cx, move |this, _cx| {
+                    action(this);
+                }));
+            }
+        }
+        panel.child(
+            self.chip("widget-menu-close", "Close".into(), cx, |this, _cx| {
+                this.widget_menu = None;
+            }),
+        )
+    }
+
+    fn render_pin_prompt(&self, kind: &str, cx: &mut Context<Self>) -> Div {
+        let info = platform::pin_info();
+        let mut parts = info.split('\t');
+        let first = parts.next().unwrap_or("").to_string();
+        let second = parts.next().unwrap_or("").to_string();
+        let third = parts.next().unwrap_or("").to_string();
+        let (title, detail) = if kind == "widget" {
+            ("Add widget to home?".to_string(), second.clone())
+        } else {
+            ("Add shortcut to home?".to_string(), third.clone())
+        };
+        let kind_owned = kind.to_string();
+        div()
+            .mx_4()
+            .mb_4()
+            .p_4()
+            .rounded_3xl()
+            .bg(rgba(0x1c1c22f5))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_lg().text_color(rgb(0xffffff)).child(title))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0xbbbbbb))
+                    .child(format!("{detail} · {first}")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(self.chip("pin-accept", "Add".into(), cx, move |this, _cx| {
+                        if kind_owned == "widget" {
+                            // Bind first; acceptPin completes in
+                            // on_widget_ready with the bound id.
+                            let info = platform::pin_info();
+                            let provider_key = info.split('\t').next().unwrap_or("").to_string();
+                            if this.widget_providers.is_empty() {
+                                this.load_widget_providers();
+                            }
+                            let provider = this
+                                .widget_providers
+                                .iter()
+                                .find(|p| p.key == provider_key)
+                                .cloned();
+                            match provider {
+                                Some(provider) => {
+                                    match platform::start_widget_bind(&provider_key) {
+                                        Ok(id) => {
+                                            this.pending_widget = Some((id, provider));
+                                            this.pending_pin_widget = true;
+                                            this.pin_prompt = None;
+                                        }
+                                        Err(e) => {
+                                            this.set_status(format!("Widget bind failed: {e}"))
+                                        }
+                                    }
+                                }
+                                None => this.set_status("Widget provider not found"),
+                            }
+                        } else {
+                            let info = platform::pin_info();
+                            let mut p = info.split('\t');
+                            let pkg = p.next().unwrap_or("").to_string();
+                            let sid = p.next().unwrap_or("").to_string();
+                            let label = p.next().unwrap_or("Shortcut").to_string();
+                            let app = this
+                                .apps
+                                .keys()
+                                .find(|a| a.package == pkg && a.profile == ProfileId::PERSONAL)
+                                .cloned()
+                                .or_else(|| this.apps.keys().find(|a| a.package == pkg).cloned());
+                            match app {
+                                Some(app) => {
+                                    let placement = Placement::Shortcut(ShortcutPlacement {
+                                        app,
+                                        shortcut_id: sid,
+                                        label,
+                                    });
+                                    let page = this.page;
+                                    if let Some((col, row)) = this.layout.first_free_cell(page) {
+                                        let _ = this
+                                            .layout
+                                            .place(Loc::Home { page, col, row }, placement);
+                                    }
+                                    match platform::accept_pin(0) {
+                                        Ok(()) => {
+                                            this.after_layout_change();
+                                            this.set_status("Shortcut added to home");
+                                        }
+                                        Err(e) => this.set_status(format!("Pin failed: {e}")),
+                                    }
+                                }
+                                None => this.set_status("Shortcut app not found"),
+                            }
+                            this.pin_prompt = None;
+                        }
+                    }))
+                    .child(self.chip("pin-decline", "Cancel".into(), cx, |this, _cx| {
+                        platform::decline_pin();
+                        this.pin_prompt = None;
+                    })),
+            )
     }
 
     fn refresh_icons(&mut self) {
@@ -1545,8 +2723,23 @@ impl Home {
             .iter()
             .map(|(a, i)| (a.clone(), i.clone()))
             .collect();
+        let pack = self.settings.icon_pack.clone().unwrap_or_default();
         for (app, info) in apps {
-            let png = platform::icon_png(&info.key, 144, &shape, themed);
+            let over = self
+                .settings
+                .icon_overrides
+                .get(&app)
+                .cloned()
+                .unwrap_or_default();
+            let png = platform::icon_png(
+                &info.key,
+                &app.component(),
+                144,
+                &shape,
+                themed,
+                &pack,
+                &over,
+            );
             if png.is_empty() {
                 continue;
             }
@@ -1692,6 +2885,57 @@ impl Home {
                     },
                 ));
             }
+            for shortcut in &menu.shortcuts {
+                let sid = shortcut.id.clone();
+                let slabel = shortcut.label.clone();
+                let a = app.clone();
+                panel = panel.child(self.menu_row(
+                    format!("pin-shortcut-{sid}"),
+                    format!("Pin shortcut to home: {slabel}"),
+                    cx,
+                    move |this, _cx| {
+                        let placement = Placement::Shortcut(ShortcutPlacement {
+                            app: a.clone(),
+                            shortcut_id: sid.clone(),
+                            label: slabel.clone(),
+                        });
+                        let page = this.page;
+                        match this.layout.first_free_cell(page) {
+                            Some((col, row)) => {
+                                let loc = Loc::Home { page, col, row };
+                                match this.layout.place(loc, placement) {
+                                    Ok(()) => {
+                                        this.after_layout_change();
+                                        this.set_status("Shortcut pinned to home");
+                                    }
+                                    Err(e) => this.set_status(format!("Pin failed: {e}")),
+                                }
+                            }
+                            None => this.set_status("Home page is full"),
+                        }
+                        this.menu = None;
+                        this.screen = Screen::Home;
+                    },
+                ));
+            }
+            {
+                let a = app.clone();
+                panel = panel.child(self.menu_row(
+                    "menu-icon-override".into(),
+                    "Icon override…".into(),
+                    cx,
+                    move |this, _cx| match &this.settings.icon_pack {
+                        Some(pack) => {
+                            this.override_drawables = platform::pack_drawables(pack);
+                            this.override_app = Some(a.clone());
+                            this.query.clear();
+                            this.menu = None;
+                            this.screen = Screen::OverridePicker;
+                        }
+                        None => this.set_status("Choose an icon pack in Settings first"),
+                    },
+                ));
+            }
             match menu.source {
                 Source::Drawer => {
                     let a = app.clone();
@@ -1830,6 +3074,32 @@ impl Home {
             ));
         }
 
+        if let Some(sc) = &menu.shortcut {
+            let sc2 = sc.clone();
+            panel = panel.child(self.menu_row(
+                "menu-shortcut-open".into(),
+                "Open shortcut".into(),
+                cx,
+                move |this, _cx| {
+                    this.launch_shortcut_placement(&sc2);
+                },
+            ));
+            if let Source::Home(loc) = menu.source {
+                panel = panel.child(self.menu_row(
+                    "menu-shortcut-remove".into(),
+                    "Remove from home".into(),
+                    cx,
+                    move |this, _cx| {
+                        match this.layout.remove_at(loc) {
+                            Ok(_) => this.after_layout_change(),
+                            Err(e) => this.set_status(format!("Remove failed: {e}")),
+                        }
+                        this.menu = None;
+                    },
+                ));
+            }
+        }
+
         if let Some(fid) = menu.folder {
             panel = panel.child(self.menu_row(
                 "menu-folder-open".into(),
@@ -1907,6 +3177,7 @@ impl Render for Home {
         }
         self.last_render = Some(now);
         self.drain_text();
+        self.sync_widget_overlay();
 
         if !self.poll_started {
             self.poll_started = true;
@@ -1963,6 +3234,8 @@ impl Render for Home {
             Screen::Home => self.render_home(cx).into_any_element(),
             Screen::Drawer => self.render_drawer(cx).into_any_element(),
             Screen::Settings => self.render_settings(cx).into_any_element(),
+            Screen::Widgets => self.render_widgets(cx).into_any_element(),
+            Screen::OverridePicker => self.render_override_picker(cx).into_any_element(),
         };
 
         let mut root = div()
@@ -2021,6 +3294,7 @@ impl Render for Home {
                 title: menu.title.clone(),
                 app: menu.app.clone(),
                 folder: menu.folder,
+                shortcut: menu.shortcut.clone(),
                 source: menu.source,
                 shortcuts: menu
                     .shortcuts
@@ -2042,10 +3316,62 @@ impl Render for Home {
                     .child(self.render_menu_overlay(&snapshot, cx)),
             );
         }
+        if self.screen == Screen::Home {
+            // Placeholder under each native widget view: visible if
+            // the provider view fails, and marks the occupied rect.
+            let cw = self.cell_w();
+            let ch = self.cell_h();
+            for w in &self.layout.widgets {
+                if w.page != self.page {
+                    continue;
+                }
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(16.0 + w.col as f32 * cw + self.page_offset + 4.0))
+                        .top(px(self.grid_top() + w.row as f32 * ch + 4.0))
+                        .w(px(w.span_cols as f32 * cw - 8.0))
+                        .h(px(w.span_rows as f32 * ch - 8.0))
+                        .rounded_2xl()
+                        .bg(rgba(0xffffff14))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(rgb(0xaaaaaa))
+                        .child(w.provider_package.clone()),
+                );
+            }
+        }
+        if let Some(id) = self.widget_menu {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .bg(rgba(0x00000055))
+                    .child(self.render_widget_menu(id, cx)),
+            );
+        }
+        if let Some(kind) = self.pin_prompt.clone() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .bg(rgba(0x00000055))
+                    .child(self.render_pin_prompt(&kind, cx)),
+            );
+        }
         if let Some(drag) = &self.drag {
             let ghost = match &drag.placement {
                 Placement::App(app) => self.icon_el(app, 56.0),
                 Placement::Folder(id) => self.folder_icon_el(*id, 56.0),
+                Placement::Shortcut(sc) => self.icon_el(&sc.app, 56.0),
             };
             root = root.child(
                 div()

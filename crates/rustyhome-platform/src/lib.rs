@@ -41,6 +41,37 @@ pub struct Shortcut {
     pub label: String,
 }
 
+/// One app-widget provider, as enumerated by the widget bridge.
+#[derive(Clone, Debug)]
+pub struct WidgetProvider {
+    /// Opaque key understood by [`start_widget_bind`]
+    /// (`pkg/class@serial`).
+    pub key: String,
+    pub label: String,
+    pub package: String,
+    pub class: String,
+    pub profile_id: i32,
+    pub profile_serial: i64,
+    pub min_width_dp: i32,
+    pub min_height_dp: i32,
+    pub max_width_dp: i32,
+    pub max_height_dp: i32,
+    pub target_cell_w: i32,
+    pub target_cell_h: i32,
+    /// AppWidgetProviderInfo resizeMode bitmask (1=h, 2=v).
+    pub resize_mode: i32,
+    /// Configure activity component `pkg/class`, empty if none.
+    pub configure: String,
+    pub icon_png: Vec<u8>,
+}
+
+/// One installed icon pack.
+#[derive(Clone, Debug)]
+pub struct IconPack {
+    pub package: String,
+    pub label: String,
+}
+
 /// Safe-area insets in logical pixels.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Insets {
@@ -84,6 +115,92 @@ mod android_impl {
             let cls = jni_helpers::find_app_class(env, BRIDGE)?;
             f(env, &activity, &cls)
         })
+    }
+
+    /// Like [`with_bridge`] but for the M2 bridge classes
+    /// (WidgetBridge / BadgeBridge / IconPackBridge).
+    fn with_class<T>(
+        class: &str,
+        f: impl for<'local> FnOnce(
+            &mut jni::Env<'local>,
+            &jni::objects::JObject<'local>,
+            &jni::objects::JClass<'local>,
+        ) -> Result<T, String>,
+    ) -> Result<T, String> {
+        jni_helpers::with_env(|env| {
+            let activity = jni_helpers::activity(env)?;
+            let cls = jni_helpers::find_app_class(env, class)?;
+            f(env, &activity, &cls)
+        })
+    }
+
+    fn call_class_string_activity(
+        class: &str,
+        method: &'static jni::strings::JNIStr,
+    ) -> Result<String, String> {
+        with_class(class, |env, activity, cls| {
+            call_string(
+                env,
+                cls,
+                method,
+                jni::jni_sig!("(Landroid/app/Activity;)Ljava/lang/String;"),
+                &[JValue::Object(activity)],
+            )
+        })
+    }
+
+    fn call_class_string_activity_str(
+        class: &str,
+        method: &'static jni::strings::JNIStr,
+        arg: &str,
+    ) -> Result<String, String> {
+        with_class(class, |env, activity, cls| {
+            let j_arg = env.new_string(arg).map_err(|e| e.to_string())?;
+            call_string(
+                env,
+                cls,
+                method,
+                jni::jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)Ljava/lang/String;"),
+                &[JValue::Object(activity), JValue::Object(&j_arg)],
+            )
+        })
+    }
+
+    fn call_class_bool(class: &str, method: &'static jni::strings::JNIStr) -> bool {
+        jni_helpers::with_env(|env| {
+            let activity = jni_helpers::activity(env)?;
+            let cls = jni_helpers::find_app_class(env, class)?;
+            env.call_static_method(
+                &cls,
+                method,
+                jni::jni_sig!("(Landroid/app/Activity;)Z"),
+                &[JValue::Object(&activity)],
+            )
+            .and_then(|v| v.z())
+            .map_err(|e| {
+                env.exception_clear();
+                e.to_string()
+            })
+        })
+        .unwrap_or(false)
+    }
+
+    fn call_class_void_activity(class: &str, method: &'static jni::strings::JNIStr) {
+        let _ = jni_helpers::with_env(|env| {
+            let activity = jni_helpers::activity(env)?;
+            let cls = jni_helpers::find_app_class(env, class)?;
+            env.call_static_method(
+                &cls,
+                method,
+                jni::jni_sig!("(Landroid/app/Activity;)V"),
+                &[JValue::Object(&activity)],
+            )
+            .map_err(|e| {
+                env.exception_clear();
+                e.to_string()
+            })?;
+            Ok(())
+        });
     }
 
     /// Call a bridge method returning String with pre-built arguments.
@@ -257,8 +374,50 @@ mod android_impl {
     /// render as circle). `themed` uses the monochrome layer on a solid
     /// system-tinted background where available (API 33+ adaptive icons).
     /// Empty vec if the key is unknown or rendering failed.
-    pub fn icon_png(key: &str, size_px: u32, shape: &str, themed: bool) -> Vec<u8> {
+    pub fn icon_png(
+        key: &str,
+        component: &str,
+        size_px: u32,
+        shape: &str,
+        themed: bool,
+        pack: &str,
+        override_drawable: &str,
+    ) -> Vec<u8> {
         let size = size_px.min(i32::MAX as u32) as i32;
+        // Icon pack first (M2): a mapped/override drawable wins; empty
+        // result falls back to the system icon below.
+        if !pack.is_empty() {
+            let packed = with_class("dev.rustyhome.IconPackBridge", |env, activity, cls| {
+                let j_pack = env.new_string(pack).map_err(|e| e.to_string())?;
+                let j_comp = env.new_string(component).map_err(|e| e.to_string())?;
+                let j_over = env
+                    .new_string(override_drawable)
+                    .map_err(|e| e.to_string())?;
+                let j_shape = env.new_string(shape).map_err(|e| e.to_string())?;
+                call_string(
+                    env,
+                    cls,
+                    jni::jni_str!("iconPng"),
+                    jni::jni_sig!(
+                        "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)Ljava/lang/String;"
+                    ),
+                    &[
+                        JValue::Object(activity),
+                        JValue::Object(&j_pack),
+                        JValue::Object(&j_comp),
+                        JValue::Object(&j_over),
+                        JValue::Int(size),
+                        JValue::Object(&j_shape),
+                    ],
+                )
+            });
+            if let Ok(b64) = packed {
+                let png = b64_decode(&b64);
+                if !png.is_empty() {
+                    return png;
+                }
+            }
+        }
         let result = with_bridge(|env, activity, cls| {
             let j_key = env.new_string(key).map_err(|e| e.to_string())?;
             let j_shape = env.new_string(shape).map_err(|e| e.to_string())?;
@@ -410,6 +569,217 @@ mod android_impl {
             .unwrap_or(0)
     }
 
+    // ---- M2: widgets ----
+    pub fn list_widget_providers() -> Vec<WidgetProvider> {
+        let raw = match call_class_string_activity(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("listProviders"),
+        ) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        for line in raw.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            let get = |i: usize| parts.get(i).copied().unwrap_or("");
+            let num = |i: usize| get(i).trim().parse::<i64>().unwrap_or(0);
+            out.push(WidgetProvider {
+                key: parts[0].to_string(),
+                label: parts[1].to_string(),
+                package: parts[2].to_string(),
+                class: parts[3].to_string(),
+                profile_id: num(4) as i32,
+                profile_serial: num(5),
+                min_width_dp: num(6) as i32,
+                min_height_dp: num(7) as i32,
+                max_width_dp: num(8) as i32,
+                max_height_dp: num(9) as i32,
+                target_cell_w: num(10) as i32,
+                target_cell_h: num(11) as i32,
+                resize_mode: num(12) as i32,
+                configure: get(13).to_string(),
+                icon_png: b64_decode(get(14)),
+            });
+        }
+        out
+    }
+
+    /// Allocate + bind a widget; completion arrives as a
+    /// `widget_ready <id> <providerKey>` / `widget_cancelled <id>`
+    /// platform event. Returns the allocated appWidgetId.
+    pub fn start_widget_bind(provider_key: &str) -> Result<i32, String> {
+        let raw = call_class_string_activity_str(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("startBind"),
+            provider_key,
+        )?;
+        raw.trim()
+            .parse::<i32>()
+            .map_err(|_| raw.trim().to_string())
+    }
+
+    /// Position the native widget overlay. Spec lines:
+    /// `id,x,y,w,h,visible` in logical pixels (dp).
+    pub fn sync_widgets(spec: &str) {
+        let _ = with_class("dev.rustyhome.WidgetBridge", |env, activity, cls| {
+            let j_spec = env.new_string(spec).map_err(|e| e.to_string())?;
+            env.call_static_method(
+                cls,
+                jni::jni_str!("syncWidgets"),
+                jni::jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)V"),
+                &[JValue::Object(activity), JValue::Object(&j_spec)],
+            )
+            .map_err(|e| {
+                env.exception_clear();
+                e.to_string()
+            })?;
+            Ok(())
+        });
+    }
+
+    pub fn delete_widget(id: i32) {
+        let _ = with_class("dev.rustyhome.WidgetBridge", |env, activity, cls| {
+            call_string(
+                env,
+                cls,
+                jni::jni_str!("deleteWidget"),
+                jni::jni_sig!("(Landroid/app/Activity;I)Ljava/lang/String;"),
+                &[JValue::Object(activity), JValue::Int(id)],
+            )
+        });
+    }
+
+    // ---- M2: pin requests + backup + profiles (WidgetBridge) ----
+    pub fn pin_info() -> String {
+        call_class_string_activity("dev.rustyhome.WidgetBridge", jni::jni_str!("pinInfo"))
+            .unwrap_or_default()
+    }
+    pub fn accept_pin(app_widget_id: i32) -> Result<(), String> {
+        status(with_class(
+            "dev.rustyhome.WidgetBridge",
+            |env, activity, cls| {
+                call_string(
+                    env,
+                    cls,
+                    jni::jni_str!("acceptPin"),
+                    jni::jni_sig!("(Landroid/app/Activity;I)Ljava/lang/String;"),
+                    &[JValue::Object(activity), JValue::Int(app_widget_id)],
+                )
+            },
+        ))
+    }
+    pub fn decline_pin() {
+        let _ =
+            call_class_string_activity("dev.rustyhome.WidgetBridge", jni::jni_str!("declinePin"));
+    }
+    pub fn export_layout(text: &str) {
+        let _ = call_class_string_activity_str(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("exportLayout"),
+            text,
+        );
+    }
+    pub fn import_layout() {
+        let _ =
+            call_class_string_activity("dev.rustyhome.WidgetBridge", jni::jni_str!("importLayout"));
+    }
+    pub fn take_imported_layout() -> Option<String> {
+        call_class_string_activity(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("takeImportedLayout"),
+        )
+        .ok()
+        .filter(|s| !s.is_empty())
+    }
+    pub fn set_profile_quiet(profile_id: i32, quiet: bool) -> Result<(), String> {
+        status(with_class(
+            "dev.rustyhome.WidgetBridge",
+            |env, activity, cls| {
+                call_string(
+                    env,
+                    cls,
+                    jni::jni_str!("setProfileQuiet"),
+                    jni::jni_sig!("(Landroid/app/Activity;IZ)Ljava/lang/String;"),
+                    &[
+                        JValue::Object(activity),
+                        JValue::Int(profile_id),
+                        JValue::Bool(quiet),
+                    ],
+                )
+            },
+        ))
+    }
+
+    // ---- M2: badges (opt-in, count-only) ----
+    pub fn badge_counts() -> Vec<(String, i32, u32)> {
+        let raw = match call_class_string_activity(
+            "dev.rustyhome.BadgeBridge",
+            jni::jni_str!("counts"),
+        ) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        raw.lines()
+            .filter_map(|line| {
+                let mut p = line.split('\t');
+                let pkg = p.next()?.to_string();
+                let profile: i32 = p.next()?.trim().parse().ok()?;
+                let count: u32 = p.next()?.trim().parse().ok()?;
+                Some((pkg, profile, count))
+            })
+            .collect()
+    }
+    pub fn notification_access_enabled() -> bool {
+        call_class_bool("dev.rustyhome.BadgeBridge", jni::jni_str!("accessEnabled"))
+    }
+    pub fn open_notification_access_settings() {
+        call_class_void_activity(
+            "dev.rustyhome.BadgeBridge",
+            jni::jni_str!("openAccessSettings"),
+        );
+    }
+
+    // ---- M2: icon packs ----
+    pub fn list_icon_packs() -> Vec<IconPack> {
+        let raw = match call_class_string_activity(
+            "dev.rustyhome.IconPackBridge",
+            jni::jni_str!("listPacks"),
+        ) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        raw.lines()
+            .filter_map(|line| {
+                let mut p = line.splitn(2, '\t');
+                let package = p.next()?.to_string();
+                if package.is_empty() {
+                    return None;
+                }
+                Some(IconPack {
+                    package,
+                    label: p.next().unwrap_or("").to_string(),
+                })
+            })
+            .collect()
+    }
+    pub fn pack_drawables(pack: &str) -> Vec<String> {
+        match call_class_string_activity_str(
+            "dev.rustyhome.IconPackBridge",
+            jni::jni_str!("packDrawables"),
+            pack,
+        ) {
+            Ok(raw) => raw
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(|l| l.to_string())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     pub fn safe_area() -> Insets {
         if let Some(platform) = jni_helpers::platform() {
             if let Some(win) = platform.primary_window() {
@@ -463,7 +833,15 @@ mod stub {
     pub fn load_apps() -> Result<Vec<AppEntry>, String> {
         Err("not Android".into())
     }
-    pub fn icon_png(_key: &str, _size_px: u32, _shape: &str, _themed: bool) -> Vec<u8> {
+    pub fn icon_png(
+        _key: &str,
+        _component: &str,
+        _size_px: u32,
+        _shape: &str,
+        _themed: bool,
+        _pack: &str,
+        _override_drawable: &str,
+    ) -> Vec<u8> {
         Vec::new()
     }
     pub fn launch_app(_key: &str) -> Result<(), String> {
@@ -503,6 +881,43 @@ mod stub {
     pub fn safe_area() -> Insets {
         Insets::default()
     }
+    pub fn list_widget_providers() -> Vec<WidgetProvider> {
+        Vec::new()
+    }
+    pub fn start_widget_bind(_provider_key: &str) -> Result<i32, String> {
+        Err("not Android".into())
+    }
+    pub fn sync_widgets(_spec: &str) {}
+    pub fn delete_widget(_id: i32) {}
+    pub fn pin_info() -> String {
+        String::new()
+    }
+    pub fn accept_pin(_app_widget_id: i32) -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn decline_pin() {}
+    pub fn export_layout(_text: &str) {}
+    pub fn import_layout() {}
+    pub fn take_imported_layout() -> Option<String> {
+        None
+    }
+    pub fn set_profile_quiet(_profile_id: i32, _quiet: bool) -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn badge_counts() -> Vec<(String, i32, u32)> {
+        Vec::new()
+    }
+    pub fn notification_access_enabled() -> bool {
+        false
+    }
+    pub fn open_notification_access_settings() {}
+    pub fn list_icon_packs() -> Vec<IconPack> {
+        Vec::new()
+    }
+    pub fn pack_drawables(_pack: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     pub fn show_keyboard() {}
     pub fn hide_keyboard() {}
     pub fn keyboard_height() -> f32 {
