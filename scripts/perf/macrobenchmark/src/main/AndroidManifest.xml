@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Reference only — not wired. See ../../README.md / docs/PERFORMANCE.md §7.
+     The benchmark test APK is a separate package; it never ships and
+     adds no permissions to dev.rustyhome itself. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application
+        android:label="rustyhome benchmark"
+        android:supportsRtl="true" />
+</manifest>
