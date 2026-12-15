@@ -15,5 +15,20 @@ public final class MainActivity extends GpuiInputActivity {
         // Wallpaper behind the home screen (M0 transparency test).
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER);
         super.onCreate(state);
+        // Start receiving LauncherApps package callbacks; Rust drains
+        // the queue via poll_events.
+        LauncherBridge.ensureCallbacks(this);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        LauncherBridge.queueEvent("resume");
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        LauncherBridge.queueEvent("trim");
     }
 }
