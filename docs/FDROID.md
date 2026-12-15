@@ -13,7 +13,7 @@ targets, very different readiness:
 
 ## What is already right
 
-- Zero permissions, no `INTERNET`, no ads/trackers/analytics, no
+- No `INTERNET`; only two signature-level HOME-role permission declarations (widget hosting, private space), no ads/trackers/analytics, no
   proprietary dependencies (framework APIs only, no AndroidX, no Play
   Services). No anti-features to declare.
 - Literal `versionName`/`versionCode` in

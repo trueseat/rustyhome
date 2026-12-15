@@ -1,7 +1,7 @@
 # rustyhome — release and signing
 
-Status: prepared 2026-12-15 on branch `release-prep`, before the first
-signed release. Distribution decision D3 in [PLAN.md](PLAN.md):
+Status: first signed release **0.2.0 / versionCode 200** cut
+2026-12-15. Distribution decision D3 in [PLAN.md](PLAN.md):
 GitHub-first, dedicated signing key, cert fingerprint published and
 pinned, no in-app updater (no `INTERNET` permission, ever).
 
@@ -54,9 +54,8 @@ versionCode = major*10000 + minor*100 + patch     (0.2.0 -> 200)
 
 Pre-release debug builds used small codes (M0 = 1, M1 = 2,
 `0.1.0-m1`). The first signed release jumps to its scheme value, so
-codes stay monotonic. Suggested first signed release: **0.2.0 /
-versionCode 200** after M2, or 0.1.0 / 100 if M1 is released as-is —
-owner's call, but never reuse a code.
+codes stay monotonic. First signed release: **0.2.0 / versionCode 200** (2026-12-15,
+after M2). Never reuse a code.
 
 ## Release procedure
 
@@ -70,12 +69,14 @@ owner's call, but never reuse a code.
    NDK r27 pinned, cargo-ndk 4.1.2 pinned) → signed
    `assembleRelease` (keystore decoded from secrets; Gradle reads
    `RUSTYHOME_KEYSTORE_PATH` / `RUSTYHOME_KEYSTORE_PASSWORD` /
-   `RUSTYHOME_KEY_ALIAS`) → verify zero permissions and signer
+   `RUSTYHOME_KEY_ALIAS`) → verify the exact two-permission allow-list and signer
    fingerprint → `rustyhome-<version>-arm64-v8a.apk` +
    `SHA256SUMS.txt` uploaded to the release.
 4. Verify the release assets by download: `sha256sum -c
    SHA256SUMS.txt`, `apksigner verify --print-certs` fingerprint
-   equals the pinned value above, `aapt2 dump permissions` empty.
+   equals the pinned value above, `aapt2 dump permissions` shows exactly the two
+   signature-level declarations (`BIND_APPWIDGET`,
+   `ACCESS_HIDDEN_PROFILES`) and no `INTERNET`.
 5. Add the APK to the owner's F-Droid repo (see
    [FDROID.md](FDROID.md)).
 

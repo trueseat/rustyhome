@@ -25,7 +25,9 @@ Description: |-
 
   * No telemetry, no reporting, no ads
   * No internet connection: the app does not request the INTERNET
-    permission at all, and declares zero permissions
+    permission at all; the only declarations are two
+    signature-level HOME-role permissions (widget hosting,
+    private space) that grant no data access
   * No log scraping: nothing leaves the device, ever
 
   Privacy is not a setting; it is the absence of the code and

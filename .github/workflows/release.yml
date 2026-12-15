@@ -49,11 +49,27 @@ jobs:
       - name: Privacy gates (manifest allow-list, telemetry grep)
         run: |
           set -e
-          if grep -q 'uses-permission' android/app/src/main/AndroidManifest.xml; then
-            echo "FAIL: manifest declares a permission (allow-list is empty)"
-            grep 'uses-permission' android/app/src/main/AndroidManifest.xml
-            exit 1
-          fi
+          # Exact permission allow-list, same as android.yml: the two
+          # signature-level HOME-role permissions widget hosting /
+          # private space need. Anything else, INTERNET above all,
+          # fails the build.
+          python3 - <<'PYEOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          ns = "{http://schemas.android.com/apk/res/android}name"
+          root = ET.parse("android/app/src/main/AndroidManifest.xml").getroot()
+          declared = {el.get(ns) for el in root.iter("uses-permission")}
+          allowed = {
+              "android.permission.BIND_APPWIDGET",
+              "android.permission.ACCESS_HIDDEN_PROFILES",
+          }
+          if declared != allowed:
+              print(f"FAIL: manifest permissions {sorted(declared)} "
+                    f"!= allow-list {sorted(allowed)}")
+              sys.exit(1)
+          print("manifest permission allow-list ok:", sorted(declared))
+          PYEOF
           if grep -rniE 'reqwest|hyper|TcpStream|UdpSocket|analytics|telemetry|crashlytics|sentry|firebase' \
               crates vendor/gpui-mobile/src android/app/src/main/java; then
             echo "FAIL: network/telemetry marker found"
@@ -125,10 +141,18 @@ jobs:
           ls -lh "$APK"
           PERMS=$("$ANDROID_HOME/build-tools/35.0.0/aapt2" dump permissions "$APK" || true)
           echo "permissions: ${PERMS:-<none>}"
-          if echo "$PERMS" | grep -q 'uses-permission'; then
-            echo "FAIL: release APK declares permissions"
+          # Exact allow-list: only the two signature-level HOME-role
+          # declarations; no INTERNET or anything else.
+          DECLARED=$(echo "$PERMS" | sed -n "s/.*uses-permission: name='\([^']*\)'.*/\1/p" | sort)
+          EXPECTED=$(printf '%s\n' \
+            "android.permission.ACCESS_HIDDEN_PROFILES" \
+            "android.permission.BIND_APPWIDGET" | sort)
+          if [ "$DECLARED" != "$EXPECTED" ]; then
+            echo "FAIL: APK permissions != allow-list"
+            echo "declared: $DECLARED"
             exit 1
           fi
+          echo "APK permission allow-list ok"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | tee certs.txt
           ACTUAL=$(grep -oE 'SHA-256 digest: [0-9a-f]+' certs.txt | head -1 | awk '{print $3}')
           echo "signer SHA-256: $ACTUAL"

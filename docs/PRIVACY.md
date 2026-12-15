@@ -34,7 +34,7 @@ M2 notes, to be confirmed when those features land:
 ## No-internet proof (check it yourself)
 
 ```sh
-aapt2 dump permissions rustyhome-<version>-arm64-v8a.apk   # empty
+aapt2 dump permissions rustyhome-<version>-arm64-v8a.apk   # exactly BIND_APPWIDGET + ACCESS_HIDDEN_PROFILES
 apksigner verify --print-certs rustyhome-<version>-arm64-v8a.apk
 sha256sum -c SHA256SUMS.txt
 ```
