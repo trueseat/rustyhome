@@ -1,4 +1,5 @@
-//! Launcher state model: home pages, dock, folders, settings.
+//! Launcher state model: home pages, dock, folders, widgets, pinned
+//! shortcuts, settings.
 //!
 //! Pure data + invariant-preserving operations. No GPUI, no Android,
 //! no I/O. Identity is component + profile everywhere (RESEARCH.md §5):
@@ -78,6 +79,105 @@ pub struct FolderId(pub u64);
 pub enum Placement {
     App(AppId),
     Folder(FolderId),
+    Shortcut(ShortcutPlacement),
+}
+
+/// A pinned app shortcut (Android `ShortcutInfo` pinned via
+/// `LauncherApps.pinShortcuts`).
+///
+/// Identity is the owning app (component + profile) plus the system
+/// shortcut id; `label` is the display label captured at pin time.
+/// Shortcuts are single-cell placements like apps, but folders contain
+/// apps only, so a shortcut can never be foldered
+/// (see [`Layout::drop_on`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutPlacement {
+    pub app: AppId,
+    pub shortcut_id: String,
+    pub label: String,
+}
+
+impl ShortcutPlacement {
+    pub fn validate(&self) -> Result<(), LayoutError> {
+        self.app.validate()?;
+        if self.shortcut_id.is_empty() || self.shortcut_id.len() > 256 {
+            return Err(LayoutError::InvalidShortcut(self.shortcut_id.clone()));
+        }
+        if self.label.chars().count() > 128 {
+            return Err(LayoutError::InvalidShortcut(self.label.clone()));
+        }
+        Ok(())
+    }
+}
+
+/// One hosted app widget on a home page. `app_widget_id` is the
+/// system-allocated id (`AppWidgetHost`); it is the widget's identity
+/// in the layout and must be unique. The provider component + profile
+/// are kept so the layout stays meaningful (and restorable) even if
+/// the host id has to be re-bound after a restore. Widgets occupy a
+/// `span_cols` x `span_rows` rectangle of home cells; no cell
+/// placement may sit under a widget and widgets never overlap.
+/// Widgets live on home pages only, never in the dock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WidgetPlacement {
+    pub app_widget_id: i32,
+    pub provider_package: String,
+    pub provider_class: String,
+    pub profile: ProfileId,
+    pub page: usize,
+    pub col: u8,
+    pub row: u8,
+    pub span_cols: u8,
+    pub span_rows: u8,
+}
+
+impl WidgetPlacement {
+    /// Field-level validity (provider component, non-zero span).
+    /// Bounds and overlap against a concrete layout are checked by
+    /// [`Layout::place_widget`] / [`Layout::validate`].
+    pub fn validate(&self) -> Result<(), LayoutError> {
+        if self.provider_package.is_empty()
+            || self.provider_package.len() > 255
+            || self.provider_package.contains('/')
+        {
+            return Err(LayoutError::InvalidWidget(self.provider_package.clone()));
+        }
+        if self.provider_class.is_empty()
+            || self.provider_class.len() > 512
+            || self.provider_class.contains('/')
+        {
+            return Err(LayoutError::InvalidWidget(self.provider_class.clone()));
+        }
+        if self.span_cols == 0 || self.span_rows == 0 {
+            return Err(LayoutError::InvalidWidget(format!(
+                "span {}x{}",
+                self.span_cols, self.span_rows
+            )));
+        }
+        Ok(())
+    }
+
+    /// `provider_package/provider_class`, the Android component
+    /// flattening.
+    pub fn provider_component(&self) -> String {
+        format!("{}/{}", self.provider_package, self.provider_class)
+    }
+
+    fn covers(&self, page: usize, col: u8, row: u8) -> bool {
+        self.page == page
+            && col >= self.col
+            && (col as u16) < self.col as u16 + self.span_cols as u16
+            && row >= self.row
+            && (row as u16) < self.row as u16 + self.span_rows as u16
+    }
+
+    fn overlaps(&self, page: usize, col: u8, row: u8, span_cols: u8, span_rows: u8) -> bool {
+        self.page == page
+            && (col as u16) < self.col as u16 + self.span_cols as u16
+            && (self.col as u16) < col as u16 + span_cols as u16
+            && (row as u16) < self.row as u16 + self.span_rows as u16
+            && (self.row as u16) < row as u16 + span_rows as u16
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +241,9 @@ pub struct Layout {
     pub pages: Vec<Page>,
     pub dock: Vec<Option<Placement>>,
     pub folders: BTreeMap<FolderId, Folder>,
+    /// Hosted widgets, in placement order. Kept out of `pages` because
+    /// a widget spans a rectangle, not one cell.
+    pub widgets: Vec<WidgetPlacement>,
     pub next_folder_id: u64,
 }
 
@@ -149,7 +252,10 @@ pub enum LayoutError {
     InvalidAppId(String),
     InvalidGrid(GridSpec),
     NoSuchPage(usize),
-    CellOutOfBounds { col: u8, row: u8 },
+    CellOutOfBounds {
+        col: u8,
+        row: u8,
+    },
     CellOccupied(Loc),
     CellEmpty(Loc),
     NoSuchDockSlot(usize),
@@ -159,6 +265,37 @@ pub enum LayoutError {
     LastPage,
     DockWouldLoseItems,
     InvalidFolderName,
+    InvalidShortcut(String),
+    /// Drop-on foldering was attempted with a pinned shortcut on one
+    /// side. Folders contain apps only; move (swap) the shortcut
+    /// instead of dropping onto / from it.
+    ShortcutNotFolderable,
+    InvalidWidget(String),
+    DuplicateWidget(i32),
+    NoSuchWidget(i32),
+    /// The widget rectangle does not fit inside the grid.
+    WidgetOutOfBounds {
+        page: usize,
+        col: u8,
+        row: u8,
+        span_cols: u8,
+        span_rows: u8,
+    },
+    /// The widget rectangle overlaps a cell placement or another
+    /// widget.
+    WidgetOverlap {
+        page: usize,
+        col: u8,
+        row: u8,
+        span_cols: u8,
+        span_rows: u8,
+    },
+    /// A cell placement was attempted on a home cell covered by a
+    /// widget. Move or remove the widget first.
+    CellCoveredByWidget(Loc),
+    /// A grid resize was refused because this widget's span cannot
+    /// fit the new grid at all; nothing was changed.
+    WidgetTooLargeForGrid(i32),
 }
 
 impl fmt::Display for LayoutError {
@@ -184,6 +321,7 @@ pub struct PruneReport {
     pub placements_removed: usize,
     pub folder_items_removed: usize,
     pub folders_dissolved: usize,
+    pub widgets_removed: usize,
 }
 
 impl Layout {
@@ -194,6 +332,7 @@ impl Layout {
             grid,
             pages: vec![Page::default()],
             folders: BTreeMap::new(),
+            widgets: Vec::new(),
             next_folder_id: 1,
         })
     }
@@ -222,6 +361,7 @@ impl Layout {
                     }
                     Ok(())
                 }
+                Placement::Shortcut(shortcut) => shortcut.validate(),
             }
         };
         for page in &self.pages {
@@ -234,6 +374,51 @@ impl Layout {
         }
         for slot in self.dock.iter().flatten() {
             check(slot)?;
+        }
+        let mut widget_ids: HashSet<i32> = HashSet::new();
+        for widget in &self.widgets {
+            widget.validate()?;
+            if !widget_ids.insert(widget.app_widget_id) {
+                return Err(LayoutError::DuplicateWidget(widget.app_widget_id));
+            }
+            if widget.page >= self.pages.len() {
+                return Err(LayoutError::NoSuchPage(widget.page));
+            }
+            if widget.col as u16 + widget.span_cols as u16 > self.grid.cols as u16
+                || widget.row as u16 + widget.span_rows as u16 > self.grid.rows as u16
+            {
+                return Err(LayoutError::WidgetOutOfBounds {
+                    page: widget.page,
+                    col: widget.col,
+                    row: widget.row,
+                    span_cols: widget.span_cols,
+                    span_rows: widget.span_rows,
+                });
+            }
+            // No cell placement under a widget, no widget on a widget.
+            let covered_cell = self.pages[widget.page]
+                .cells
+                .keys()
+                .any(|&(col, row)| widget.covers(widget.page, col, row));
+            let covered_widget = self.widgets.iter().any(|other| {
+                other.app_widget_id != widget.app_widget_id
+                    && other.overlaps(
+                        widget.page,
+                        widget.col,
+                        widget.row,
+                        widget.span_cols,
+                        widget.span_rows,
+                    )
+            });
+            if covered_cell || covered_widget {
+                return Err(LayoutError::WidgetOverlap {
+                    page: widget.page,
+                    col: widget.col,
+                    row: widget.row,
+                    span_cols: widget.span_cols,
+                    span_rows: widget.span_rows,
+                });
+            }
         }
         for folder in self.folders.values() {
             if folder.items.is_empty() || folder.name.chars().count() > 64 {
@@ -314,7 +499,23 @@ impl Layout {
                     Err(LayoutError::NoSuchFolder(*id))
                 }
             }
+            Placement::Shortcut(shortcut) => shortcut.validate(),
         }
+    }
+
+    /// The widget covering a home cell, if any. Dock cells are never
+    /// covered.
+    pub fn widget_at(&self, page: usize, col: u8, row: u8) -> Option<&WidgetPlacement> {
+        self.widgets.iter().find(|w| w.covers(page, col, row))
+    }
+
+    fn check_not_covered(&self, loc: Loc) -> Result<(), LayoutError> {
+        if let Loc::Home { page, col, row } = loc {
+            if self.widget_at(page, col, row).is_some() {
+                return Err(LayoutError::CellCoveredByWidget(loc));
+            }
+        }
+        Ok(())
     }
 
     pub fn place(&mut self, loc: Loc, placement: Placement) -> Result<(), LayoutError> {
@@ -322,6 +523,7 @@ impl Layout {
         if self.get(loc)?.is_some() {
             return Err(LayoutError::CellOccupied(loc));
         }
+        self.check_not_covered(loc)?;
         self.set(loc, Some(placement))
     }
 
@@ -340,7 +542,9 @@ impl Layout {
         Ok(removed)
     }
 
-    /// Drag semantics: move to an empty cell, swap with an occupied one.
+    /// Drag semantics: move to an empty cell, swap with an occupied
+    /// one. Refused onto a widget-covered cell (widgets move via
+    /// [`Layout::move_widget`], never by swapping with a cell).
     pub fn move_placement(&mut self, from: Loc, to: Loc) -> Result<(), LayoutError> {
         if from == to {
             return Ok(());
@@ -349,6 +553,7 @@ impl Layout {
             .get(from)?
             .cloned()
             .ok_or(LayoutError::CellEmpty(from))?;
+        self.check_not_covered(to)?;
         let target = self.get(to)?.cloned();
         self.set(to, Some(moving))?;
         self.set(from, target)
@@ -359,6 +564,13 @@ impl Layout {
     /// folder+app adds the app and the folder ends up at `to`,
     /// folder+folder merges into the target folder.
     /// Returns the surviving folder id.
+    ///
+    /// Pinned shortcuts cannot be foldered (folders contain apps
+    /// only, and silently converting a shortcut into its app would
+    /// destroy the pin), so any drop with a shortcut on either side
+    /// is refused with [`LayoutError::ShortcutNotFolderable`]; the UI
+    /// should fall back to a swap ([`Layout::move_placement`]).
+    /// Drops onto widget-covered cells are refused likewise.
     pub fn drop_on(
         &mut self,
         from: Loc,
@@ -368,11 +580,16 @@ impl Layout {
         if from == to {
             return Err(LayoutError::CellOccupied(to));
         }
+        self.check_not_covered(from)?;
+        self.check_not_covered(to)?;
         let source = self
             .get(from)?
             .cloned()
             .ok_or(LayoutError::CellEmpty(from))?;
         let target = self.get(to)?.cloned().ok_or(LayoutError::CellEmpty(to))?;
+        if matches!(source, Placement::Shortcut(_)) || matches!(target, Placement::Shortcut(_)) {
+            return Err(LayoutError::ShortcutNotFolderable);
+        }
         match (source, target) {
             (Placement::App(a), Placement::App(b)) => {
                 let name = clean_folder_name(new_folder_name)?;
@@ -415,7 +632,178 @@ impl Layout {
                 self.set(from, None)?;
                 Ok(dst)
             }
+            // Refused above; listed so the match stays exhaustive if
+            // the guard ever changes.
+            (Placement::Shortcut(_), _) | (_, Placement::Shortcut(_)) => {
+                Err(LayoutError::ShortcutNotFolderable)
+            }
         }
+    }
+
+    // ---------- widgets ----------
+
+    pub fn widget(&self, app_widget_id: i32) -> Option<&WidgetPlacement> {
+        self.widgets
+            .iter()
+            .find(|w| w.app_widget_id == app_widget_id)
+    }
+
+    /// Is this rectangle inside the grid on an existing page and free
+    /// of cell placements and other widgets? `ignore` excludes one
+    /// widget (itself, when moving/resizing). A zero span or a
+    /// missing page is simply not free.
+    pub fn rect_free(
+        &self,
+        page: usize,
+        col: u8,
+        row: u8,
+        span_cols: u8,
+        span_rows: u8,
+        ignore: Option<i32>,
+    ) -> bool {
+        rect_free_in(
+            &self.pages,
+            &self.widgets,
+            self.grid,
+            page,
+            col,
+            row,
+            span_cols,
+            span_rows,
+            ignore,
+        )
+    }
+
+    fn check_widget_rect(
+        &self,
+        page: usize,
+        col: u8,
+        row: u8,
+        span_cols: u8,
+        span_rows: u8,
+        ignore: Option<i32>,
+    ) -> Result<(), LayoutError> {
+        if page >= self.pages.len() {
+            return Err(LayoutError::NoSuchPage(page));
+        }
+        if span_cols == 0 || span_rows == 0 {
+            return Err(LayoutError::InvalidWidget(format!(
+                "span {span_cols}x{span_rows}"
+            )));
+        }
+        if col as u16 + span_cols as u16 > self.grid.cols as u16
+            || row as u16 + span_rows as u16 > self.grid.rows as u16
+        {
+            return Err(LayoutError::WidgetOutOfBounds {
+                page,
+                col,
+                row,
+                span_cols,
+                span_rows,
+            });
+        }
+        if !self.rect_free(page, col, row, span_cols, span_rows, ignore) {
+            return Err(LayoutError::WidgetOverlap {
+                page,
+                col,
+                row,
+                span_cols,
+                span_rows,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn place_widget(&mut self, widget: WidgetPlacement) -> Result<(), LayoutError> {
+        widget.validate()?;
+        if self.widget(widget.app_widget_id).is_some() {
+            return Err(LayoutError::DuplicateWidget(widget.app_widget_id));
+        }
+        self.check_widget_rect(
+            widget.page,
+            widget.col,
+            widget.row,
+            widget.span_cols,
+            widget.span_rows,
+            None,
+        )?;
+        self.widgets.push(widget);
+        Ok(())
+    }
+
+    /// Remove a widget from the layout. Deleting the host id with the
+    /// platform (`AppWidgetHost.deleteAppWidgetId`) is the caller's
+    /// job; the removed placement is returned so it can do so.
+    pub fn remove_widget(&mut self, app_widget_id: i32) -> Option<WidgetPlacement> {
+        let index = self
+            .widgets
+            .iter()
+            .position(|w| w.app_widget_id == app_widget_id)?;
+        Some(self.widgets.remove(index))
+    }
+
+    pub fn move_widget(
+        &mut self,
+        app_widget_id: i32,
+        page: usize,
+        col: u8,
+        row: u8,
+    ) -> Result<(), LayoutError> {
+        let (span_cols, span_rows) = {
+            let widget = self
+                .widget(app_widget_id)
+                .ok_or(LayoutError::NoSuchWidget(app_widget_id))?;
+            (widget.span_cols, widget.span_rows)
+        };
+        self.check_widget_rect(page, col, row, span_cols, span_rows, Some(app_widget_id))?;
+        let widget = self
+            .widgets
+            .iter_mut()
+            .find(|w| w.app_widget_id == app_widget_id)
+            .unwrap();
+        widget.page = page;
+        widget.col = col;
+        widget.row = row;
+        Ok(())
+    }
+
+    pub fn resize_widget(
+        &mut self,
+        app_widget_id: i32,
+        span_cols: u8,
+        span_rows: u8,
+    ) -> Result<(), LayoutError> {
+        let (page, col, row) = {
+            let widget = self
+                .widget(app_widget_id)
+                .ok_or(LayoutError::NoSuchWidget(app_widget_id))?;
+            (widget.page, widget.col, widget.row)
+        };
+        self.check_widget_rect(page, col, row, span_cols, span_rows, Some(app_widget_id))?;
+        let widget = self
+            .widgets
+            .iter_mut()
+            .find(|w| w.app_widget_id == app_widget_id)
+            .unwrap();
+        widget.span_cols = span_cols;
+        widget.span_rows = span_rows;
+        Ok(())
+    }
+
+    /// First position (reading order: row by row) on `page` where a
+    /// `span_cols` x `span_rows` widget fits, if any.
+    pub fn first_free_rect(&self, page: usize, span_cols: u8, span_rows: u8) -> Option<(u8, u8)> {
+        if page >= self.pages.len() || span_cols == 0 || span_rows == 0 {
+            return None;
+        }
+        for row in 0..self.grid.rows {
+            for col in 0..self.grid.cols {
+                if self.rect_free(page, col, row, span_cols, span_rows, None) {
+                    return Some((col, row));
+                }
+            }
+        }
+        None
     }
 
     pub fn folder_add(&mut self, id: FolderId, app: AppId) -> Result<(), LayoutError> {
@@ -514,6 +902,10 @@ impl Layout {
         self.pages.len() - 1
     }
 
+    /// Remove an empty page. A page holding widgets is not empty:
+    /// removal is refused rather than silently dropping the widgets
+    /// (their host ids would leak). Widgets on later pages shift
+    /// down with their pages.
     pub fn remove_page(&mut self, page: usize) -> Result<(), LayoutError> {
         if page >= self.pages.len() {
             return Err(LayoutError::NoSuchPage(page));
@@ -521,18 +913,25 @@ impl Layout {
         if self.pages.len() == 1 {
             return Err(LayoutError::LastPage);
         }
-        if !self.pages[page].cells.is_empty() {
+        if !self.pages[page].cells.is_empty() || self.widgets.iter().any(|w| w.page == page) {
             return Err(LayoutError::PageNotEmpty(page));
         }
         self.pages.remove(page);
+        for widget in &mut self.widgets {
+            if widget.page > page {
+                widget.page -= 1;
+            }
+        }
         Ok(())
     }
 
     pub fn first_free_cell(&self, page: usize) -> Option<(u8, u8)> {
-        let page = self.pages.get(page)?;
+        let page_cells = self.pages.get(page)?;
         for row in 0..self.grid.rows {
             for col in 0..self.grid.cols {
-                if !page.cells.contains_key(&(col, row)) {
+                if !page_cells.cells.contains_key(&(col, row))
+                    && self.widget_at(page, col, row).is_none()
+                {
                     return Some((col, row));
                 }
             }
@@ -559,20 +958,47 @@ impl Layout {
         loc
     }
 
+    /// Is this app represented on home/dock — as an app placement, a
+    /// folder item, or the owner of a pinned shortcut?
     pub fn contains_app(&self, app: &AppId) -> bool {
         let in_cells = self
             .pages
             .iter()
             .flat_map(|p| p.cells.values())
             .chain(self.dock.iter().flatten())
-            .any(|p| matches!(p, Placement::App(a) if a == app));
+            .any(|p| match p {
+                Placement::App(a) => a == app,
+                Placement::Shortcut(s) => &s.app == app,
+                Placement::Folder(_) => false,
+            });
         in_cells || self.folders.values().any(|f| f.items.contains(app))
+    }
+
+    pub fn contains_shortcut(&self, app: &AppId, shortcut_id: &str) -> bool {
+        self.pages
+            .iter()
+            .flat_map(|p| p.cells.values())
+            .chain(self.dock.iter().flatten())
+            .any(|p| {
+                matches!(p, Placement::Shortcut(s)
+                    if &s.app == app && s.shortcut_id == shortcut_id)
+            })
     }
 
     /// Change grid geometry. Home placements reflow in reading order
     /// (page by page), spilling onto extra pages if the new grid is
     /// smaller. A dock shrink that would drop occupied slots is
     /// refused rather than losing items silently.
+    ///
+    /// Widgets reflow too, honestly rather than being dropped: they
+    /// are placed first (in page/reading order) at the first free
+    /// rectangle that fits their span, spilling onto extra pages,
+    /// and cell placements then fill the remaining free cells in
+    /// reading order. Positions therefore change across a resize —
+    /// as they already did for cells — but nothing is lost. If a
+    /// widget's span cannot fit the new grid at all, the whole
+    /// resize is refused ([`LayoutError::WidgetTooLargeForGrid`])
+    /// and the layout is left untouched.
     pub fn resize_grid(&mut self, new_grid: GridSpec) -> Result<(), LayoutError> {
         new_grid.validate()?;
         if (new_grid.dock_slots as usize) < self.dock.len()
@@ -582,29 +1008,105 @@ impl Layout {
         {
             return Err(LayoutError::DockWouldLoseItems);
         }
+        for widget in &self.widgets {
+            if widget.span_cols > new_grid.cols || widget.span_rows > new_grid.rows {
+                return Err(LayoutError::WidgetTooLargeForGrid(widget.app_widget_id));
+            }
+        }
+        // Reflow into a candidate, commit only on success.
+        let mut pages: Vec<Page> = vec![Page::default()];
+        let mut widgets: Vec<WidgetPlacement> = Vec::with_capacity(self.widgets.len());
+        let mut ordered_widgets = self.widgets.clone();
+        ordered_widgets.sort_by_key(|w| (w.page, w.row, w.col, w.app_widget_id));
+        for mut widget in ordered_widgets {
+            let (page, col, row) = loop {
+                let mut found = None;
+                for page in 0..pages.len() {
+                    for row in 0..new_grid.rows {
+                        for col in 0..new_grid.cols {
+                            if rect_free_in(
+                                &pages,
+                                &widgets,
+                                new_grid,
+                                page,
+                                col,
+                                row,
+                                widget.span_cols,
+                                widget.span_rows,
+                                None,
+                            ) {
+                                found = Some((page, col, row));
+                                break;
+                            }
+                        }
+                        if found.is_some() {
+                            break;
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                match found {
+                    Some(position) => break position,
+                    // Span fits the grid (checked above), so a fresh
+                    // page always accepts this widget.
+                    None => pages.push(Page::default()),
+                }
+            };
+            widget.page = page;
+            widget.col = col;
+            widget.row = row;
+            widgets.push(widget);
+        }
         let mut ordered: Vec<Placement> = Vec::new();
         for page in &self.pages {
             let mut cells: Vec<(&(u8, u8), &Placement)> = page.cells.iter().collect();
             cells.sort_by_key(|((col, row), _)| (*row, *col));
             ordered.extend(cells.into_iter().map(|(_, p)| p.clone()));
         }
-        let per_page = new_grid.cells_per_page();
-        let page_count = ordered.len().div_ceil(per_page).max(1);
-        let mut pages = vec![Page::default(); page_count];
-        for (i, placement) in ordered.into_iter().enumerate() {
-            let page = i / per_page;
-            let within = i % per_page;
-            let col = (within % new_grid.cols as usize) as u8;
-            let row = (within / new_grid.cols as usize) as u8;
+        for placement in ordered {
+            let (page, col, row) = loop {
+                let mut found = None;
+                for (page, page_cells) in pages.iter().enumerate() {
+                    for row in 0..new_grid.rows {
+                        for col in 0..new_grid.cols {
+                            if !page_cells.cells.contains_key(&(col, row))
+                                && !widgets.iter().any(|w| w.covers(page, col, row))
+                            {
+                                found = Some((page, col, row));
+                                break;
+                            }
+                        }
+                        if found.is_some() {
+                            break;
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                match found {
+                    Some(position) => break position,
+                    None => pages.push(Page::default()),
+                }
+            };
             pages[page].cells.insert((col, row), placement);
         }
         self.pages = pages;
+        self.widgets = widgets;
         self.dock.resize(new_grid.dock_slots as usize, None);
         self.grid = new_grid;
         Ok(())
     }
 
     /// Remove placements/folder items for apps that are confirmed gone.
+    /// Pinned shortcuts go with their owning app. Widgets are NOT
+    /// pruned here: a widget provider need not be a launchable
+    /// activity, so absence from `installed` proves nothing about it;
+    /// the caller removes widgets explicitly on a confirmed provider
+    /// uninstall (and [`Layout::prune_profile`] removes a deleted
+    /// profile's widgets).
     ///
     /// Caller discipline: only call this for a confirmed uninstall or
     /// profile deletion. An app missing from one enumeration (locked
@@ -618,15 +1120,19 @@ impl Layout {
             page.cells.retain(|_, p| match p {
                 Placement::App(app) => installed.contains(app),
                 Placement::Folder(_) => true,
+                Placement::Shortcut(s) => installed.contains(&s.app),
             });
             report.placements_removed += before - page.cells.len();
         }
         for slot in &mut self.dock {
-            if let Some(Placement::App(app)) = slot {
-                if !installed.contains(app) {
-                    *slot = None;
-                    report.placements_removed += 1;
-                }
+            let gone = match slot {
+                Some(Placement::App(app)) => !installed.contains(app),
+                Some(Placement::Shortcut(s)) => !installed.contains(&s.app),
+                _ => false,
+            };
+            if gone {
+                *slot = None;
+                report.placements_removed += 1;
             }
         }
         let folder_ids: Vec<FolderId> = self.folders.keys().copied().collect();
@@ -653,34 +1159,81 @@ impl Layout {
         report
     }
 
+    /// Remove everything belonging to a deleted profile: its app and
+    /// shortcut placements, its folder items, and its widgets (a
+    /// widget whose profile is gone can never re-bind).
     pub fn prune_profile(&mut self, profile: ProfileId) -> PruneReport {
         // Everything not in `profile` counts as installed.
         let mut installed = HashSet::new();
+        let mut keep = |app: &AppId| {
+            if app.profile != profile {
+                installed.insert(app.clone());
+            }
+        };
         for page in &self.pages {
             for p in page.cells.values() {
-                if let Placement::App(app) = p {
-                    if app.profile != profile {
-                        installed.insert(app.clone());
-                    }
+                match p {
+                    Placement::App(app) => keep(app),
+                    Placement::Shortcut(s) => keep(&s.app),
+                    Placement::Folder(_) => {}
                 }
             }
         }
         for slot in self.dock.iter().flatten() {
-            if let Placement::App(app) = slot {
-                if app.profile != profile {
-                    installed.insert(app.clone());
-                }
+            match slot {
+                Placement::App(app) => keep(app),
+                Placement::Shortcut(s) => keep(&s.app),
+                Placement::Folder(_) => {}
             }
         }
         for folder in self.folders.values() {
             for item in &folder.items {
-                if item.profile != profile {
-                    installed.insert(item.clone());
-                }
+                keep(item);
             }
         }
-        self.prune_missing(&installed)
+        let mut report = self.prune_missing(&installed);
+        let before = self.widgets.len();
+        self.widgets.retain(|w| w.profile != profile);
+        report.widgets_removed += before - self.widgets.len();
+        report
     }
+}
+
+/// Rectangle-freedom check over explicit pages/widgets/grid, so grid
+/// resize can reflow into a candidate layout before committing it.
+#[allow(clippy::too_many_arguments)]
+fn rect_free_in(
+    pages: &[Page],
+    widgets: &[WidgetPlacement],
+    grid: GridSpec,
+    page: usize,
+    col: u8,
+    row: u8,
+    span_cols: u8,
+    span_rows: u8,
+    ignore: Option<i32>,
+) -> bool {
+    if span_cols == 0 || span_rows == 0 {
+        return false;
+    }
+    let Some(page_cells) = pages.get(page) else {
+        return false;
+    };
+    if col as u16 + span_cols as u16 > grid.cols as u16
+        || row as u16 + span_rows as u16 > grid.rows as u16
+    {
+        return false;
+    }
+    for r in row as u16..row as u16 + span_rows as u16 {
+        for c in col as u16..col as u16 + span_cols as u16 {
+            if page_cells.cells.contains_key(&(c as u8, r as u8)) {
+                return false;
+            }
+        }
+    }
+    !widgets.iter().any(|w| {
+        Some(w.app_widget_id) != ignore && w.overlaps(page, col, row, span_cols, span_rows)
+    })
 }
 
 fn clean_folder_name(name: &str) -> Result<String, LayoutError> {
@@ -731,8 +1284,8 @@ impl IconShape {
     }
 }
 
-/// User settings that travel with the layout file. Deliberately small
-/// in M1; every field must have a UI and a persistence story.
+/// User settings that travel with the layout file. Deliberately
+/// small; every field must have a UI and a persistence story.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub drawer_sort: DrawerSort,
@@ -740,6 +1293,21 @@ pub struct Settings {
     pub show_drawer_labels: bool,
     pub icon_shape: IconShape,
     pub themed_icons: bool,
+    /// Notification badges on icons. Default off: badges need
+    /// notification-listener access, which is opt-in only.
+    pub badges_enabled: bool,
+    /// Show the count on a badge, not just a dot. Only meaningful
+    /// when `badges_enabled`.
+    pub badge_numbers: bool,
+    /// Package name of the selected icon pack, if any.
+    pub icon_pack: Option<String>,
+    /// Per-app icon overrides: app -> drawable name in the selected
+    /// icon pack. Wins over the pack's appfilter mapping.
+    pub icon_overrides: BTreeMap<AppId, String>,
+    /// Show a visible options (⋯) button on each cell. TalkBack has
+    /// no long-click mapping in accesskit_android, so this is the
+    /// screen-reader path to long-press menus (audit G2). Default off.
+    pub show_options_buttons: bool,
 }
 
 impl Default for Settings {
@@ -750,6 +1318,11 @@ impl Default for Settings {
             show_drawer_labels: true,
             icon_shape: IconShape::Circle,
             themed_icons: false,
+            badges_enabled: false,
+            badge_numbers: true,
+            icon_pack: None,
+            icon_overrides: BTreeMap::new(),
+            show_options_buttons: false,
         }
     }
 }
@@ -940,5 +1513,243 @@ mod tests {
         l.remove_page(1).unwrap();
         assert_eq!(l.remove_page(0), Err(LayoutError::LastPage));
         l.validate().unwrap();
+    }
+
+    fn widget(
+        id: i32,
+        page: usize,
+        col: u8,
+        row: u8,
+        span_cols: u8,
+        span_rows: u8,
+    ) -> WidgetPlacement {
+        WidgetPlacement {
+            app_widget_id: id,
+            provider_package: "com.example.clock".into(),
+            provider_class: "com.example.clock.ClockWidget".into(),
+            profile: ProfileId::PERSONAL,
+            page,
+            col,
+            row,
+            span_cols,
+            span_rows,
+        }
+    }
+
+    fn shortcut(pkg: &str, shortcut_id: &str) -> ShortcutPlacement {
+        ShortcutPlacement {
+            app: app(pkg),
+            shortcut_id: shortcut_id.into(),
+            label: "Compose".into(),
+        }
+    }
+
+    #[test]
+    fn widget_place_move_resize_remove_and_overlap_rules() {
+        let mut l = Layout::new(GridSpec::default()).unwrap(); // 4x5
+        l.place_app(home(0, 0, 0), app("a.a")).unwrap();
+        // Over the app cell: refused.
+        assert!(matches!(
+            l.place_widget(widget(1, 0, 0, 0, 2, 2)),
+            Err(LayoutError::WidgetOverlap { .. })
+        ));
+        // Out of bounds / zero span / missing page / bad provider.
+        assert!(matches!(
+            l.place_widget(widget(1, 0, 3, 0, 2, 2)),
+            Err(LayoutError::WidgetOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            l.place_widget(widget(1, 0, 1, 0, 0, 2)),
+            Err(LayoutError::InvalidWidget(_))
+        ));
+        assert_eq!(
+            l.place_widget(widget(1, 7, 0, 0, 2, 2)),
+            Err(LayoutError::NoSuchPage(7))
+        );
+        let mut bad = widget(1, 0, 1, 0, 2, 2);
+        bad.provider_package = String::new();
+        assert!(matches!(
+            l.place_widget(bad),
+            Err(LayoutError::InvalidWidget(_))
+        ));
+
+        l.place_widget(widget(1, 0, 1, 0, 2, 2)).unwrap();
+        assert_eq!(
+            l.place_widget(widget(1, 0, 0, 3, 1, 1)),
+            Err(LayoutError::DuplicateWidget(1))
+        );
+        // Cells under the widget refuse placements, moves and drops.
+        assert_eq!(
+            l.place_app(home(0, 2, 1), app("b.b")),
+            Err(LayoutError::CellCoveredByWidget(home(0, 2, 1)))
+        );
+        assert_eq!(
+            l.move_placement(home(0, 0, 0), home(0, 1, 1)),
+            Err(LayoutError::CellCoveredByWidget(home(0, 1, 1)))
+        );
+        assert!(!l.rect_free(0, 1, 0, 2, 2, None));
+        assert!(l.rect_free(0, 1, 0, 2, 2, Some(1))); // itself ignored... but (0,0) app is outside
+        assert_eq!(l.first_free_rect(0, 2, 2), Some((0, 2)));
+        assert_eq!(l.first_free_cell(0), Some((3, 0)));
+
+        // Move onto itself is fine; onto the app is not.
+        l.move_widget(1, 0, 1, 0).unwrap();
+        assert!(l.move_widget(1, 0, 0, 0).is_err());
+        l.move_widget(1, 0, 0, 2).unwrap();
+        assert_eq!(l.widget(1).unwrap().row, 2);
+        // Resize past the edge refused; resize over an app refused.
+        assert!(matches!(
+            l.resize_widget(1, 4, 4),
+            Err(LayoutError::WidgetOutOfBounds { .. })
+        ));
+        l.place_app(home(0, 3, 3), app("c.c")).unwrap();
+        assert!(matches!(
+            l.resize_widget(1, 4, 2),
+            Err(LayoutError::WidgetOverlap { .. })
+        ));
+        l.remove_at(home(0, 3, 3)).unwrap();
+        l.resize_widget(1, 4, 2).unwrap();
+        assert_eq!(l.widget(1).unwrap().span_cols, 4);
+        assert_eq!(
+            l.move_widget(99, 0, 0, 0),
+            Err(LayoutError::NoSuchWidget(99))
+        );
+        assert_eq!(
+            l.resize_widget(99, 1, 1),
+            Err(LayoutError::NoSuchWidget(99))
+        );
+        l.validate().unwrap();
+
+        let removed = l.remove_widget(1).unwrap();
+        assert_eq!(removed.app_widget_id, 1);
+        assert_eq!(l.remove_widget(1), None);
+        l.place_app(home(0, 1, 1), app("b.b")).unwrap();
+        l.validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_hand_built_widget_overlaps() {
+        let mut l = Layout::new(GridSpec::default()).unwrap();
+        l.widgets.push(widget(1, 0, 0, 0, 2, 2));
+        l.widgets.push(widget(2, 0, 1, 1, 2, 2));
+        assert!(matches!(
+            l.validate(),
+            Err(LayoutError::WidgetOverlap { .. })
+        ));
+        l.widgets[1] = widget(1, 0, 2, 2, 1, 1); // duplicate id
+        assert_eq!(l.validate(), Err(LayoutError::DuplicateWidget(1)));
+        l.widgets[1] = widget(2, 0, 2, 2, 1, 1);
+        l.pages[0].cells.insert((0, 1), Placement::App(app("a.a")));
+        assert!(matches!(
+            l.validate(),
+            Err(LayoutError::WidgetOverlap { .. })
+        ));
+    }
+
+    #[test]
+    fn remove_page_refuses_widget_page_and_shifts_later_widgets() {
+        let mut l = Layout::new(GridSpec::default()).unwrap();
+        l.add_page();
+        l.add_page();
+        l.place_widget(widget(1, 2, 0, 0, 2, 1)).unwrap();
+        assert_eq!(l.remove_page(2), Err(LayoutError::PageNotEmpty(2)));
+        l.remove_page(0).unwrap();
+        assert_eq!(l.widget(1).unwrap().page, 1);
+        l.validate().unwrap();
+    }
+
+    #[test]
+    fn resize_grid_reflows_widgets_and_refuses_oversize_span() {
+        let mut l = Layout::new(GridSpec {
+            cols: 4,
+            rows: 5,
+            dock_slots: 4,
+        })
+        .unwrap();
+        l.place_widget(widget(1, 0, 0, 0, 3, 2)).unwrap();
+        l.place_app(home(0, 3, 0), app("a.a")).unwrap();
+        l.place_app(home(0, 0, 2), app("b.b")).unwrap();
+        // Span 3 cannot fit 2 cols: refused, layout untouched.
+        let before = l.clone();
+        assert_eq!(
+            l.resize_grid(GridSpec {
+                cols: 2,
+                rows: 5,
+                dock_slots: 4
+            }),
+            Err(LayoutError::WidgetTooLargeForGrid(1))
+        );
+        assert_eq!(l, before);
+        // 3x2 grid: widget takes rows 0-1, apps reflow below it.
+        l.resize_grid(GridSpec {
+            cols: 3,
+            rows: 2,
+            dock_slots: 4,
+        })
+        .unwrap();
+        assert_eq!(l.widgets.len(), 1);
+        assert!(l.contains_app(&app("a.a")) && l.contains_app(&app("b.b")));
+        assert_eq!(l.pages.len(), 2);
+        l.validate().unwrap();
+    }
+
+    #[test]
+    fn shortcut_placement_drop_refusal_and_prune() {
+        let mut l = Layout::new(GridSpec::default()).unwrap();
+        l.place(
+            home(0, 0, 0),
+            Placement::Shortcut(shortcut("a.a", "compose")),
+        )
+        .unwrap();
+        l.place_app(home(0, 1, 0), app("b.b")).unwrap();
+        l.place_app(home(0, 2, 0), app("c.c")).unwrap();
+        assert!(l.contains_app(&app("a.a")));
+        assert!(l.contains_shortcut(&app("a.a"), "compose"));
+        // Neither direction folders; swap still works.
+        assert_eq!(
+            l.drop_on(home(0, 1, 0), home(0, 0, 0), "F"),
+            Err(LayoutError::ShortcutNotFolderable)
+        );
+        assert_eq!(
+            l.drop_on(home(0, 0, 0), home(0, 1, 0), "F"),
+            Err(LayoutError::ShortcutNotFolderable)
+        );
+        let folder = l.drop_on(home(0, 2, 0), home(0, 1, 0), "F").unwrap();
+        assert_eq!(
+            l.drop_on(home(0, 0, 0), home(0, 1, 0), ""),
+            Err(LayoutError::ShortcutNotFolderable)
+        );
+        assert_eq!(l.folders[&folder].items.len(), 2);
+        l.move_placement(home(0, 0, 0), Loc::Dock { slot: 0 })
+            .unwrap();
+        // Invalid shortcut refused at placement.
+        let mut bad = shortcut("d.d", "");
+        bad.label = "x".into();
+        assert!(matches!(
+            l.place(home(0, 3, 0), Placement::Shortcut(bad)),
+            Err(LayoutError::InvalidShortcut(_))
+        ));
+        l.validate().unwrap();
+        // Prune: shortcut dies with its app; widgets are left alone
+        // by prune_missing but go with their profile.
+        l.place_widget(widget(5, 0, 0, 2, 2, 2)).unwrap();
+        let installed: HashSet<AppId> = [app("b.b"), app("c.c")].into_iter().collect();
+        let report = l.prune_missing(&installed);
+        assert_eq!(report.placements_removed, 1);
+        assert_eq!(report.widgets_removed, 0);
+        assert!(!l.contains_shortcut(&app("a.a"), "compose"));
+        let report = l.prune_profile(ProfileId::PERSONAL);
+        assert_eq!(report.widgets_removed, 1);
+        assert!(l.widgets.is_empty());
+        l.validate().unwrap();
+    }
+
+    #[test]
+    fn settings_defaults_m2() {
+        let s = Settings::default();
+        assert!(!s.badges_enabled);
+        assert!(s.badge_numbers);
+        assert_eq!(s.icon_pack, None);
+        assert!(s.icon_overrides.is_empty());
     }
 }

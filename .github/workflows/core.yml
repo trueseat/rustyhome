@@ -1,10 +1,15 @@
 name: Core
 
 on:
+  # All branches: feature/quality branches (M2, quality-prep) get the
+  # same core gate as main instead of discovering breakage at merge.
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: core-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

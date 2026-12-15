@@ -1,35 +1,48 @@
 //! Layout persistence: versioned JSON, atomic writes, backup fallback,
 //! export/import bundle shape.
 //!
-//! Format v1 (canonical JSON, one file in `filesDir`, never backed up
+//! Format v2 (canonical JSON, one file in `filesDir`, never backed up
 //! to cloud — see D5 in docs/PLAN.md):
 //!
 //! ```json
-//! {"format":"rustyhome-layout","version":1,
+//! {"format":"rustyhome-layout","version":2,
 //!  "grid":{"cols":4,"rows":5,"dock":4},
 //!  "pages":[[{"col":0,"row":0,"app":{"package":"…","class":"…","profile":0}},
-//!            {"col":1,"row":0,"folder":1}]],
+//!            {"col":1,"row":0,"folder":1},
+//!            {"col":2,"row":0,"shortcut":{"app":{…},"shortcut_id":"…",
+//!                                          "label":"…"}}]],
 //!  "dock":[null,{"app":{…}}],
 //!  "folders":[{"id":1,"name":"Tools","items":[{"package":"…",…}]}],
+//!  "widgets":[{"app_widget_id":7,"provider_package":"…",
+//!              "provider_class":"…","profile":0,"page":0,"col":0,
+//!              "row":1,"span_cols":4,"span_rows":2}],
 //!  "next_folder_id":2,
 //!  "settings":{"drawer_sort":"alphabetical","show_home_labels":true,
 //!              "show_drawer_labels":true,"icon_shape":"circle",
-//!              "themed_icons":false}}
+//!              "themed_icons":false,"badges_enabled":false,
+//!              "badge_numbers":true,"icon_pack":null,
+//!              "icon_overrides":[{"app":{…},"drawable":"…"}]}}
 //! ```
+//!
+//! Version 1 files (no widgets, no shortcut placements, no M2
+//! settings) still decode, with the new fields defaulted; encoding
+//! always writes v2. The reader is tolerant within that: v2 fields
+//! found in a v1 file are kept rather than silently dropped, and
+//! re-encode as v2.
 //!
 //! Rules: unknown fields are ignored (forward-compatible within a
 //! version), a higher `version` is refused rather than guessed at,
 //! sizes are capped before allocation, and the decoded layout must
-//! pass [`Layout::validate`]. Writes are tmp-file + fsync + rename +
-//! directory fsync; the previous file is kept as `.bak` and load
-//! falls back to it. Export wraps the same layout object in a
-//! `rustyhome-export` envelope; the M2 SAF flow will put that JSON in
-//! a ZIP with a manifest (RESEARCH.md §8) — the shape is already the
-//! one that goes inside.
+//! pass [`Layout::validate`] (which rejects overlapping widgets,
+//! duplicate widget ids, and cells under widgets). Writes are
+//! tmp-file + fsync + rename + directory fsync; the previous file is
+//! kept as `.bak` and load falls back to it. Export wraps the same
+//! layout object in a `rustyhome-export` envelope; the SAF flow puts
+//! that JSON in a ZIP with a manifest (RESEARCH.md §8).
 
 use crate::model::{
     AppId, DrawerSort, Folder, FolderId, GridSpec, IconShape, Layout, Page, Placement, ProfileId,
-    Settings,
+    Settings, ShortcutPlacement, WidgetPlacement,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -39,11 +52,15 @@ use std::path::{Path, PathBuf};
 
 pub const LAYOUT_FORMAT: &str = "rustyhome-layout";
 pub const EXPORT_FORMAT: &str = "rustyhome-export";
-pub const FORMAT_VERSION: i64 = 1;
+pub const FORMAT_VERSION: i64 = 2;
+/// Oldest format version this build can still read.
+const MIN_FORMAT_VERSION: i64 = 1;
 const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PAGES: usize = 64;
 const MAX_FOLDERS: usize = 1024;
 const MAX_FOLDER_ITEMS: usize = 256;
+const MAX_WIDGETS: usize = 1024;
+const MAX_ICON_OVERRIDES: usize = 1024;
 
 #[derive(Debug)]
 pub enum PersistError {
@@ -428,14 +445,37 @@ fn app_from_json(json: &Json) -> Result<AppId> {
         .map(|p| p.as_int())
         .transpose()?
         .unwrap_or(0);
-    AppId::new(package, class, ProfileId(profile as i32))
-        .map_err(|e| PersistError::Invalid(e.to_string()))
+    let profile =
+        i32::try_from(profile).map_err(|_| PersistError::Invalid("profile out of range".into()))?;
+    AppId::new(package, class, ProfileId(profile)).map_err(|e| PersistError::Invalid(e.to_string()))
+}
+
+fn profile_from_json(json: &Json) -> Result<ProfileId> {
+    let profile = json
+        .get("profile")
+        .map(|p| p.as_int())
+        .transpose()?
+        .unwrap_or(0);
+    i32::try_from(profile)
+        .map(ProfileId)
+        .map_err(|_| PersistError::Invalid("profile out of range".into()))
 }
 
 fn placement_json(placement: &Placement) -> Vec<(String, Json)> {
     match placement {
         Placement::App(app) => vec![("app".into(), app_json(app))],
         Placement::Folder(id) => vec![("folder".into(), Json::Int(id.0 as i64))],
+        Placement::Shortcut(shortcut) => vec![(
+            "shortcut".into(),
+            Json::Obj(vec![
+                ("app".into(), app_json(&shortcut.app)),
+                (
+                    "shortcut_id".into(),
+                    Json::Str(shortcut.shortcut_id.clone()),
+                ),
+                ("label".into(), Json::Str(shortcut.label.clone())),
+            ]),
+        )],
     }
 }
 
@@ -448,9 +488,94 @@ fn placement_from_json(json: &Json) -> Result<Placement> {
             return Err(PersistError::Invalid("folder id < 1".into()));
         }
         Ok(Placement::Folder(FolderId(id as u64)))
+    } else if let Some(shortcut) = json.get("shortcut") {
+        let app = shortcut
+            .get("app")
+            .ok_or_else(|| PersistError::Parse("shortcut.app missing".into()))?;
+        let placement = ShortcutPlacement {
+            app: app_from_json(app)?,
+            shortcut_id: shortcut
+                .get("shortcut_id")
+                .ok_or_else(|| PersistError::Parse("shortcut.shortcut_id missing".into()))?
+                .as_str()?
+                .to_string(),
+            label: shortcut
+                .get("label")
+                .map(|label| label.as_str())
+                .transpose()?
+                .unwrap_or("")
+                .to_string(),
+        };
+        placement
+            .validate()
+            .map_err(|e| PersistError::Invalid(e.to_string()))?;
+        Ok(Placement::Shortcut(placement))
     } else {
-        Err(PersistError::Parse("placement needs app or folder".into()))
+        Err(PersistError::Parse(
+            "placement needs app, folder or shortcut".into(),
+        ))
     }
+}
+
+fn widget_json(widget: &WidgetPlacement) -> Json {
+    Json::Obj(vec![
+        (
+            "app_widget_id".into(),
+            Json::Int(widget.app_widget_id as i64),
+        ),
+        (
+            "provider_package".into(),
+            Json::Str(widget.provider_package.clone()),
+        ),
+        (
+            "provider_class".into(),
+            Json::Str(widget.provider_class.clone()),
+        ),
+        ("profile".into(), Json::Int(widget.profile.0 as i64)),
+        ("page".into(), Json::Int(widget.page as i64)),
+        ("col".into(), Json::Int(widget.col as i64)),
+        ("row".into(), Json::Int(widget.row as i64)),
+        ("span_cols".into(), Json::Int(widget.span_cols as i64)),
+        ("span_rows".into(), Json::Int(widget.span_rows as i64)),
+    ])
+}
+
+fn widget_from_json(json: &Json) -> Result<WidgetPlacement> {
+    let app_widget_id = json
+        .get("app_widget_id")
+        .ok_or_else(|| PersistError::Parse("widget.app_widget_id missing".into()))?
+        .as_int()?;
+    let app_widget_id = i32::try_from(app_widget_id)
+        .map_err(|_| PersistError::Invalid("app_widget_id out of range".into()))?;
+    let page = json
+        .get("page")
+        .ok_or_else(|| PersistError::Parse("widget.page missing".into()))?
+        .as_int()?;
+    let page =
+        usize::try_from(page).map_err(|_| PersistError::Invalid("widget.page < 0".into()))?;
+    let widget = WidgetPlacement {
+        app_widget_id,
+        provider_package: json
+            .get("provider_package")
+            .ok_or_else(|| PersistError::Parse("widget.provider_package missing".into()))?
+            .as_str()?
+            .to_string(),
+        provider_class: json
+            .get("provider_class")
+            .ok_or_else(|| PersistError::Parse("widget.provider_class missing".into()))?
+            .as_str()?
+            .to_string(),
+        profile: profile_from_json(json)?,
+        page,
+        col: int_u8(json, "col")?,
+        row: int_u8(json, "row")?,
+        span_cols: int_u8(json, "span_cols")?,
+        span_rows: int_u8(json, "span_rows")?,
+    };
+    widget
+        .validate()
+        .map_err(|e| PersistError::Invalid(e.to_string()))?;
+    Ok(widget)
 }
 
 fn layout_json(layout: &Layout, settings: &Settings) -> Json {
@@ -512,6 +637,10 @@ fn layout_json(layout: &Layout, settings: &Settings) -> Json {
         ("dock".into(), Json::Arr(dock)),
         ("folders".into(), Json::Arr(folders)),
         (
+            "widgets".into(),
+            Json::Arr(layout.widgets.iter().map(widget_json).collect()),
+        ),
+        (
             "next_folder_id".into(),
             Json::Int(layout.next_folder_id as i64),
         ),
@@ -541,6 +670,34 @@ fn layout_json(layout: &Layout, settings: &Settings) -> Json {
                     Json::Str(settings.icon_shape.as_str().into()),
                 ),
                 ("themed_icons".into(), Json::Bool(settings.themed_icons)),
+                ("badges_enabled".into(), Json::Bool(settings.badges_enabled)),
+                ("badge_numbers".into(), Json::Bool(settings.badge_numbers)),
+                (
+                    "show_options_buttons".into(),
+                    Json::Bool(settings.show_options_buttons),
+                ),
+                (
+                    "icon_pack".into(),
+                    match &settings.icon_pack {
+                        Some(pack) => Json::Str(pack.clone()),
+                        None => Json::Null,
+                    },
+                ),
+                (
+                    "icon_overrides".into(),
+                    Json::Arr(
+                        settings
+                            .icon_overrides
+                            .iter()
+                            .map(|(app, drawable)| {
+                                Json::Obj(vec![
+                                    ("app".into(), app_json(app)),
+                                    ("drawable".into(), Json::Str(drawable.clone())),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
             ]),
         ),
     ])
@@ -560,9 +717,10 @@ fn layout_from_json(json: &Json) -> Result<(Layout, Settings)> {
         .get("version")
         .ok_or_else(|| PersistError::Parse("version missing".into()))?
         .as_int()?;
-    if version != FORMAT_VERSION {
+    if !(MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&version) {
         // Future versions get a migration here, written when the new
-        // version exists — never guess at an unknown layout.
+        // version exists — never guess at an unknown layout. v1 is
+        // v2 minus widgets/shortcuts/M2 settings, which default.
         return Err(PersistError::UnsupportedVersion(version));
     }
     let grid_json = json
@@ -656,20 +814,35 @@ fn layout_from_json(json: &Json) -> Result<(Layout, Settings)> {
         }
     }
 
+    let mut widgets = Vec::new();
+    if let Some(widgets_json) = json.get("widgets") {
+        let widgets_json = widgets_json.as_arr()?;
+        if widgets_json.len() > MAX_WIDGETS {
+            return Err(PersistError::Invalid("too many widgets".into()));
+        }
+        for widget_json in widgets_json {
+            widgets.push(widget_from_json(widget_json)?);
+        }
+    }
+
     let max_folder_id = folders.keys().map(|id| id.0).max().unwrap_or(0);
-    let next_folder_id = json
-        .get("next_folder_id")
-        .map(|n| n.as_int())
-        .transpose()?
-        .map(|n| n as u64)
-        .unwrap_or(max_folder_id + 1)
-        .max(max_folder_id + 1);
+    let next_folder_id = match json.get("next_folder_id") {
+        Some(n) => {
+            let n = n.as_int()?;
+            if n < 1 {
+                return Err(PersistError::Invalid("next_folder_id < 1".into()));
+            }
+            (n as u64).max(max_folder_id + 1)
+        }
+        None => max_folder_id + 1,
+    };
 
     let layout = Layout {
         grid,
         pages,
         dock,
         folders,
+        widgets,
         next_folder_id,
     };
     layout
@@ -695,6 +868,48 @@ fn layout_from_json(json: &Json) -> Result<(Layout, Settings)> {
         }
         if let Some(v) = s.get("themed_icons") {
             settings.themed_icons = v.as_bool()?;
+        }
+        if let Some(v) = s.get("badges_enabled") {
+            settings.badges_enabled = v.as_bool()?;
+        }
+        if let Some(v) = s.get("badge_numbers") {
+            settings.badge_numbers = v.as_bool()?;
+        }
+        if let Some(v) = s.get("show_options_buttons") {
+            settings.show_options_buttons = v.as_bool()?;
+        }
+        if let Some(v) = s.get("icon_pack") {
+            settings.icon_pack = match v {
+                Json::Null => None,
+                other => {
+                    let pack = other.as_str()?;
+                    if pack.is_empty() || pack.len() > 255 || pack.contains('/') {
+                        return Err(PersistError::Invalid("icon_pack".into()));
+                    }
+                    Some(pack.to_string())
+                }
+            };
+        }
+        if let Some(v) = s.get("icon_overrides") {
+            let overrides = v.as_arr()?;
+            if overrides.len() > MAX_ICON_OVERRIDES {
+                return Err(PersistError::Invalid("too many icon overrides".into()));
+            }
+            for entry in overrides {
+                let app = entry
+                    .get("app")
+                    .ok_or_else(|| PersistError::Parse("icon_override.app missing".into()))?;
+                let drawable = entry
+                    .get("drawable")
+                    .ok_or_else(|| PersistError::Parse("icon_override.drawable missing".into()))?
+                    .as_str()?;
+                if drawable.is_empty() || drawable.len() > 256 {
+                    return Err(PersistError::Invalid("icon_override.drawable".into()));
+                }
+                settings
+                    .icon_overrides
+                    .insert(app_from_json(app)?, drawable.to_string());
+            }
         }
     }
     Ok((layout, settings))
@@ -765,7 +980,7 @@ pub fn decode_export(text: &str) -> Result<(Layout, Settings)> {
         .get("version")
         .ok_or_else(|| PersistError::Parse("version missing".into()))?
         .as_int()?;
-    if version != FORMAT_VERSION {
+    if !(MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&version) {
         return Err(PersistError::UnsupportedVersion(version));
     }
     let layout = json
@@ -931,13 +1146,59 @@ mod tests {
             )
             .unwrap();
         layout.place_app(Loc::Dock { slot: 0 }, work_mail).unwrap();
-        let settings = Settings {
+        layout
+            .place(
+                Loc::Home {
+                    page: 0,
+                    col: 3,
+                    row: 0,
+                },
+                Placement::Shortcut(ShortcutPlacement {
+                    app: AppId::new(
+                        "com.example.mail",
+                        "com.example.mail.Main",
+                        ProfileId::PERSONAL,
+                    )
+                    .unwrap(),
+                    shortcut_id: "compose".into(),
+                    label: "Compose".into(),
+                }),
+            )
+            .unwrap();
+        layout
+            .place_widget(WidgetPlacement {
+                app_widget_id: 7,
+                provider_package: "com.example.clock".into(),
+                provider_class: "com.example.clock.ClockWidget".into(),
+                profile: ProfileId(10),
+                page: 0,
+                col: 0,
+                row: 1,
+                span_cols: 4,
+                span_rows: 2,
+            })
+            .unwrap();
+        let mut settings = Settings {
             drawer_sort: DrawerSort::ProfileThenAlphabetical,
             show_home_labels: false,
             show_drawer_labels: true,
             icon_shape: IconShape::Squircle,
             themed_icons: true,
+            badges_enabled: true,
+            badge_numbers: false,
+            icon_pack: Some("com.example.iconpack".into()),
+            icon_overrides: BTreeMap::new(),
+            show_options_buttons: true,
         };
+        settings.icon_overrides.insert(
+            AppId::new(
+                "com.example.mail",
+                "com.example.mail.Main",
+                ProfileId::PERSONAL,
+            )
+            .unwrap(),
+            "mail_alt".into(),
+        );
         (layout, settings)
     }
 
@@ -969,11 +1230,106 @@ mod tests {
             Err(PersistError::WrongFormat(_))
         ));
         let (layout, settings) = sample();
-        let future = encode_layout(&layout, &settings).replace("\"version\":1", "\"version\":2");
+        let text = encode_layout(&layout, &settings);
+        assert!(text.contains("\"version\":2"));
+        let future = text.replace("\"version\":2", "\"version\":3");
         assert!(matches!(
             decode_layout(&future),
-            Err(PersistError::UnsupportedVersion(2))
+            Err(PersistError::UnsupportedVersion(3))
         ));
+        let zero = text.replace("\"version\":2", "\"version\":0");
+        assert!(matches!(
+            decode_layout(&zero),
+            Err(PersistError::UnsupportedVersion(0))
+        ));
+    }
+
+    #[test]
+    fn decodes_v1_with_m2_fields_defaulted() {
+        // A literal M1-era file: no widgets, no shortcuts, old settings.
+        let v1 = r#"{"format":"rustyhome-layout","version":1,
+          "grid":{"cols":4,"rows":5,"dock":4},
+          "pages":[[{"col":0,"row":0,"app":{"package":"a.a","class":"a.a.Main","profile":0}},
+                    {"col":1,"row":0,"folder":1}]],
+          "dock":[null,null,null,null],
+          "folders":[{"id":1,"name":"Tools","items":[
+            {"package":"b.b","class":"b.b.Main","profile":0},
+            {"package":"c.c","class":"c.c.Main","profile":10}]}],
+          "next_folder_id":2,
+          "settings":{"drawer_sort":"alphabetical","show_home_labels":true,
+                      "show_drawer_labels":true,"icon_shape":"circle",
+                      "themed_icons":false}}"#;
+        let (layout, settings) = decode_layout(v1).unwrap();
+        assert!(layout.widgets.is_empty());
+        assert_eq!(settings, Settings::default());
+        layout.validate().unwrap();
+        // Re-encoding upgrades to v2 and round-trips.
+        let upgraded = encode_layout(&layout, &settings);
+        assert!(upgraded.contains("\"version\":2"));
+        assert!(upgraded.contains("\"widgets\":[]"));
+        let (decoded, decoded_settings) = decode_layout(&upgraded).unwrap();
+        assert_eq!(decoded, layout);
+        assert_eq!(decoded_settings, settings);
+        // A v1 export envelope wrapping a v1 layout also decodes.
+        let export_v1 = format!(
+            "{{\"format\":\"rustyhome-export\",\"version\":1,\
+             \"manifest\":{{\"app\":\"rustyhome\"}},\"layout\":{v1}}}"
+        );
+        let (decoded, _) = decode_export(&export_v1).unwrap();
+        assert_eq!(decoded, layout);
+    }
+
+    #[test]
+    fn rejects_overlapping_widgets_and_cells_under_widgets() {
+        let base = |widgets: &str, pages: &str| {
+            format!(
+                "{{\"format\":\"rustyhome-layout\",\"version\":2,\
+                 \"grid\":{{\"cols\":4,\"rows\":5,\"dock\":4}},\
+                 \"pages\":{pages},\"dock\":[null,null,null,null],\
+                 \"folders\":[],\"widgets\":{widgets},\"next_folder_id\":1}}"
+            )
+        };
+        let widget = |id: i32, col: u8, row: u8| {
+            format!(
+                "{{\"app_widget_id\":{id},\"provider_package\":\"w.w\",\
+                 \"provider_class\":\"w.w.Widget\",\"profile\":0,\"page\":0,\
+                 \"col\":{col},\"row\":{row},\"span_cols\":2,\"span_rows\":2}}"
+            )
+        };
+        // Two widgets overlapping each other.
+        let text = base(
+            &format!("[{},{}]", widget(1, 0, 0), widget(2, 1, 1)),
+            "[[]]",
+        );
+        assert!(decode_layout(&text).is_err());
+        // Duplicate widget id.
+        let text = base(
+            &format!("[{},{}]", widget(1, 0, 0), widget(1, 2, 2)),
+            "[[]]",
+        );
+        assert!(decode_layout(&text).is_err());
+        // App cell under a widget.
+        let text = base(
+            &format!("[{}]", widget(1, 0, 0)),
+            "[[{\"col\":1,\"row\":1,\"app\":{\"package\":\"a.a\",\
+              \"class\":\"a.a.Main\",\"profile\":0}}]]",
+        );
+        assert!(decode_layout(&text).is_err());
+        // Widget past the grid edge / on a missing page.
+        let text = base(&format!("[{}]", widget(1, 3, 0)), "[[]]");
+        assert!(decode_layout(&text).is_err());
+        let text = base(
+            &format!("[{}]", widget(1, 0, 0).replace("\"page\":0", "\"page\":3")),
+            "[[]]",
+        );
+        assert!(decode_layout(&text).is_err());
+        // The non-overlapping version decodes.
+        let text = base(
+            &format!("[{},{}]", widget(1, 0, 0), widget(2, 2, 2)),
+            "[[]]",
+        );
+        let (layout, _) = decode_layout(&text).unwrap();
+        assert_eq!(layout.widgets.len(), 2);
     }
 
     #[test]
