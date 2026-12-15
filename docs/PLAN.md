@@ -191,6 +191,9 @@ across profiles/icon changes; OEM home-role quirks.
 
 ### M2 — Standard feature completeness (est. 6–10 pw)
 
+Status: started 2026-12-15. Implementation plan, work packages,
+permissions table, and status checklist: [M2-PLAN.md](M2-PLAN.md).
+
 Scope: parity checklist vs Google/Nova-class launchers.
 - Widgets: picker, bind/configure flow, resize, page placement,
   overlay sync hardening, pin-widget requests.
