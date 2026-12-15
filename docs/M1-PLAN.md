@@ -224,3 +224,39 @@ a one-line reversal:
 7. **First run:** seeded layout (dock + first page from common apps
    found on device, by package-name heuristics; empty cells stay
    empty) + ROLE_HOME onboarding card, dismissible, no nagging.
+
+## M1 build status (2026-12-15)
+
+Implemented and CI-verified (Core + Android green, privacy gates
+pass, debug APK 13,825,911 bytes, zero permissions):
+
+- WP1 bridge: all-profile enumeration, adaptive/themed icon
+  rasterization with shape masks + work badge, shortcuts, app
+  info/uninstall, package/profile callbacks, ROLE_HOME, wallpaper
+  offset/picker, files/cache dirs.
+- WP2 home shell: pages/dock from core model, page swipe + dots,
+  wallpaper transparency + offsets, seeded first run, persistence
+  (atomic, backup fallback) across restart.
+- WP3 drawer+search: core SearchIndex (diacritics folding, ranked),
+  IME field, Enter launches top hit, work-profile labels.
+- WP4 drag & drop: long-press menu, drag ghost, move, drop-on
+  folder create/merge/add, drag-to-header remove, edge page move,
+  folder open/rename/remove/move-to-home, menu move alternatives.
+- WP5 icons: memory LRU (pinned home/dock) + disk cache wired,
+  shape/themed settings re-rasterize, trim-memory clears unpinned.
+- WP6 launch/shortcuts/gestures: debounce, paused-profile refusal,
+  long-press shortcuts, swipe-up drawer, swipe-down settings
+  (zero-permission choice), back gesture closes layers.
+- WP7 settings/onboarding: grid size via core reflow, drawer sort,
+  labels, icon shape/themed, wallpaper, default-home, reset layout,
+  local diagnostics, dismissible onboarding card.
+
+Partial / honest gaps (need device iteration):
+- Drawer renders all apps (no virtualization yet); drag from drawer
+  or folder to home is via menu actions, not direct drag; drop on
+  occupied cell always creates/merges a folder (no swap/rearrange
+  animation); no page-drag live preview beyond offset; search uses
+  SearchIndex::query per frame rather than a stored SearchSession.
+- Signing key (WP8/D3) not created: CI artifact is debug-signed.
+  Daily-drive week + per-criterion numbers are the owner's device
+  test. Widgets/badges/icon packs remain M2.
