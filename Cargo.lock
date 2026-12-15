@@ -3334,6 +3334,7 @@ dependencies = [
  "gpui",
  "image",
  "log",
+ "rustyhome-core",
  "rustyhome-platform",
  "smallvec",
 ]

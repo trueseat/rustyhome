@@ -54,7 +54,10 @@ static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 /// Milliseconds since `android_main` entry (process start proxy).
 pub fn elapsed_ms() -> u128 {
-    PROCESS_START.get().map(|t| t.elapsed().as_millis()).unwrap_or(0)
+    PROCESS_START
+        .get()
+        .map(|t| t.elapsed().as_millis())
+        .unwrap_or(0)
 }
 
 #[cfg(target_os = "android")]

@@ -3,7 +3,7 @@ name = "rustyhome"
 version = "0.0.1"
 edition = "2021"
 publish = false
-description = "rustyhome M0 spike: GPUI home activity"
+description = "rustyhome M1 launcher: GPUI home activity"
 
 [lib]
 name = "rustyhome"
@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rustyhome-platform = { path = "../rustyhome-platform" }
+rustyhome-core = { path = "../rustyhome-core" }
 gpui.workspace = true
 log.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }

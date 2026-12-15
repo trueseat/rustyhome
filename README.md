@@ -55,10 +55,14 @@ with none of the baggage:
 
 ## Status
 
-Research and planning done 2026-12-14: see
-[docs/RESEARCH.md](docs/RESEARCH.md) and [docs/PLAN.md](docs/PLAN.md).
-Owner decision 2026-12-14: GPUI is a hard requirement — M0 spikes the
-GPUI track only (vendored/pinned gpui-mobile, stripped, behind our
-platform crate). M0 spike code is in `crates/`, `android/`, `vendor/`;
-see [docs/M0-SPIKE.md](docs/M0-SPIKE.md) for build/install/measurement
-instructions. Not a usable launcher yet.
+M1 launcher build (2026-12-15): M0 spike passed the owner's device
+test; `m1-prep` (rustyhome-core) merged to main and the full M1
+surface is implemented on GPUI — home pages/dock/folders with drag &
+drop, app drawer with incremental search, long-press menus with app
+shortcuts, adaptive/themed icons with memory+disk caches, settings,
+ROLE_HOME onboarding, layout persistence, work-profile apps. Zero
+permissions, no INTERNET. Widgets, badges and icon packs are M2.
+See [docs/M1-PLAN.md](docs/M1-PLAN.md) for the checklist and
+[docs/PLAN.md](docs/PLAN.md) / [docs/RESEARCH.md](docs/RESEARCH.md)
+for plan and research. CI builds a debug APK artifact
+(`rustyhome-m1-debug-apk`) on every push to main.

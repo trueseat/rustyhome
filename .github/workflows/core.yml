@@ -2,7 +2,7 @@ name: Core
 
 on:
   push:
-    branches: [main, m1-prep]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
