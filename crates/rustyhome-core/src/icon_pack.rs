@@ -140,19 +140,18 @@ pub fn parse_appfilter(xml: &str) -> AppFilter {
             b"iconback" => set_once(&mut filter.iconback, mask_drawable(&attrs)),
             b"iconmask" => set_once(&mut filter.iconmask, mask_drawable(&attrs)),
             b"iconupon" => set_once(&mut filter.iconupon, mask_drawable(&attrs)),
-            b"scale"
-                if !scale_seen => {
-                    if let Some(factor) = attr(&attrs, "factor") {
-                        if let Ok(value) = factor.trim().parse::<f32>() {
-                            // Packs use ~0.7-1.0; anything wild is a
-                            // broken pack, keep the default.
-                            if value.is_finite() && value > 0.0 && value <= 4.0 {
-                                filter.scale = value;
-                                scale_seen = true;
-                            }
+            b"scale" if !scale_seen => {
+                if let Some(factor) = attr(&attrs, "factor") {
+                    if let Ok(value) = factor.trim().parse::<f32>() {
+                        // Packs use ~0.7-1.0; anything wild is a
+                        // broken pack, keep the default.
+                        if value.is_finite() && value > 0.0 && value <= 4.0 {
+                            filter.scale = value;
+                            scale_seen = true;
                         }
                     }
                 }
+            }
             _ => {}
         }
     }
