@@ -1,0 +1,35 @@
+# Draft F-Droid metadata for rustyhome (dev.rustyhome).
+# Copy to metadata/dev.rustyhome.yml in trueseat/fdroid-repo when the
+# first signed release exists; add metadata/dev.rustyhome/en-US/ icon
+# + screenshots there. See docs/FDROID.md. License field is pending
+# the owner's licence decision (PLAN D6/Q5) — fill before publishing.
+Categories:
+  - System
+License: LicenseRef-PendingOwnerDecision
+AuthorName: trueseat
+SourceCode: https://github.com/trueseat/rustyhome
+IssueTracker: https://github.com/trueseat/rustyhome/issues
+Changelog: https://github.com/trueseat/rustyhome/releases
+
+AutoName: rustyhome
+Name: rustyhome
+Summary: Fast, private Android launcher written in Rust on GPUI
+Description: |-
+  rustyhome is a super fast, efficient Android launcher written in
+  Rust, built on GPUI (the GPU-accelerated UI framework from Zed).
+
+  All the standard functionality you expect from a launcher like
+  Google's — home screens, dock, folders, app drawer with fast
+  incremental search, app shortcuts, adaptive/themed icons, work
+  profile support — with none of the baggage:
+
+  * No telemetry, no reporting, no ads
+  * No internet connection: the app does not request the INTERNET
+    permission at all, and declares zero permissions
+  * No log scraping: nothing leaves the device, ever
+
+  Privacy is not a setting; it is the absence of the code and
+  permissions that could violate it. Layout and settings stay in
+  app-private storage; there is no account and no cloud.
+
+  Requires arm64 (64-bit) and Android 8.0 or newer.

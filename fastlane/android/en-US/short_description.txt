@@ -1,0 +1,1 @@
+Fast, private Android launcher written in Rust on GPUI. No internet, no telemetry, no ads.
