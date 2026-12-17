@@ -330,8 +330,8 @@ CI **can** gate (propose adding, in order of value):
 2. **Core algorithmic timing** — host-side search/layout timing
    test with generous thresholds (catches O(n²) accidents, not
    frame fit).
-3. **Manifest/permission snapshot** — already gated (allow-list
-   empty); keep.
+3. **Manifest/permission snapshot** — already gated (exact
+   two-permission allow-list since 0.2.0); keep.
 4. Compile of the Macrobenchmark module once wired (§7), so it
    never bit-rots — compile only, no device run.
 
@@ -425,3 +425,23 @@ proxied. In value order:
 3. Device-lab CI ever, or manual checklist permanently (§6)?
 4. Wire Macrobenchmark before M3 gate, or during M2 once build
    changes settle (§7)?
+
+## 10. Status addendum (2026-12-17, M3 increment)
+
+- Signed 0.2.0 shipped 2026-12-15 with **no recorded budget
+  verdicts**: no Tier A run, no device matrix filled in, B7/B8 still
+  unratified, R1 identity still unrecorded. The budgets above are
+  targets, not measured results; do not cite them as met.
+- The Macrobenchmark module is still not wired into the build (§7);
+  wiring it, or explicitly deferring again with a reason, is part of
+  the M3 increment ([M3-PLAN.md](M3-PLAN.md) track D checklist).
+- Drawer virtualization (M3 track E) is the main perf change in this
+  increment: it must be measured before/after on device with a large
+  app set against B3/B7, and the numbers recorded with the §5
+  template — a code change alone does not close the budget.
+- Search extras (M2 WP8) and gestures (WP7) land in this increment;
+  B7 typing budget applies with all search extras on, and idle home
+  must still schedule zero frames (B6) with widgets placed and
+  badges enabled.
+- CI still gates only what §6 says it can (privacy gates, build,
+  size report). No emulator perf job has been added, deliberately.

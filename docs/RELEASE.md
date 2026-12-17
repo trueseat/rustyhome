@@ -57,10 +57,21 @@ Pre-release debug builds used small codes (M0 = 1, M1 = 2,
 codes stay monotonic. First signed release: **0.2.0 / versionCode 200** (2026-12-15,
 after M2). Never reuse a code.
 
+Next release target: **0.3.0 / versionCode 300** (draft, M3
+increment — [M3-PLAN.md](M3-PLAN.md)); entries accumulate in
+[CHANGELOG.md](CHANGELOG.md) and the notes follow
+[RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md). Version
+literals change only in the release change itself, on the owner's
+instruction to cut the release.
+
 ## Release procedure
 
-1. Bump `versionName` + `versionCode` literals together; update
-   changelog/release notes; merge to `main`; CI green.
+1. Bump `versionName` + `versionCode` literals together; finalise
+   the [CHANGELOG.md](CHANGELOG.md) entry and release notes from
+   [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md); re-check
+   every claim in [PRIVACY.md](PRIVACY.md) and
+   [BACKUP-FORMAT.md](BACKUP-FORMAT.md) against the build; run
+   `scripts/check-doc-links.sh`; merge to `main`; CI green.
 2. Tag `v<versionName>` exactly (the workflow fails on mismatch) and
    push the tag, or create the GitHub release — either triggers
    `.github/workflows/release.yml`. Re-running for an existing tag:

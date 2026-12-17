@@ -27,7 +27,9 @@ with none of the baggage:
    widgets, shortcuts, search, gestures, badges, wallpaper — the full
    set a modern launcher is expected to have, done properly.
 
-## Planned functionality
+## Functionality
+
+Shipped or in progress (see Status below for what is actually done):
 
 - Home screens with grid layout, dock, folders, drag & drop
 - App drawer with fast incremental search (apps, and on-device only)
@@ -53,13 +55,59 @@ with none of the baggage:
 - **State:** local files only. Layout, folders, and settings in a
   small on-device store; export/import as a file the user controls.
 
+## Install
+
+arm64-v8a only. Two routes:
+
+- **Owner's F-Droid repository** (`trueseat/fdroid-repo`): add the
+  repository to your F-Droid client, then install rustyhome from it;
+  updates arrive through the client. See
+  [docs/FDROID.md](docs/FDROID.md).
+- **APK from a GitHub release:** download
+  `rustyhome-<version>-arm64-v8a.apk` plus `SHA256SUMS.txt`, verify
+  (below), then install. There is no in-app updater — updating is
+  installing the newer APK or letting your F-Droid client do it.
+
+After installing, set rustyhome as the default home app when
+prompted (or in system Settings → Default apps → Home app).
+Signed releases update in place; upgrading from a debug-signed
+M0/M1 build needs one uninstall/reinstall (different signer) —
+export your layout first (Settings → Export layout).
+
+### Verify a download
+
+```sh
+sha256sum -c SHA256SUMS.txt
+apksigner verify --print-certs rustyhome-<version>-arm64-v8a.apk
+aapt2 dump permissions rustyhome-<version>-arm64-v8a.apk
+```
+
+- Signer certificate SHA-256 must be
+  `dbed1bb987b6506fc81d81475ff447f5e0c3a775b9e5de491417af9cb52d56a2`
+  (pinned in [docs/RELEASE.md](docs/RELEASE.md)).
+- The permission dump must list exactly two signature-level
+  declarations, `BIND_APPWIDGET` and `ACCESS_HIDDEN_PROFILES`, and
+  no `INTERNET`. That absence is the privacy guarantee: without the
+  permission, no code in the app can open a network connection.
+  Details: [docs/PRIVACY.md](docs/PRIVACY.md).
+
+Backup is a local file you control (Settings → Export/Import
+layout); format spec in
+[docs/BACKUP-FORMAT.md](docs/BACKUP-FORMAT.md). Changelog:
+[docs/CHANGELOG.md](docs/CHANGELOG.md).
+
 ## Status
 
-M2 in progress (started 2026-12-15): standard feature completeness —
-widgets, badges, icon packs, pinning, Private Space/work/clone
-profiles, gestures, search extras, backup/export/import. See
-[docs/M2-PLAN.md](docs/M2-PLAN.md) for work packages, acceptance
-criteria, and the status checklist.
+First signed release **0.2.0** (2026-12-15), live in the owner's
+F-Droid repository. M3 increment in progress (started 2026-12-17):
+finishing the carried-over M2 work — gestures/custom actions,
+search extras, backup completion — plus drawer virtualization,
+accessibility follow-through, widget drag handles, and
+docs/release/perf hardening. See
+[docs/M3-PLAN.md](docs/M3-PLAN.md) for tracks and the status
+checklist, and [docs/M2-PLAN.md](docs/M2-PLAN.md) for the honest
+M2 state (WP1–WP5 landed, WP6 partial, WP7/WP8/WP9 in progress;
+M2 exit criteria not yet signed off).
 
 M1 launcher build (2026-12-15): M0 spike passed the owner's device
 test; `m1-prep` (rustyhome-core) merged to main and the full M1
@@ -70,7 +118,8 @@ ROLE_HOME onboarding, layout persistence, work-profile apps. See
 [docs/M1-PLAN.md](docs/M1-PLAN.md) for the checklist and
 [docs/PLAN.md](docs/PLAN.md) / [docs/RESEARCH.md](docs/RESEARCH.md)
 for plan and research. CI builds a debug APK artifact
-(`rustyhome-m1-debug-apk`) on every push to main.
+(`rustyhome-m2-debug-apk`) and enforces the privacy gates
+(exact permission allow-list, network/telemetry grep) on every push.
 
 Permissions: M1 shipped with zero permissions. M2 adds only what
 each feature cannot work without, each justified in

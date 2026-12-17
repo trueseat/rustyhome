@@ -379,3 +379,21 @@ for traversal + activation; this extends it):
    G12 font scale, G14 contrast pass, G15/G16, then the device
    checklist above as the M3 exit evidence ("TalkBack full task
    completion" per PLAN.md).
+
+## Status addendum (2026-12-17, M3 increment)
+
+- **G1/G2 landed** in quality-prep (merged before 0.2.0): app/folder
+  cells have `on_click` activation, and optional visible options
+  buttons (Settings toggle, default off) open long-press menus
+  without a long-press. The verdict above describes the audited M1
+  build, not current main.
+- **G3–G16 remain open** and are the M3 track F backlog
+  ([M3-PLAN.md](M3-PLAN.md)); G3 is paired with drawer
+  virtualization (track E). None of them is closed by static review.
+- The device verification checklist above has **not** been run and
+  recorded yet. Until it is, "TalkBack full task completion"
+  (PLAN.md M3 exit) is unproven, including for the G1/G2 fixes.
+- New surfaces in this increment (gesture settings, alias editing,
+  widget drag handles) inherit this audit's bar: role + label +
+  activation + a non-drag alternative for every action, checked
+  against the gap register before merge.

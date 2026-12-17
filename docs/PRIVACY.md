@@ -1,8 +1,8 @@
 # rustyhome — privacy
 
-Draft 2026-12-15, written against the M1 build (main `4b6e6ba`).
-Re-check every claim at each release; M2 features (widgets, badges,
-icon packs) must update this page in the same change that lands them.
+Updated 2026-12-17 against the signed 0.2.0 release (main
+`7c2c901`). Re-check every claim at each release; any feature that
+changes a claim here updates this page in the same change.
 
 ## The short version
 
@@ -17,19 +17,24 @@ device, ever, because the app has no way to send anything anywhere.
 |---|---|---|
 | `INTERNET` | **Never** | The app has no network features. This is the strongest guarantee Android offers: without it, no code in the app can open a network connection. |
 | `QUERY_ALL_PACKAGES` | No | Package visibility uses `LauncherApps` plus a narrow `<queries>` block for launcher intents (PLAN D4). |
-| `EXPAND_STATUS_BAR` | No | Swipe-down opens rustyhome settings instead of the notification shade (M1 default). |
-| Everything else | No | The manifest declares **zero** `<uses-permission>` entries. CI fails the build if one appears (manifest allow-list is empty). |
+| `EXPAND_STATUS_BAR` | No | Swipe-down opens rustyhome settings instead of the notification shade. Adding it needs explicit owner sign-off (M2-PLAN WP7); not granted as of 0.2.0. |
+| `BIND_APPWIDGET` | Declared | Signature-level: declaring it grants nothing by itself. Required to host widgets; binding still needs the per-widget system consent prompt, revocable by removing the widget. |
+| `ACCESS_HIDDEN_PROFILES` | Declared | Signature-level. Required for Private Space visibility as `ROLE_HOME` holder; grants profile enumeration, not access to locked content. |
+| Everything else | No | Those two are the only `<uses-permission>` entries. CI enforces the exact allow-list and fails the build on any addition. |
 
-M2 notes, to be confirmed when those features land:
+Feature notes (shipped in 0.2.0):
 
 - Notification badges use a `NotificationListenerService` the user
   enables explicitly in Android settings — it is not a manifest
-  permission, badges are opt-in, count-only, on-device, and
-  notification content is never stored or logged.
+  permission. Badges are off by default, opt-in, count-only,
+  in-memory only (never persisted or exported), and the listener
+  never reads notification title/text/extras; a CI grep gate
+  enforces that the code path does not touch them.
 - Widgets use `AppWidgetHost`; binding goes through the standard
-  user-consent flow (`ACTION_APPWIDGET_BIND`), not a permission.
-- Icon packs are read through standard intent queries; no storage
-  permission.
+  user-consent flow (`ACTION_APPWIDGET_BIND`).
+- Icon packs are discovered through narrow `<queries>` intents and
+  read as resources only — pack code is never executed, and no
+  storage permission is requested.
 
 ## No-internet proof (check it yourself)
 
@@ -54,13 +59,21 @@ Android side (no AndroidX, no network stack).
 | Home layout, dock, folders, settings | App-private storage, versioned file with atomic write + backup copy | No |
 | Icon/label cache | App-private cache dir | No |
 | Search index | In memory, built from installed-app labels | No |
-| Launch/search history | Only if the user opts in to frequency ranking (PLAN D5); local, clearable | No |
+| Badge counts | In memory only, if badges are enabled | No |
+| Launch/search history | Only if the user opts in to frequency ranking (M2 WP8, in progress; PLAN D5); local, clearable, never exported | No |
 
 - `android:allowBackup="false"`: no cloud backup, no device-to-device
-  transfer by default. Layout export/import is a local file the user
-  controls (planned M2, versioned ZIP via the system file picker).
-- Work-profile / Private Space apps are handled per profile; a locked
-  Private Space is never enumerated into search, badges, or exports.
+  transfer by default. Layout export/import is a single local JSON
+  file the user controls via the system file picker — format and
+  exclusions in [BACKUP-FORMAT.md](BACKUP-FORMAT.md). Badge counts,
+  history, logs, and diagnostics are never in an export.
+- Work-profile / Private Space apps are handled per profile. The
+  design rule is that a locked Private Space is excluded at
+  enumeration, so it cannot leak into search, badges, the widget
+  picker, or exports; the Private Space states are not yet verified
+  on device (M2-PLAN WP6, M3-PLAN), and export currently has no
+  Private Space filter or opt-in — see the caveats in
+  [BACKUP-FORMAT.md](BACKUP-FORMAT.md).
 
 ## Logs
 
