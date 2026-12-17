@@ -44,10 +44,34 @@ impl AppId {
     }
 
     pub fn validate(&self) -> Result<(), LayoutError> {
-        if self.package.is_empty() || self.package.len() > 255 || self.package.contains('/') {
+        // Profile ids are Android user ids: never negative. Package and
+        // class are component names: no whitespace or control chars
+        // (a hostile import must not smuggle NULs/newlines into ids
+        // that later reach logs, intents or the widget overlay spec).
+        if self.profile.0 < 0 {
+            return Err(LayoutError::InvalidAppId(format!(
+                "profile {}",
+                self.profile.0
+            )));
+        }
+        if self.package.is_empty()
+            || self.package.len() > 255
+            || self.package.contains('/')
+            || self
+                .package
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
             return Err(LayoutError::InvalidAppId(self.package.clone()));
         }
-        if self.class.is_empty() || self.class.len() > 512 || self.class.contains('/') {
+        if self.class.is_empty()
+            || self.class.len() > 512
+            || self.class.contains('/')
+            || self
+                .class
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
             return Err(LayoutError::InvalidAppId(self.class.clone()));
         }
         Ok(())
@@ -100,10 +124,13 @@ pub struct ShortcutPlacement {
 impl ShortcutPlacement {
     pub fn validate(&self) -> Result<(), LayoutError> {
         self.app.validate()?;
-        if self.shortcut_id.is_empty() || self.shortcut_id.len() > 256 {
+        if self.shortcut_id.is_empty()
+            || self.shortcut_id.len() > 256
+            || self.shortcut_id.chars().any(|c| c.is_control())
+        {
             return Err(LayoutError::InvalidShortcut(self.shortcut_id.clone()));
         }
-        if self.label.chars().count() > 128 {
+        if self.label.chars().count() > 128 || self.label.chars().any(|c| c.is_control()) {
             return Err(LayoutError::InvalidShortcut(self.label.clone()));
         }
         Ok(())
@@ -136,15 +163,29 @@ impl WidgetPlacement {
     /// Bounds and overlap against a concrete layout are checked by
     /// [`Layout::place_widget`] / [`Layout::validate`].
     pub fn validate(&self) -> Result<(), LayoutError> {
+        if self.profile.0 < 0 {
+            return Err(LayoutError::InvalidWidget(format!(
+                "profile {}",
+                self.profile.0
+            )));
+        }
         if self.provider_package.is_empty()
             || self.provider_package.len() > 255
             || self.provider_package.contains('/')
+            || self
+                .provider_package
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
         {
             return Err(LayoutError::InvalidWidget(self.provider_package.clone()));
         }
         if self.provider_class.is_empty()
             || self.provider_class.len() > 512
             || self.provider_class.contains('/')
+            || self
+                .provider_class
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
         {
             return Err(LayoutError::InvalidWidget(self.provider_class.clone()));
         }
@@ -347,6 +388,12 @@ impl Layout {
         if self.dock.len() != self.grid.dock_slots as usize {
             return Err(LayoutError::InvalidGrid(self.grid));
         }
+        // Folder id 0 is never allocated; `next_folder_id` must stay
+        // ahead of every live id and below the overflow edge so a
+        // hostile import cannot make a later folder creation wrap.
+        if self.next_folder_id == 0 || self.next_folder_id > i64::MAX as u64 {
+            return Err(LayoutError::InvalidFolderName);
+        }
         let mut folder_refs: HashSet<FolderId> = HashSet::new();
         let mut check = |p: &Placement| -> Result<(), LayoutError> {
             match p {
@@ -421,7 +468,12 @@ impl Layout {
             }
         }
         for folder in self.folders.values() {
-            if folder.items.is_empty() || folder.name.chars().count() > 64 {
+            if folder.id.0 == 0
+                || folder.items.is_empty()
+                || folder.name.trim().is_empty()
+                || folder.name.chars().count() > 64
+                || folder.name.chars().any(|c| c.is_control())
+            {
                 return Err(LayoutError::InvalidFolderName);
             }
             let mut seen = HashSet::new();
@@ -1238,7 +1290,7 @@ fn rect_free_in(
 
 fn clean_folder_name(name: &str) -> Result<String, LayoutError> {
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > 64 {
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(|c| c.is_control()) {
         return Err(LayoutError::InvalidFolderName);
     }
     Ok(name.to_string())
@@ -1327,12 +1379,45 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    /// Field-level validity for the string-bearing settings. The
+    /// decoder enforces the same caps; export encoding validates
+    /// before writing so a corrupt in-memory state is never exported
+    /// as if it were a good backup. Returns a human-readable reason.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(pack) = &self.icon_pack {
+            if pack.is_empty()
+                || pack.len() > 255
+                || pack.contains('/')
+                || pack.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err("icon_pack".into());
+            }
+        }
+        if self.icon_overrides.len() > 1024 {
+            return Err("too many icon overrides".into());
+        }
+        for (app, drawable) in &self.icon_overrides {
+            app.validate().map_err(|e| e.to_string())?;
+            if drawable.is_empty()
+                || drawable.len() > 256
+                || drawable.chars().any(|c| c.is_control())
+            {
+                return Err("icon_override.drawable".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One drawer/search entry as enumerated from the platform layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppEntry {
     pub app: AppId,
     pub label: String,
-    /// Extra searchable names (user aliases in M2; empty in M1).
+    /// Extra searchable names. User aliases live in
+    /// `search::AliasStore`; the shell copies them in here (see
+    /// `AliasStore::apply_to_entries`) before building the index.
     pub aliases: Vec<String>,
 }
 

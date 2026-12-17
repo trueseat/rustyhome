@@ -7,10 +7,14 @@
 //! permissions, local files only). The GPUI shell and the Java bridge
 //! consume this crate; nothing here consumes them.
 //!
-//! Prepared on the `m1-prep` branch while the M0 device verdict is
-//! pending: everything in this crate is needed regardless of how the
-//! spike UX measurements land. See docs/M1-PLAN.md. M2 adds widgets,
-//! pinned shortcuts, badges and icon packs to the model.
+//! M2 added widgets, pinned shortcuts, badges and icon packs to the
+//! model. M3 (track A) adds search extras — user aliases
+//! ([`search::AliasStore`]), opt-in frequency ranking
+//! ([`search::FrequencyStore`], off by default, never exported),
+//! shortcut/folder search results ([`search::SearchTarget`]) — and
+//! backup robustness: export envelope v3 with widget specs instead
+//! of host ids, profile exclusions, hostile-input validation, and
+//! an import undo snapshot ([`persist::prepare_import`]).
 
 pub mod badges;
 pub mod icon_cache;
@@ -30,7 +34,13 @@ pub use model::{
     WidgetPlacement,
 };
 pub use persist::{
-    decode_export, decode_layout, encode_export, encode_layout, load_layout, save_layout,
-    FORMAT_VERSION,
+    decode_aliases, decode_export, decode_export_bundle, decode_frequency, decode_layout,
+    encode_aliases, encode_export, encode_export_bundle, encode_frequency, encode_layout,
+    is_safe_bundle_entry_name, load_layout, prepare_import, preview_export, save_layout,
+    ExportBundle, ExportOptions, ExportPreview, ExportedWidget, ImportUndoSnapshot, PreparedImport,
+    EXPORT_FORMAT_VERSION, FORMAT_VERSION, MAX_EXPORT_BYTES, MAX_IMPORT_BYTES,
 };
-pub use search::{normalize, SearchHit, SearchIndex, SearchSession};
+pub use search::{
+    clean_alias, normalize, AliasError, AliasStore, FolderSearchEntry, FrequencyStore, SearchHit,
+    SearchIndex, SearchSession, SearchTarget, ShortcutSearchEntry, UnifiedSearchHit,
+};

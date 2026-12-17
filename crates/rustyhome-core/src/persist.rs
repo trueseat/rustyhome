@@ -1,8 +1,8 @@
 //! Layout persistence: versioned JSON, atomic writes, backup fallback,
-//! export/import bundle shape.
+//! export/import envelope, aliases/frequency local files, undo.
 //!
-//! Format v2 (canonical JSON, one file in `filesDir`, never backed up
-//! to cloud — see D5 in docs/PLAN.md):
+//! Local layout format v2 (canonical JSON, one file in `filesDir`,
+//! never backed up to cloud — see D5 in docs/PLAN.md):
 //!
 //! ```json
 //! {"format":"rustyhome-layout","version":2,
@@ -24,27 +24,51 @@
 //!              "icon_overrides":[{"app":{…},"drawable":"…"}]}}
 //! ```
 //!
-//! Version 1 files (no widgets, no shortcut placements, no M2
-//! settings) still decode, with the new fields defaulted; encoding
-//! always writes v2. The reader is tolerant within that: v2 fields
-//! found in a v1 file are kept rather than silently dropped, and
-//! re-encode as v2.
+//! Version 1 layout files still decode with new fields defaulted;
+//! encoding always writes v2. The local file keeps `app_widget_id`s
+//! because it never leaves the device and the host needs them.
 //!
-//! Rules: unknown fields are ignored (forward-compatible within a
-//! version), a higher `version` is refused rather than guessed at,
-//! sizes are capped before allocation, and the decoded layout must
-//! pass [`Layout::validate`] (which rejects overlapping widgets,
-//! duplicate widget ids, and cells under widgets). Writes are
-//! tmp-file + fsync + rename + directory fsync; the previous file is
-//! kept as `.bak` and load falls back to it. Export wraps the same
-//! layout object in a `rustyhome-export` envelope; the SAF flow puts
-//! that JSON in a ZIP with a manifest (RESEARCH.md §8).
+//! Export envelope v3 (`rustyhome-export`, SAF file the user moves):
+//! manifest + the same layout object + user aliases, with two
+//! deliberate differences — widgets carry provider/profile/page/
+//! cell/span only, **never `app_widget_id`** (host ids are not
+//! portable; import re-binds via [`ExportedWidget::bind`]), and
+//! profiles the shell marks excluded (Private Space unless the user
+//! explicitly opts in) are filtered out of placements, folders,
+//! widgets, aliases and icon overrides ([`ExportOptions`],
+//! [`preview_export`]). Frequency/search history, badge counts, logs
+//! and diagnostics are never exported; the decoder rejects those
+//! keys if a hostile file contains them. Envelope v1/v2 files still
+//! decode (their widget ids are stripped, never trusted), but v3
+//! files are refused by older builds rather than half-imported.
+//!
+//! Hostile-input rules: input size is capped ([`MAX_IMPORT_BYTES`]
+//! — the shell must also cap the SAF stream at that many bytes
+//! before allocating), JSON node/object/array/string sizes are
+//! capped, duplicate object keys and non-canonical numbers are
+//! rejected, a higher `version` is refused rather than guessed at,
+//! envelope/layout versions must be consistent, and the decoded
+//! layout must pass [`Layout::validate`] plus widget-spec geometry
+//! checks. Unknown fields are otherwise ignored (forward-compatible
+//! within a version). A failed import changes nothing: the shell
+//! calls [`prepare_import`] (full validation + undo snapshot of the
+//! current state) before mutating anything.
+//!
+//! Aliases and frequency counts are separate local files
+//! ([`encode_aliases`], [`encode_frequency`]) so the layout format
+//! does not churn for search extras. Frequency encoding returns
+//! `None` while the opt-in is off: the shell deletes the file, so
+//! off means no launch history exists on disk.
+//!
+//! Writes are tmp-file + fsync + rename + directory fsync; the
+//! previous layout file is kept as `.bak` and load falls back to it.
 
 use crate::model::{
-    AppId, DrawerSort, Folder, FolderId, GridSpec, IconShape, Layout, Page, Placement, ProfileId,
-    Settings, ShortcutPlacement, WidgetPlacement,
+    AppId, DrawerSort, Folder, FolderId, GridSpec, IconShape, Layout, LayoutError, Page, Placement,
+    ProfileId, Settings, ShortcutPlacement, WidgetPlacement,
 };
-use std::collections::BTreeMap;
+use crate::search::{AliasStore, FrequencyStore, MAX_ALIAS_APPS};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -52,15 +76,62 @@ use std::path::{Path, PathBuf};
 
 pub const LAYOUT_FORMAT: &str = "rustyhome-layout";
 pub const EXPORT_FORMAT: &str = "rustyhome-export";
+pub const ALIASES_FORMAT: &str = "rustyhome-aliases";
+pub const FREQUENCY_FORMAT: &str = "rustyhome-frequency";
+pub const UNDO_FORMAT: &str = "rustyhome-import-undo";
+/// Local layout format version written by this build.
 pub const FORMAT_VERSION: i64 = 2;
+/// Export envelope version written by this build. Bumped to 3 when
+/// `app_widget_id` was removed from exports and aliases were added,
+/// so older builds refuse the file instead of half-importing it.
+pub const EXPORT_FORMAT_VERSION: i64 = 3;
 /// Oldest format version this build can still read.
 const MIN_FORMAT_VERSION: i64 = 1;
-const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Hard cap on any import/layout/aliases/frequency/undo input. The
+/// shell must enforce this while reading the SAF stream (read at
+/// most this + 1 bytes), not just rely on the decoder.
+pub const MAX_IMPORT_BYTES: usize = 4 * 1024 * 1024;
+/// Hard cap on an export this build will produce.
+pub const MAX_EXPORT_BYTES: usize = MAX_IMPORT_BYTES;
+const MAX_INPUT_BYTES: usize = MAX_IMPORT_BYTES;
 const MAX_PAGES: usize = 64;
 const MAX_FOLDERS: usize = 1024;
 const MAX_FOLDER_ITEMS: usize = 256;
 const MAX_WIDGETS: usize = 1024;
 const MAX_ICON_OVERRIDES: usize = 1024;
+/// Parser allocation guards: a 4 MiB file of `[0,0,0,…]` must not
+/// become millions of heap nodes.
+const MAX_JSON_NODES: usize = 200_000;
+const MAX_OBJECT_PAIRS: usize = 1024;
+/// Sanity bound for manifest/snapshot timestamps (2100-01-01 UTC).
+pub const MAX_TIMESTAMP_UNIX: i64 = 4_102_444_800;
+/// Keys that must never appear in an export envelope: their presence
+/// means the file claims to carry history/diagnostics this app does
+/// not export, so it is refused rather than silently imported.
+const FORBIDDEN_EXPORT_KEYS: &[&str] = &[
+    "frequency",
+    "frequency_history",
+    "launch_counts",
+    "search_history",
+    "badge_counts",
+    "notifications",
+    "notification_data",
+    "logs",
+    "diagnostics",
+];
+/// The exclusions list written into every v3 manifest.
+// Deliberately spelled so an export file contains none of the
+// forbidden key strings even as substrings: a grep audit for
+// `app_widget_id` / `frequency` / `badge_counts` over an export
+// must come back empty.
+const EXPORT_EXCLUSIONS: &[&str] = &[
+    "badge_data",
+    "diagnostic_data",
+    "launch_history",
+    "log_data",
+    "search_data",
+    "widget_host_ids",
+];
 
 #[derive(Debug)]
 pub enum PersistError {
@@ -192,6 +263,7 @@ fn write_json_string(s: &str, out: &mut String) {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    nodes: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -202,6 +274,7 @@ impl<'a> Parser<'a> {
         let mut parser = Parser {
             bytes: input.as_bytes(),
             pos: 0,
+            nodes: 0,
         };
         let value = parser.value(0)?;
         parser.skip_ws();
@@ -243,6 +316,10 @@ impl<'a> Parser<'a> {
         if depth > 64 {
             return Err(PersistError::Parse("nesting too deep".into()));
         }
+        self.nodes += 1;
+        if self.nodes > MAX_JSON_NODES {
+            return Err(PersistError::Parse("too many values".into()));
+        }
         match self.peek()? {
             b'{' => {
                 self.pos += 1;
@@ -258,7 +335,16 @@ impl<'a> Parser<'a> {
                     };
                     self.expect(b':')?;
                     let value = self.value(depth + 1)?;
+                    // Duplicate keys are ambiguous (different parsers
+                    // pick different winners): refuse the file rather
+                    // than guess which `version`/`layout` was meant.
+                    if pairs.iter().any(|(k, _)| *k == key) {
+                        return Err(PersistError::Parse(format!("duplicate key {key:?}")));
+                    }
                     pairs.push((key, value));
+                    if pairs.len() > MAX_OBJECT_PAIRS {
+                        return Err(PersistError::Parse("object too large".into()));
+                    }
                     match self.peek()? {
                         b',' => self.pos += 1,
                         b'}' => {
@@ -317,8 +403,21 @@ impl<'a> Parser<'a> {
         if self.bytes.get(self.pos) == Some(&b'-') {
             self.pos += 1;
         }
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-            self.pos += 1;
+        // Canonical JSON integers only: a digit is required, and a
+        // leading zero must stand alone (`01` is not a number here).
+        match self.bytes.get(self.pos) {
+            Some(b'0') => {
+                self.pos += 1;
+                if self.bytes.get(self.pos).is_some_and(|b| b.is_ascii_digit()) {
+                    return Err(PersistError::Parse("leading zero".into()));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(PersistError::Parse("bad number".into())),
         }
         // The layout format has no floats; refuse them rather than
         // silently truncating someone else's file.
@@ -368,9 +467,12 @@ impl<'a> Parser<'a> {
                                 if self.bytes[self.pos..].starts_with(b"\\u") {
                                     self.pos += 2;
                                     let low = self.hex4()?;
-                                    let combined = 0x10000
-                                        + ((cp - 0xD800) << 10)
-                                        + (low.wrapping_sub(0xDC00) & 0x3FF);
+                                    if !(0xDC00..0xE000).contains(&low) {
+                                        return Err(PersistError::Parse(
+                                            "bad surrogate pair".into(),
+                                        ));
+                                    }
+                                    let combined = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
                                     out.push(char::from_u32(combined).ok_or_else(|| {
                                         PersistError::Parse("bad surrogate".into())
                                     })?);
@@ -480,6 +582,15 @@ fn placement_json(placement: &Placement) -> Vec<(String, Json)> {
 }
 
 fn placement_from_json(json: &Json) -> Result<Placement> {
+    // Exactly one placement kind: an object claiming to be both an
+    // app and a folder is ambiguous, not forward-compatible.
+    let kinds = ["app", "folder", "shortcut"]
+        .iter()
+        .filter(|key| json.get(key).is_some())
+        .count();
+    if kinds > 1 {
+        return Err(PersistError::Invalid("placement has multiple kinds".into()));
+    }
     if let Some(app) = json.get("app") {
         Ok(Placement::App(app_from_json(app)?))
     } else if let Some(folder) = json.get("folder") {
@@ -517,12 +628,115 @@ fn placement_from_json(json: &Json) -> Result<Placement> {
     }
 }
 
+/// A widget as it travels in an export: provider component, profile,
+/// page, cell and span — **not** `app_widget_id`. Host ids belong to
+/// one install on one device; importing one verbatim would point at
+/// a stranger's widget or nothing. The shell re-runs the bind/
+/// configure flow per spec and calls [`ExportedWidget::bind`] with
+/// the freshly allocated id, then `Layout::place_widget`. A declined
+/// bind leaves the spec with the shell, which may show a labelled
+/// placeholder; core never invents an id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportedWidget {
+    pub provider_package: String,
+    pub provider_class: String,
+    pub profile: ProfileId,
+    pub page: usize,
+    pub col: u8,
+    pub row: u8,
+    pub span_cols: u8,
+    pub span_rows: u8,
+}
+
+impl ExportedWidget {
+    pub fn from_placement(widget: &WidgetPlacement) -> ExportedWidget {
+        ExportedWidget {
+            provider_package: widget.provider_package.clone(),
+            provider_class: widget.provider_class.clone(),
+            profile: widget.profile,
+            page: widget.page,
+            col: widget.col,
+            row: widget.row,
+            span_cols: widget.span_cols,
+            span_rows: widget.span_rows,
+        }
+    }
+
+    /// `provider_package/provider_class`, the Android component
+    /// flattening.
+    pub fn provider_component(&self) -> String {
+        format!("{}/{}", self.provider_package, self.provider_class)
+    }
+
+    pub fn validate(&self) -> std::result::Result<(), LayoutError> {
+        self.to_placement(1).validate()
+    }
+
+    /// Attach a freshly allocated host id after a successful bind.
+    /// Ids must be positive (`AppWidgetManager.INVALID_APPWIDGET_ID`
+    /// is 0); placement bounds/overlap are checked by
+    /// `Layout::place_widget`.
+    pub fn bind(&self, app_widget_id: i32) -> std::result::Result<WidgetPlacement, LayoutError> {
+        if app_widget_id <= 0 {
+            return Err(LayoutError::InvalidWidget(format!(
+                "app_widget_id {app_widget_id}"
+            )));
+        }
+        let placement = self.to_placement(app_widget_id);
+        placement.validate()?;
+        Ok(placement)
+    }
+
+    fn to_placement(&self, app_widget_id: i32) -> WidgetPlacement {
+        WidgetPlacement {
+            app_widget_id,
+            provider_package: self.provider_package.clone(),
+            provider_class: self.provider_class.clone(),
+            profile: self.profile,
+            page: self.page,
+            col: self.col,
+            row: self.row,
+            span_cols: self.span_cols,
+            span_rows: self.span_rows,
+        }
+    }
+
+    fn covers(&self, page: usize, col: u8, row: u8) -> bool {
+        self.page == page
+            && col >= self.col
+            && (col as u16) < self.col as u16 + self.span_cols as u16
+            && row >= self.row
+            && (row as u16) < self.row as u16 + self.span_rows as u16
+    }
+
+    fn overlaps(&self, other: &ExportedWidget) -> bool {
+        self.page == other.page
+            && (other.col as u16) < self.col as u16 + self.span_cols as u16
+            && (self.col as u16) < other.col as u16 + other.span_cols as u16
+            && (other.row as u16) < self.row as u16 + self.span_rows as u16
+            && (self.row as u16) < other.row as u16 + other.span_rows as u16
+    }
+}
+
+/// Local layout file only: host ids included.
 fn widget_json(widget: &WidgetPlacement) -> Json {
-    Json::Obj(vec![
-        (
-            "app_widget_id".into(),
-            Json::Int(widget.app_widget_id as i64),
-        ),
+    let mut pairs = vec![(
+        "app_widget_id".into(),
+        Json::Int(widget.app_widget_id as i64),
+    )];
+    pairs.extend(exported_widget_pairs(&ExportedWidget::from_placement(
+        widget,
+    )));
+    Json::Obj(pairs)
+}
+
+/// Export form: no `app_widget_id`, by construction.
+fn exported_widget_json(widget: &ExportedWidget) -> Json {
+    Json::Obj(exported_widget_pairs(widget))
+}
+
+fn exported_widget_pairs(widget: &ExportedWidget) -> Vec<(String, Json)> {
+    vec![
         (
             "provider_package".into(),
             Json::Str(widget.provider_package.clone()),
@@ -537,24 +751,27 @@ fn widget_json(widget: &WidgetPlacement) -> Json {
         ("row".into(), Json::Int(widget.row as i64)),
         ("span_cols".into(), Json::Int(widget.span_cols as i64)),
         ("span_rows".into(), Json::Int(widget.span_rows as i64)),
-    ])
+    ]
 }
 
-fn widget_from_json(json: &Json) -> Result<WidgetPlacement> {
-    let app_widget_id = json
-        .get("app_widget_id")
-        .ok_or_else(|| PersistError::Parse("widget.app_widget_id missing".into()))?
-        .as_int()?;
-    let app_widget_id = i32::try_from(app_widget_id)
-        .map_err(|_| PersistError::Invalid("app_widget_id out of range".into()))?;
+/// Parse one widget object into its portable spec plus the host id
+/// if the file carried one (local file / legacy export). Callers
+/// decide whether the id is required (local) or stripped (export).
+fn widget_spec_from_json(json: &Json) -> Result<(ExportedWidget, Option<i32>)> {
+    let app_widget_id = match json.get("app_widget_id") {
+        Some(id) => Some(
+            i32::try_from(id.as_int()?)
+                .map_err(|_| PersistError::Invalid("app_widget_id out of range".into()))?,
+        ),
+        None => None,
+    };
     let page = json
         .get("page")
         .ok_or_else(|| PersistError::Parse("widget.page missing".into()))?
         .as_int()?;
     let page =
         usize::try_from(page).map_err(|_| PersistError::Invalid("widget.page < 0".into()))?;
-    let widget = WidgetPlacement {
-        app_widget_id,
+    let spec = ExportedWidget {
         provider_package: json
             .get("provider_package")
             .ok_or_else(|| PersistError::Parse("widget.provider_package missing".into()))?
@@ -572,13 +789,42 @@ fn widget_from_json(json: &Json) -> Result<WidgetPlacement> {
         span_cols: int_u8(json, "span_cols")?,
         span_rows: int_u8(json, "span_rows")?,
     };
-    widget
-        .validate()
+    spec.validate()
         .map_err(|e| PersistError::Invalid(e.to_string()))?;
-    Ok(widget)
+    Ok((spec, app_widget_id))
 }
 
-fn layout_json(layout: &Layout, settings: &Settings) -> Json {
+/// Geometry checks for unbound widget specs against a decoded
+/// layout (the bound-widget equivalents live in `Layout::validate`):
+/// page exists, rectangle inside the grid, no spec/spec overlap, no
+/// cell placement underneath.
+fn validate_widget_specs(layout: &Layout, specs: &[ExportedWidget]) -> Result<()> {
+    for (i, spec) in specs.iter().enumerate() {
+        spec.validate()
+            .map_err(|e| PersistError::Invalid(e.to_string()))?;
+        if spec.page >= layout.pages.len() {
+            return Err(PersistError::Invalid("widget page out of range".into()));
+        }
+        if spec.col as u16 + spec.span_cols as u16 > layout.grid.cols as u16
+            || spec.row as u16 + spec.span_rows as u16 > layout.grid.rows as u16
+        {
+            return Err(PersistError::Invalid("widget out of bounds".into()));
+        }
+        if specs[..i].iter().any(|other| other.overlaps(spec)) {
+            return Err(PersistError::Invalid("widgets overlap".into()));
+        }
+        if layout.pages[spec.page]
+            .cells
+            .keys()
+            .any(|&(col, row)| spec.covers(spec.page, col, row))
+        {
+            return Err(PersistError::Invalid("cell placement under widget".into()));
+        }
+    }
+    Ok(())
+}
+
+fn layout_json(layout: &Layout, settings: &Settings, widgets: Vec<Json>) -> Json {
     let pages: Vec<Json> = layout
         .pages
         .iter()
@@ -636,10 +882,7 @@ fn layout_json(layout: &Layout, settings: &Settings) -> Json {
         ("pages".into(), Json::Arr(pages)),
         ("dock".into(), Json::Arr(dock)),
         ("folders".into(), Json::Arr(folders)),
-        (
-            "widgets".into(),
-            Json::Arr(layout.widgets.iter().map(widget_json).collect()),
-        ),
+        ("widgets".into(), Json::Arr(widgets)),
         (
             "next_folder_id".into(),
             Json::Int(layout.next_folder_id as i64),
@@ -703,7 +946,25 @@ fn layout_json(layout: &Layout, settings: &Settings) -> Json {
     ])
 }
 
-fn layout_from_json(json: &Json) -> Result<(Layout, Settings)> {
+/// Whether widget host ids are required (local layout file, undo
+/// snapshot) or stripped into portable specs (export import).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WidgetIdPolicy {
+    LocalRequired,
+    ExportStrip,
+}
+
+struct ParsedLayout {
+    layout: Layout,
+    settings: Settings,
+    /// Portable widget specs. In export mode `layout.widgets` is
+    /// empty and these await re-binding; in local mode they mirror
+    /// `layout.widgets` without ids.
+    widgets: Vec<ExportedWidget>,
+    version: i64,
+}
+
+fn layout_from_json(json: &Json, policy: WidgetIdPolicy) -> Result<ParsedLayout> {
     json.as_obj()?;
     let format = json
         .get("format")
@@ -743,8 +1004,12 @@ fn layout_from_json(json: &Json) -> Result<(Layout, Settings)> {
     }
     let mut pages = Vec::with_capacity(pages_json.len());
     for page_json in pages_json {
+        let cells_json = page_json.as_arr()?;
+        if cells_json.len() > grid.cells_per_page() {
+            return Err(PersistError::Invalid("too many cells on page".into()));
+        }
         let mut page = Page::default();
-        for cell in page_json.as_arr()? {
+        for cell in cells_json {
             let col = int_u8(cell, "col")?;
             let row = int_u8(cell, "row")?;
             if page
@@ -814,27 +1079,42 @@ fn layout_from_json(json: &Json) -> Result<(Layout, Settings)> {
         }
     }
 
-    let mut widgets = Vec::new();
+    let mut widgets: Vec<WidgetPlacement> = Vec::new();
+    let mut widget_specs: Vec<ExportedWidget> = Vec::new();
     if let Some(widgets_json) = json.get("widgets") {
         let widgets_json = widgets_json.as_arr()?;
         if widgets_json.len() > MAX_WIDGETS {
             return Err(PersistError::Invalid("too many widgets".into()));
         }
         for widget_json in widgets_json {
-            widgets.push(widget_from_json(widget_json)?);
+            let (spec, app_widget_id) = widget_spec_from_json(widget_json)?;
+            match policy {
+                WidgetIdPolicy::LocalRequired => {
+                    let id = app_widget_id.ok_or_else(|| {
+                        PersistError::Parse("widget.app_widget_id missing".into())
+                    })?;
+                    widgets.push(spec.to_placement(id));
+                }
+                // Legacy exports carried host ids: strip, never trust.
+                WidgetIdPolicy::ExportStrip => {}
+            }
+            widget_specs.push(spec);
         }
     }
 
     let max_folder_id = folders.keys().map(|id| id.0).max().unwrap_or(0);
+    let floor = max_folder_id
+        .checked_add(1)
+        .ok_or_else(|| PersistError::Invalid("folder id overflow".into()))?;
     let next_folder_id = match json.get("next_folder_id") {
         Some(n) => {
             let n = n.as_int()?;
             if n < 1 {
                 return Err(PersistError::Invalid("next_folder_id < 1".into()));
             }
-            (n as u64).max(max_folder_id + 1)
+            (n as u64).max(floor)
         }
-        None => max_folder_id + 1,
+        None => floor,
     };
 
     let layout = Layout {
@@ -848,6 +1128,9 @@ fn layout_from_json(json: &Json) -> Result<(Layout, Settings)> {
     layout
         .validate()
         .map_err(|e| PersistError::Invalid(e.to_string()))?;
+    if policy == WidgetIdPolicy::ExportStrip {
+        validate_widget_specs(&layout, &widget_specs)?;
+    }
 
     let mut settings = Settings::default();
     if let Some(s) = json.get("settings") {
@@ -906,13 +1189,23 @@ fn layout_from_json(json: &Json) -> Result<(Layout, Settings)> {
                 if drawable.is_empty() || drawable.len() > 256 {
                     return Err(PersistError::Invalid("icon_override.drawable".into()));
                 }
-                settings
+                if settings
                     .icon_overrides
-                    .insert(app_from_json(app)?, drawable.to_string());
+                    .insert(app_from_json(app)?, drawable.to_string())
+                    .is_some()
+                {
+                    return Err(PersistError::Invalid("duplicate icon override".into()));
+                }
             }
         }
     }
-    Ok((layout, settings))
+    settings.validate().map_err(PersistError::Invalid)?;
+    Ok(ParsedLayout {
+        layout,
+        settings,
+        widgets: widget_specs,
+        version,
+    })
 }
 
 trait UnwrapOrDefaultShape {
@@ -932,33 +1225,293 @@ fn int_u8(json: &Json, key: &str) -> Result<u8> {
     u8::try_from(value).map_err(|_| PersistError::Invalid(format!("{key} out of range")))
 }
 
+/// Encode the **local** layout file. Widget host ids are included;
+/// this text must stay in app-private storage, never be shared.
+/// Aliases and frequency counts are separate local files
+/// ([`encode_aliases`], [`encode_frequency`]).
 pub fn encode_layout(layout: &Layout, settings: &Settings) -> String {
     let mut out = String::new();
-    layout_json(layout, settings).write(&mut out);
+    layout_json(
+        layout,
+        settings,
+        layout.widgets.iter().map(widget_json).collect(),
+    )
+    .write(&mut out);
     out.push('\n');
     out
 }
 
 pub fn decode_layout(text: &str) -> Result<(Layout, Settings)> {
-    layout_from_json(&Parser::parse(text)?)
+    let parsed = layout_from_json(&Parser::parse(text)?, WidgetIdPolicy::LocalRequired)?;
+    Ok((parsed.layout, parsed.settings))
 }
 
-/// Export bundle: the layout object plus a manifest. M2 wraps this in
-/// a ZIP via SAF; the JSON shape is fixed now so imports stay stable.
-/// Search history, logs and notification data are never exported.
-pub fn encode_export(layout: &Layout, settings: &Settings, exported_at_unix: i64) -> String {
+// ---------- export / import ----------
+
+/// What an export leaves out, beyond the always-excluded history/
+/// diagnostics/badge data. The shell puts every profile that must
+/// not travel (Private Space, unless the user explicitly opts in
+/// with a warning) into `excluded_profiles`; core then filters
+/// placements, folder items, widgets, aliases and icon overrides
+/// for those profiles. Core cannot know which profile id is Private
+/// Space — that mapping is the platform layer's job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportOptions {
+    pub excluded_profiles: BTreeSet<ProfileId>,
+    pub include_widgets: bool,
+    pub include_aliases: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        ExportOptions {
+            excluded_profiles: BTreeSet::new(),
+            include_widgets: true,
+            include_aliases: true,
+        }
+    }
+}
+
+impl ExportOptions {
+    pub fn excluding_profiles(profiles: impl IntoIterator<Item = ProfileId>) -> ExportOptions {
+        ExportOptions {
+            excluded_profiles: profiles.into_iter().collect(),
+            ..ExportOptions::default()
+        }
+    }
+}
+
+/// The exact contents an export would carry, after exclusions, plus
+/// counts of what was left out — so the shell can show a truthful
+/// pre-export summary ("2 Private Space items excluded") instead of
+/// guessing. `layout.widgets` is always empty here; widgets travel
+/// as portable [`ExportedWidget`] specs in `widgets`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportPreview {
+    pub layout: Layout,
+    pub settings: Settings,
+    pub aliases: AliasStore,
+    pub widgets: Vec<ExportedWidget>,
+    pub excluded_placements: usize,
+    pub excluded_folder_items: usize,
+    pub excluded_widgets: usize,
+    pub excluded_aliases: usize,
+    pub excluded_icon_overrides: usize,
+}
+
+/// Apply [`ExportOptions`] to the current state without encoding.
+/// Validates the inputs first: a corrupt in-memory layout is an
+/// error, not a backup.
+pub fn preview_export(
+    layout: &Layout,
+    settings: &Settings,
+    aliases: &AliasStore,
+    options: &ExportOptions,
+) -> Result<ExportPreview> {
+    layout
+        .validate()
+        .map_err(|e| PersistError::Invalid(e.to_string()))?;
+    settings.validate().map_err(PersistError::Invalid)?;
+    aliases
+        .validate()
+        .map_err(|e| PersistError::Invalid(e.to_string()))?;
+    let excluded = |profile: ProfileId| options.excluded_profiles.contains(&profile);
+
+    let mut preview = ExportPreview {
+        layout: layout.clone(),
+        settings: settings.clone(),
+        aliases: AliasStore::new(),
+        widgets: Vec::new(),
+        excluded_placements: 0,
+        excluded_folder_items: 0,
+        excluded_widgets: 0,
+        excluded_aliases: 0,
+        excluded_icon_overrides: 0,
+    };
+
+    // Folders first: filtering items can dissolve (1 left) or remove
+    // (0 left) a folder, which decides its placement's fate.
+    enum FolderFate {
+        Keep,
+        Dissolve(AppId),
+        Remove,
+    }
+    let mut fates: BTreeMap<FolderId, FolderFate> = BTreeMap::new();
+    for folder in preview.layout.folders.values_mut() {
+        let before = folder.items.len();
+        folder.items.retain(|app| !excluded(app.profile));
+        preview.excluded_folder_items += before - folder.items.len();
+        fates.insert(
+            folder.id,
+            match folder.items.len() {
+                0 => FolderFate::Remove,
+                1 => FolderFate::Dissolve(folder.items[0].clone()),
+                _ => FolderFate::Keep,
+            },
+        );
+    }
+    preview
+        .layout
+        .folders
+        .retain(|id, _| matches!(fates.get(id), Some(FolderFate::Keep)));
+
+    // Returns the kept placement (if any) and whether this cell was
+    // excluded (dissolving a folder to its last app is not an
+    // exclusion).
+    let filter_placement = |placement: &Placement| -> (Option<Placement>, bool) {
+        match placement {
+            Placement::App(app) if excluded(app.profile) => (None, true),
+            Placement::Shortcut(shortcut) if excluded(shortcut.app.profile) => (None, true),
+            Placement::Folder(id) => match fates.get(id) {
+                Some(FolderFate::Keep) => (Some(placement.clone()), false),
+                Some(FolderFate::Dissolve(app)) => (Some(Placement::App(app.clone())), false),
+                _ => (None, true),
+            },
+            other => (Some(other.clone()), false),
+        }
+    };
+    for page in &mut preview.layout.pages {
+        let cells = std::mem::take(&mut page.cells);
+        for (cell, placement) in cells {
+            let (kept, was_excluded) = filter_placement(&placement);
+            if was_excluded {
+                preview.excluded_placements += 1;
+            }
+            if let Some(kept) = kept {
+                page.cells.insert(cell, kept);
+            }
+        }
+    }
+    for slot in &mut preview.layout.dock {
+        if let Some(placement) = slot.take() {
+            let (kept, was_excluded) = filter_placement(&placement);
+            if was_excluded {
+                preview.excluded_placements += 1;
+            }
+            *slot = kept;
+        }
+    }
+
+    for widget in &layout.widgets {
+        if options.include_widgets && !excluded(widget.profile) {
+            preview.widgets.push(ExportedWidget::from_placement(widget));
+        } else {
+            preview.excluded_widgets += 1;
+        }
+    }
+    preview.layout.widgets.clear();
+
+    let before = preview.settings.icon_overrides.len();
+    preview
+        .settings
+        .icon_overrides
+        .retain(|app, _| !excluded(app.profile));
+    preview.excluded_icon_overrides = before - preview.settings.icon_overrides.len();
+
+    for (app, app_aliases) in aliases.iter() {
+        if options.include_aliases && !excluded(app.profile) {
+            preview
+                .aliases
+                .set_aliases(app.clone(), app_aliases)
+                .map_err(|e| PersistError::Invalid(e.to_string()))?;
+        } else {
+            preview.excluded_aliases += app_aliases.len();
+        }
+    }
+
+    preview
+        .layout
+        .validate()
+        .map_err(|e| PersistError::Invalid(e.to_string()))?;
+    Ok(preview)
+}
+
+fn aliases_json(aliases: &AliasStore) -> Json {
+    Json::Arr(
+        aliases
+            .iter()
+            .map(|(app, app_aliases)| {
+                Json::Obj(vec![
+                    ("app".into(), app_json(app)),
+                    (
+                        "aliases".into(),
+                        Json::Arr(app_aliases.iter().map(|a| Json::Str(a.clone())).collect()),
+                    ),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn aliases_from_json(json: &Json) -> Result<AliasStore> {
+    let entries = json.as_arr()?;
+    if entries.len() > MAX_ALIAS_APPS {
+        return Err(PersistError::Invalid("too many alias entries".into()));
+    }
+    let mut store = AliasStore::new();
+    let mut seen: HashSet<AppId> = HashSet::new();
+    for entry in entries {
+        let app = app_from_json(
+            entry
+                .get("app")
+                .ok_or_else(|| PersistError::Parse("alias.app missing".into()))?,
+        )?;
+        if !seen.insert(app.clone()) {
+            return Err(PersistError::Invalid("duplicate alias entry".into()));
+        }
+        let list = entry
+            .get("aliases")
+            .ok_or_else(|| PersistError::Parse("alias.aliases missing".into()))?
+            .as_arr()?;
+        let mut raw: Vec<String> = Vec::with_capacity(list.len());
+        for alias in list {
+            raw.push(alias.as_str()?.to_string());
+        }
+        store
+            .set_aliases(app, &raw)
+            .map_err(|e| PersistError::Invalid(e.to_string()))?;
+    }
+    Ok(store)
+}
+
+fn check_timestamp(value: i64, what: &str) -> Result<i64> {
+    if (0..=MAX_TIMESTAMP_UNIX).contains(&value) {
+        Ok(value)
+    } else {
+        Err(PersistError::Invalid(format!("{what} out of range")))
+    }
+}
+
+fn serialize_export(preview: &ExportPreview, exported_at_unix: i64) -> String {
     let bundle = Json::Obj(vec![
         ("format".into(), Json::Str(EXPORT_FORMAT.into())),
-        ("version".into(), Json::Int(FORMAT_VERSION)),
+        ("version".into(), Json::Int(EXPORT_FORMAT_VERSION)),
         (
             "manifest".into(),
             Json::Obj(vec![
                 ("app".into(), Json::Str("rustyhome".into())),
                 ("kind".into(), Json::Str("layout-export".into())),
                 ("exported_at_unix".into(), Json::Int(exported_at_unix)),
+                (
+                    "exclusions".into(),
+                    Json::Arr(
+                        EXPORT_EXCLUSIONS
+                            .iter()
+                            .map(|e| Json::Str((*e).into()))
+                            .collect(),
+                    ),
+                ),
             ]),
         ),
-        ("layout".into(), layout_json(layout, settings)),
+        (
+            "layout".into(),
+            layout_json(
+                &preview.layout,
+                &preview.settings,
+                preview.widgets.iter().map(exported_widget_json).collect(),
+            ),
+        ),
+        ("aliases".into(), aliases_json(&preview.aliases)),
     ]);
     let mut out = String::new();
     bundle.write(&mut out);
@@ -966,8 +1519,160 @@ pub fn encode_export(layout: &Layout, settings: &Settings, exported_at_unix: i64
     out
 }
 
-pub fn decode_export(text: &str) -> Result<(Layout, Settings)> {
+/// Encode a v3 export envelope: layout + settings + aliases, widget
+/// specs without host ids, exclusions applied. Frequency history,
+/// badge counts, logs and diagnostics have no representation here —
+/// there is no parameter that could add them.
+///
+/// Errors instead of writing a bad backup: invalid inputs, an
+/// out-of-range timestamp, or output over [`MAX_EXPORT_BYTES`].
+pub fn encode_export_bundle(
+    layout: &Layout,
+    settings: &Settings,
+    aliases: &AliasStore,
+    options: &ExportOptions,
+    exported_at_unix: i64,
+) -> Result<String> {
+    check_timestamp(exported_at_unix, "exported_at_unix")?;
+    let preview = preview_export(layout, settings, aliases, options)?;
+    let text = serialize_export(&preview, exported_at_unix);
+    if text.len() > MAX_EXPORT_BYTES {
+        return Err(PersistError::Invalid("export too large".into()));
+    }
+    Ok(text)
+}
+
+/// Legacy signature, kept for the current shell. Now writes the v3
+/// envelope (aliases empty, no profile exclusions, widget host ids
+/// stripped) — the shell should migrate to
+/// [`encode_export_bundle`] so aliases travel and Private Space can
+/// be excluded. Infallible as before: on invalid input it falls
+/// back to serializing the layout as-is (ids still stripped).
+pub fn encode_export(layout: &Layout, settings: &Settings, exported_at_unix: i64) -> String {
+    match encode_export_bundle(
+        layout,
+        settings,
+        &AliasStore::new(),
+        &ExportOptions::default(),
+        exported_at_unix,
+    ) {
+        Ok(text) => text,
+        Err(_) => {
+            let preview = ExportPreview {
+                layout: layout.clone(),
+                settings: settings.clone(),
+                aliases: AliasStore::new(),
+                widgets: layout
+                    .widgets
+                    .iter()
+                    .map(ExportedWidget::from_placement)
+                    .collect(),
+                excluded_placements: 0,
+                excluded_folder_items: 0,
+                excluded_widgets: 0,
+                excluded_aliases: 0,
+                excluded_icon_overrides: 0,
+            };
+            serialize_export(&preview, exported_at_unix)
+        }
+    }
+}
+
+/// A fully validated import, ready to apply. `layout.widgets` is
+/// empty: widgets arrive as [`ExportedWidget`] specs in `widgets`
+/// and only become placements after the shell re-binds each one
+/// ([`ExportedWidget::bind`] + `Layout::place_widget`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportBundle {
+    pub layout: Layout,
+    pub settings: Settings,
+    pub aliases: AliasStore,
+    pub widgets: Vec<ExportedWidget>,
+    pub exported_at_unix: Option<i64>,
+    pub envelope_version: i64,
+}
+
+fn reject_forbidden_keys(json: &Json, where_: &str) -> Result<()> {
+    if let Json::Obj(pairs) = json {
+        for (key, _) in pairs {
+            if FORBIDDEN_EXPORT_KEYS.contains(&key.as_str()) {
+                return Err(PersistError::Invalid(format!(
+                    "export contains forbidden {key} in {where_}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_manifest(json: &Json, envelope_version: i64) -> Result<Option<i64>> {
+    let manifest = json.get("manifest");
+    if envelope_version >= 3 && manifest.is_none() {
+        return Err(PersistError::Parse("manifest missing".into()));
+    }
+    let Some(manifest) = manifest else {
+        return Ok(None);
+    };
+    manifest.as_obj()?;
+    reject_forbidden_keys(manifest, "manifest")?;
+    if let Some(app) = manifest.get("app") {
+        if app.as_str()? != "rustyhome" {
+            return Err(PersistError::WrongFormat(
+                "manifest.app is not rustyhome".into(),
+            ));
+        }
+    } else if envelope_version >= 3 {
+        return Err(PersistError::Parse("manifest.app missing".into()));
+    }
+    if let Some(kind) = manifest.get("kind") {
+        if kind.as_str()? != "layout-export" {
+            return Err(PersistError::WrongFormat(
+                "manifest.kind is not layout-export".into(),
+            ));
+        }
+    } else if envelope_version >= 3 {
+        return Err(PersistError::Parse("manifest.kind missing".into()));
+    }
+    let exported_at = match manifest.get("exported_at_unix") {
+        Some(value) => Some(check_timestamp(value.as_int()?, "exported_at_unix")?),
+        None if envelope_version >= 3 => {
+            return Err(PersistError::Parse(
+                "manifest.exported_at_unix missing".into(),
+            ))
+        }
+        None => None,
+    };
+    match manifest.get("exclusions") {
+        Some(exclusions) => {
+            let mut seen: HashSet<&str> = HashSet::new();
+            for entry in exclusions.as_arr()? {
+                let name = entry.as_str()?;
+                if !EXPORT_EXCLUSIONS.contains(&name) || !seen.insert(name) {
+                    return Err(PersistError::Invalid(format!(
+                        "unknown manifest exclusion {name:?}"
+                    )));
+                }
+            }
+        }
+        None if envelope_version >= 3 => {
+            return Err(PersistError::Parse("manifest.exclusions missing".into()))
+        }
+        None => {}
+    }
+    Ok(exported_at)
+}
+
+/// Decode and fully validate an export envelope (v1–v3). Nothing is
+/// applied here; a hostile or corrupt file is an `Err` and the
+/// current layout is untouched by construction. Legacy widget host
+/// ids (v1/v2) are stripped into specs, never trusted.
+pub fn decode_export_bundle(text: &str) -> Result<ExportBundle> {
+    if text.len() > MAX_IMPORT_BYTES {
+        return Err(PersistError::Parse("input too large".into()));
+    }
     let json = Parser::parse(text)?;
+    json.as_obj()?;
+    reject_forbidden_keys(&json, "envelope")?;
     let format = json
         .get("format")
         .map(|f| f.as_str())
@@ -980,13 +1685,356 @@ pub fn decode_export(text: &str) -> Result<(Layout, Settings)> {
         .get("version")
         .ok_or_else(|| PersistError::Parse("version missing".into()))?
         .as_int()?;
-    if !(MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&version) {
+    if !(MIN_FORMAT_VERSION..=EXPORT_FORMAT_VERSION).contains(&version) {
         return Err(PersistError::UnsupportedVersion(version));
     }
-    let layout = json
+    let exported_at_unix = validate_manifest(&json, version)?;
+    let layout_json = json
         .get("layout")
         .ok_or_else(|| PersistError::Parse("layout missing".into()))?;
-    layout_from_json(layout)
+    reject_forbidden_keys(layout_json, "layout")?;
+    if let Some(settings) = layout_json.get("settings") {
+        reject_forbidden_keys(settings, "settings")?;
+    }
+    let parsed = layout_from_json(layout_json, WidgetIdPolicy::ExportStrip)?;
+    // Envelope/layout version consistency: a v1 envelope never
+    // wrapped a v2 layout, and no envelope wraps a future layout.
+    let max_layout_version = match version {
+        1 => 1,
+        _ => FORMAT_VERSION,
+    };
+    if parsed.version > max_layout_version {
+        return Err(PersistError::Invalid(format!(
+            "layout version {} inside envelope version {version}",
+            parsed.version
+        )));
+    }
+    let aliases = match json.get("aliases") {
+        Some(aliases_json) => {
+            if version < 3 {
+                return Err(PersistError::Invalid("aliases in pre-v3 envelope".into()));
+            }
+            aliases_from_json(aliases_json)?
+        }
+        None => AliasStore::new(),
+    };
+    Ok(ExportBundle {
+        layout: parsed.layout,
+        settings: parsed.settings,
+        aliases,
+        widgets: parsed.widgets,
+        exported_at_unix,
+        envelope_version: version,
+    })
+}
+
+/// Legacy signature, kept for the current shell. **Semantics
+/// changed in M3:** the returned layout's `widgets` is empty (host
+/// ids are not portable); use [`decode_export_bundle`] to get the
+/// widget specs for re-binding and the aliases.
+pub fn decode_export(text: &str) -> Result<(Layout, Settings)> {
+    let bundle = decode_export_bundle(text)?;
+    Ok((bundle.layout, bundle.settings))
+}
+
+/// Conservative check for an entry name inside a future ZIP bundle:
+/// relative, `/`-separated, no `..`/`.`/empty components, no
+/// backslash, drive colon or control chars, bounded length. The
+/// current format is a single JSON envelope; if the shell ever
+/// introduces ZIP it must additionally cap entry count and total
+/// uncompressed size and accept only known entry names — this
+/// helper is the zip-slip half of that check.
+pub fn is_safe_bundle_entry_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false;
+    }
+    if name.starts_with('/') || name.contains('\\') || name.contains(':') {
+        return false;
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    name.split('/')
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+// ---------- aliases / frequency local files ----------
+
+/// Encode the local aliases file (app-private storage). Aliases are
+/// also carried by layout export; this file is the live copy.
+pub fn encode_aliases(aliases: &AliasStore) -> String {
+    let mut out = String::new();
+    Json::Obj(vec![
+        ("format".into(), Json::Str(ALIASES_FORMAT.into())),
+        ("version".into(), Json::Int(1)),
+        ("aliases".into(), aliases_json(aliases)),
+    ])
+    .write(&mut out);
+    out.push('\n');
+    out
+}
+
+pub fn decode_aliases(text: &str) -> Result<AliasStore> {
+    let json = Parser::parse(text)?;
+    let format = json
+        .get("format")
+        .map(|f| f.as_str())
+        .transpose()?
+        .unwrap_or("");
+    if format != ALIASES_FORMAT {
+        return Err(PersistError::WrongFormat(format.to_string()));
+    }
+    let version = json
+        .get("version")
+        .ok_or_else(|| PersistError::Parse("version missing".into()))?
+        .as_int()?;
+    if version != 1 {
+        return Err(PersistError::UnsupportedVersion(version));
+    }
+    aliases_from_json(
+        json.get("aliases")
+            .ok_or_else(|| PersistError::Parse("aliases missing".into()))?,
+    )
+}
+
+/// Encode the local frequency file — or `None` while the opt-in is
+/// off. The shell **must delete the file** on `None` (and on
+/// turning the opt-in off): that deletion is what makes "off = no
+/// launch history on disk" verifiable. This file is local-only and
+/// must never be exported or shared.
+pub fn encode_frequency(store: &FrequencyStore) -> Option<String> {
+    if !store.is_enabled() {
+        return None;
+    }
+    let mut out = String::new();
+    Json::Obj(vec![
+        ("format".into(), Json::Str(FREQUENCY_FORMAT.into())),
+        ("version".into(), Json::Int(1)),
+        ("enabled".into(), Json::Bool(true)),
+        (
+            "counts".into(),
+            Json::Arr(
+                store
+                    .counts()
+                    .iter()
+                    .map(|(app, count)| {
+                        Json::Obj(vec![
+                            ("app".into(), app_json(app)),
+                            ("count".into(), Json::Int(*count as i64)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+    .write(&mut out);
+    out.push('\n');
+    Some(out)
+}
+
+pub fn decode_frequency(text: &str) -> Result<FrequencyStore> {
+    let json = Parser::parse(text)?;
+    let format = json
+        .get("format")
+        .map(|f| f.as_str())
+        .transpose()?
+        .unwrap_or("");
+    if format != FREQUENCY_FORMAT {
+        return Err(PersistError::WrongFormat(format.to_string()));
+    }
+    let version = json
+        .get("version")
+        .ok_or_else(|| PersistError::Parse("version missing".into()))?
+        .as_int()?;
+    if version != 1 {
+        return Err(PersistError::UnsupportedVersion(version));
+    }
+    let enabled = json
+        .get("enabled")
+        .ok_or_else(|| PersistError::Parse("enabled missing".into()))?
+        .as_bool()?;
+    let counts_json = json
+        .get("counts")
+        .ok_or_else(|| PersistError::Parse("counts missing".into()))?
+        .as_arr()?;
+    if counts_json.len() > crate::search::MAX_FREQUENCY_ENTRIES {
+        return Err(PersistError::Invalid("too many frequency entries".into()));
+    }
+    let mut counts: BTreeMap<AppId, u32> = BTreeMap::new();
+    for entry in counts_json {
+        let app = app_from_json(
+            entry
+                .get("app")
+                .ok_or_else(|| PersistError::Parse("count.app missing".into()))?,
+        )?;
+        let count = entry
+            .get("count")
+            .ok_or_else(|| PersistError::Parse("count.count missing".into()))?
+            .as_int()?;
+        let count = u32::try_from(count)
+            .map_err(|_| PersistError::Invalid("launch count out of range".into()))?;
+        if counts.insert(app, count).is_some() {
+            return Err(PersistError::Invalid("duplicate frequency entry".into()));
+        }
+    }
+    // Rejects counts-while-disabled: that state must not exist.
+    FrequencyStore::restore(enabled, counts).map_err(PersistError::Invalid)
+}
+
+// ---------- import undo ----------
+
+/// Snapshot of the pre-import state, so an import can be undone
+/// exactly (layout including widget host ids, settings, aliases).
+/// Frequency counts are deliberately not part of it: import never
+/// touches them, so undo must not either.
+///
+/// The encoded form is **local-only** (it contains widget host ids
+/// and possibly Private Space layout): app-private storage, never
+/// exported or shared, deleted once the user dismisses undo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportUndoSnapshot {
+    layout: Layout,
+    settings: Settings,
+    aliases: AliasStore,
+    created_at_unix: i64,
+}
+
+impl ImportUndoSnapshot {
+    pub fn capture(
+        layout: &Layout,
+        settings: &Settings,
+        aliases: &AliasStore,
+        created_at_unix: i64,
+    ) -> Result<ImportUndoSnapshot> {
+        check_timestamp(created_at_unix, "created_at_unix")?;
+        layout
+            .validate()
+            .map_err(|e| PersistError::Invalid(e.to_string()))?;
+        settings.validate().map_err(PersistError::Invalid)?;
+        aliases
+            .validate()
+            .map_err(|e| PersistError::Invalid(e.to_string()))?;
+        Ok(ImportUndoSnapshot {
+            layout: layout.clone(),
+            settings: settings.clone(),
+            aliases: aliases.clone(),
+            created_at_unix,
+        })
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+    pub fn aliases(&self) -> &AliasStore {
+        &self.aliases
+    }
+    pub fn created_at_unix(&self) -> i64 {
+        self.created_at_unix
+    }
+
+    /// Consume the snapshot into the parts the shell restores.
+    pub fn into_parts(self) -> (Layout, Settings, AliasStore) {
+        (self.layout, self.settings, self.aliases)
+    }
+
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        Json::Obj(vec![
+            ("format".into(), Json::Str(UNDO_FORMAT.into())),
+            ("version".into(), Json::Int(1)),
+            ("created_at_unix".into(), Json::Int(self.created_at_unix)),
+            (
+                "layout".into(),
+                layout_json(
+                    &self.layout,
+                    &self.settings,
+                    self.layout.widgets.iter().map(widget_json).collect(),
+                ),
+            ),
+            ("aliases".into(), aliases_json(&self.aliases)),
+        ])
+        .write(&mut out);
+        out.push('\n');
+        out
+    }
+
+    pub fn decode(text: &str) -> Result<ImportUndoSnapshot> {
+        if text.len() > MAX_IMPORT_BYTES {
+            return Err(PersistError::Parse("input too large".into()));
+        }
+        let json = Parser::parse(text)?;
+        json.as_obj()?;
+        let format = json
+            .get("format")
+            .map(|f| f.as_str())
+            .transpose()?
+            .unwrap_or("");
+        if format != UNDO_FORMAT {
+            return Err(PersistError::WrongFormat(format.to_string()));
+        }
+        let version = json
+            .get("version")
+            .ok_or_else(|| PersistError::Parse("version missing".into()))?
+            .as_int()?;
+        if version != 1 {
+            return Err(PersistError::UnsupportedVersion(version));
+        }
+        let created_at_unix = check_timestamp(
+            json.get("created_at_unix")
+                .ok_or_else(|| PersistError::Parse("created_at_unix missing".into()))?
+                .as_int()?,
+            "created_at_unix",
+        )?;
+        let parsed = layout_from_json(
+            json.get("layout")
+                .ok_or_else(|| PersistError::Parse("layout missing".into()))?,
+            WidgetIdPolicy::LocalRequired,
+        )?;
+        let aliases = match json.get("aliases") {
+            Some(aliases_json) => aliases_from_json(aliases_json)?,
+            None => AliasStore::new(),
+        };
+        Ok(ImportUndoSnapshot {
+            layout: parsed.layout,
+            settings: parsed.settings,
+            aliases,
+            created_at_unix,
+        })
+    }
+}
+
+/// A validated import plus the undo snapshot of the state it would
+/// replace. Produced by [`prepare_import`] before anything changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedImport {
+    pub bundle: ExportBundle,
+    pub undo: ImportUndoSnapshot,
+}
+
+/// Validate an import file end-to-end and capture the undo snapshot
+/// of the current state. Pure: on `Err` nothing has changed, on
+/// `Ok` nothing has changed *yet*.
+///
+/// Shell apply order: persist `undo.encode()` atomically first,
+/// then replace layout/settings/aliases with the bundle's, re-bind
+/// `bundle.widgets` (prompting per widget), save layout + aliases,
+/// and offer undo until dismissed (then delete the snapshot file).
+/// Old widget host ids are deleted by the shell as it replaces the
+/// layout; frequency counts are untouched throughout.
+pub fn prepare_import(
+    current_layout: &Layout,
+    current_settings: &Settings,
+    current_aliases: &AliasStore,
+    import_text: &str,
+    now_unix: i64,
+) -> Result<PreparedImport> {
+    let bundle = decode_export_bundle(import_text)?;
+    let undo =
+        ImportUndoSnapshot::capture(current_layout, current_settings, current_aliases, now_unix)?;
+    Ok(PreparedImport { bundle, undo })
 }
 
 // ---------- files ----------
@@ -1218,9 +2266,26 @@ mod tests {
         let (layout, settings) = sample();
         let text = encode_export(&layout, &settings, 1_767_000_000);
         assert!(text.contains("rustyhome-export"));
+        // M3: widget host ids never travel. The layout round-trips
+        // minus bound widgets; the widget arrives as a portable spec.
+        assert!(!text.contains("app_widget_id"), "{text}");
+        let bundle = decode_export_bundle(&text).unwrap();
+        let mut expected = layout.clone();
+        expected.widgets.clear();
+        assert_eq!(bundle.layout, expected);
+        assert_eq!(bundle.settings, settings);
+        assert_eq!(bundle.envelope_version, EXPORT_FORMAT_VERSION);
+        assert_eq!(bundle.widgets.len(), 1);
+        assert_eq!(
+            bundle.widgets[0],
+            ExportedWidget::from_placement(&layout.widgets[0])
+        );
+        // Legacy decode: same layout, widgets empty by design.
         let (decoded, _) = decode_export(&text).unwrap();
-        assert_eq!(decoded, layout);
+        assert_eq!(decoded, expected);
         assert!(decode_export(&encode_layout(&layout, &settings)).is_err());
+        // The local layout file still carries the host id.
+        assert!(encode_layout(&layout, &settings).contains("app_widget_id"));
     }
 
     #[test]
