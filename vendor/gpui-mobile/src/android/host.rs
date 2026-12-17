@@ -319,7 +319,9 @@ fn on_surface_created(
     }
 
     // First surface: create the window, then let the host build its UI.
-    match platform.open_window(window, scale, false) {
+    // rustyhome local patch: transparent=true so the wallpaper shows
+    // through (see VENDOR.md local patches).
+    match platform.open_window(window, scale, true) {
         Ok(win) => {
             CURRENT_SURFACE.store(incoming, Ordering::SeqCst);
             win.set_active(true);

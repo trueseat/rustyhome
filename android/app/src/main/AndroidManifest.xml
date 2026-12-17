@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   rustyhome manifest. Privacy by construction: no INTERNET (ever), no
-  runtime/dangerous permissions, allowBackup=false. The only two
-  uses-permission entries are the allow-listed signature-level ones
-  below (enforced by the CI privacy gate in android.yml). Package
-  visibility via narrow <queries> only; no QUERY_ALL_PACKAGES (PLAN D4).
+  runtime/dangerous permissions, allowBackup=false. The only three
+  uses-permission entries are the allow-listed ones below — two
+  signature-level HOME-role permissions plus one normal-level
+  EXPAND_STATUS_BAR (enforced by the CI privacy gate in android.yml).
+  Package visibility via narrow <queries> only; no QUERY_ALL_PACKAGES
+  (PLAN D4).
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
@@ -25,6 +27,16 @@
       not granted and private space stays hidden from us.
     -->
     <uses-permission android:name="android.permission.ACCESS_HIDDEN_PROFILES" />
+    <!--
+      Notification shade for the standard launcher swipe-down
+      gesture (owner sign-off 2026-12-17). EXPAND_STATUS_BAR is
+      normal level: granted at install, no runtime prompt, and it
+      grants no data access — it only lets StatusBarManager's hidden
+      expandNotificationsPanel ask SystemUI to open the shade, the
+      same thing swiping down from the status bar does. Called via
+      LauncherBridge.expandNotifications.
+    -->
+    <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
 
     <queries>
         <intent>

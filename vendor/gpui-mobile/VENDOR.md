@@ -54,6 +54,23 @@ re-vendor with diff review.
    `media_session` JNI entry points.
 4. `Cargo.toml`: rewritten (see file header); crate name/lib name
    unchanged (`gpui-mobile` / `gpui_mobile`).
+5. Wallpaper transparency (device feedback, 2026-12-17): both
+   window-creation paths passed `transparent=false`, so the wgpu
+   surface got `CompositeAlphaMode::Opaque` and the wallpaper never
+   showed despite `windowShowWallpaper`/`FLAG_SHOW_WALLPAPER`.
+   `src/android/host.rs` (`on_surface_created`) and
+   `src/android/jni.rs` (deferred `InitWindow`) now pass `true`.
+   `src/android/window.rs`: `background_appearance()` reports the
+   renderer's real transparent state (was hard-coded `Opaque`) and
+   `set_background_appearance()` toggles `set_transparent()` (was a
+   no-op; Blurred/Mica map to plain transparency). The renderer
+   already clears to `wgpu::Color::TRANSPARENT`; the app side also
+   sets the NativeActivity `SurfaceView` holder + window format to
+   `PixelFormat.TRANSLUCENT` (MainActivity) so SurfaceFlinger
+   composites the alpha instead of an opaque layer. Note GPUI calls
+   `set_background_appearance(options.window_background)` at window
+   open, so the app must pass `WindowBackgroundAppearance::Transparent`
+   in `WindowOptions` or it toggles transparency back off.
 
 ## Spike-level audit (2026-12-14)
 

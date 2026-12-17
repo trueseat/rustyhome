@@ -816,7 +816,10 @@ mod android_impl {
     /// WidgetBridge (`widget_ready`, `widget_editor_move/done/cancel
     /// <id> <x> <y> <w> <h>`, `import_zip_ready`, `profile_quiet
     /// <profileId> <0/1> <ok/pending>`, ...), or
-    /// `config_changed <fontScale> <uiMode> <night>`.
+    /// `config_changed <fontScale> <uiMode> <night>`, or `home_intent`
+    /// (explicit MAIN+HOME / MAIN+LAUNCHER intent — HOME button or our
+    /// own icon; reset to the home surface. Never sent on plain
+    /// resume, and pin-confirmation intents never produce it).
     pub fn poll_events() -> Vec<String> {
         match call_string_activity(jni::jni_str!("pollEvents")) {
             Ok(raw) => raw
@@ -853,6 +856,16 @@ mod android_impl {
 
     pub fn open_wallpaper_picker() {
         call_bridge_void_activity(jni::jni_str!("openWallpaperPicker"));
+    }
+
+    /// Expand the notification shade (standard launcher swipe-down
+    /// gesture). Goes through `LauncherBridge.expandNotifications`:
+    /// hidden `StatusBarManager.expandNotificationsPanel` via
+    /// reflection under the normal-level EXPAND_STATUS_BAR
+    /// permission. Err (with the Java-side reason) where the hidden
+    /// method is blocked; the system status-bar swipe is unaffected.
+    pub fn expand_notifications() -> Result<(), String> {
+        status(call_string_activity(jni::jni_str!("expandNotifications")))
     }
 
     pub fn is_home_role_held() -> bool {
@@ -1292,6 +1305,9 @@ mod stub {
     pub fn set_wallpaper_offset(_x: f32) {}
     pub fn open_home_settings() {}
     pub fn open_wallpaper_picker() {}
+    pub fn expand_notifications() -> Result<(), String> {
+        Err("not Android".into())
+    }
     pub fn is_home_role_held() -> bool {
         false
     }

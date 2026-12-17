@@ -45,8 +45,9 @@ import java.util.Map;
 
 /**
  * Thin Java bridge called from Rust via JNI (rustyhome-platform crate).
- * All data stays on device; nothing here touches the network and no
- * permission is required by anything in this file.
+ * All data stays on device; nothing here touches the network. The
+ * only permission anything here needs is EXPAND_STATUS_BAR (normal
+ * level, install-time) for {@link #expandNotifications}.
  *
  * <p>Wire formats (tab-separated, labels/ids sanitized of tab/newline):
  * <ul>
@@ -56,7 +57,9 @@ import java.util.Map;
  *       \t versionCode \t lastUpdateMs</li>
  *   <li>shortcuts, one per line: id \t label</li>
  *   <li>pollEvents, one event per line, e.g. "added &lt;pkg&gt; &lt;profileId&gt;",
- *       "removed/changed/available/unavailable/shortcuts ...", "resume", "trim"</li>
+ *       "removed/changed/available/unavailable/shortcuts ...", "resume",
+ *       "trim", "home_intent" (explicit MAIN+HOME / MAIN+LAUNCHER intent;
+ *       Rust resets to the home surface)</li>
  *   <li>launch/appInfo/uninstall/launchShortcut return "ok" on success,
  *       otherwise a one-line error message.</li>
  *   <li>configInfo: fontScale \t uiMode \t night(0 undefined, 1 no,
@@ -674,6 +677,37 @@ public final class LauncherBridge {
             } catch (Exception ignored) {
                 // nothing sensible left to try
             }
+        }
+    }
+
+    /**
+     * Expand the notification shade (standard launcher swipe-down
+     * gesture; owner sign-off 2026-12-17). There is no public API:
+     * StatusBarManager.expandNotificationsPanel is a hidden
+     * (@UnsupportedAppUsage) method, reached by reflection, and it
+     * requires the normal-level EXPAND_STATUS_BAR permission declared
+     * in the manifest. It grants no data access — it only asks
+     * SystemUI to open the shade, exactly what the system swipe does.
+     * Returns "ok" or a one-line error; on OEMs/Android versions
+     * where the hidden method is blocked the caller simply gets the
+     * error and the gesture does nothing (the system swipe-down from
+     * the status bar itself is unaffected).
+     */
+    public static String expandNotifications(Activity activity) {
+        try {
+            Object statusBar = activity.getSystemService(Context.STATUS_BAR_SERVICE);
+            if (statusBar == null) return "error: StatusBarManager unavailable";
+            java.lang.reflect.Method expand = statusBar.getClass()
+                    .getMethod("expandNotificationsPanel");
+            expand.invoke(statusBar);
+            return "ok";
+        } catch (Exception e) {
+            Throwable cause = e instanceof java.lang.reflect.InvocationTargetException
+                    && ((java.lang.reflect.InvocationTargetException) e).getCause() != null
+                    ? ((java.lang.reflect.InvocationTargetException) e).getCause() : e;
+            String msg = cause.getMessage();
+            return "error: " + cause.getClass().getSimpleName()
+                    + (msg == null || msg.isEmpty() ? "" : ": " + sanitize(msg));
         }
     }
 
