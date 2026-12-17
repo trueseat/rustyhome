@@ -31,12 +31,24 @@ with none of the baggage:
 
 Shipped or in progress (see Status below for what is actually done):
 
-- Home screens with grid layout, dock, folders, drag & drop
-- App drawer with fast incremental search (apps, and on-device only)
+- Multiple home screens (pages) with grid layout, dock, folders,
+  drag & drop; swipe left/right between pages, page indicator,
+  add/remove page
+- Apps and search as one surface: search field on top of the
+  all-apps list, fast incremental filtering (on-device only)
+- HOME always returns to the home screen, from Apps, search,
+  folders or Settings; Back closes open layers back to home
+- rustyhome Settings is an app in the list (plus a seeded home
+  icon), not a header button
 - Widgets via `AppWidgetHost`
 - App shortcuts (long-press menus) and pinned shortcuts
 - Notification badges (opt-in, on-device)
-- Gestures: swipe up for drawer, swipe down for notifications, etc.
+- Gestures: swipe up for Apps, swipe down for the notification
+  shade, swipe left/right for pages, long-press empty space for
+  home options (add page/widget, wallpaper, settings),
+  configurable double-tap. Recents/quick-switch remains the
+  system gesture — a third-party launcher cannot own it without
+  an AccessibilityService, which rustyhome does not use
 - Icon packs and adaptive icons, themed icons
 - Wallpaper support, including live wallpaper behind the home screen
 - Work profile / private space app handling
@@ -85,9 +97,11 @@ aapt2 dump permissions rustyhome-<version>-arm64-v8a.apk
 - Signer certificate SHA-256 must be
   `dbed1bb987b6506fc81d81475ff447f5e0c3a775b9e5de491417af9cb52d56a2`
   (pinned in [docs/RELEASE.md](docs/RELEASE.md)).
-- The permission dump must list exactly two signature-level
-  declarations, `BIND_APPWIDGET` and `ACCESS_HIDDEN_PROFILES`, and
-  no `INTERNET`. That absence is the privacy guarantee: without the
+- The permission dump must list exactly three declarations
+  (0.4.0+): `BIND_APPWIDGET` and `ACCESS_HIDDEN_PROFILES`
+  (signature-level) plus `EXPAND_STATUS_BAR` (normal-level, only
+  expands the notification shade for the swipe-down gesture,
+  grants no data access), and no `INTERNET`. That absence is the privacy guarantee: without the
   permission, no code in the app can open a network connection.
   Details: [docs/PRIVACY.md](docs/PRIVACY.md).
 
@@ -99,11 +113,15 @@ layout); format spec in
 ## Status
 
 First signed release **0.2.0** (2026-12-15), live in the owner's
-F-Droid repository. M3 increment in progress (started 2026-12-17):
-finishing the carried-over M2 work — gestures/custom actions,
-search extras, backup completion — plus drawer virtualization,
-accessibility follow-through, widget drag handles, and
-docs/release/perf hardening. See
+F-Droid repository; **0.3.0** signed 2026-12-17 (M3 increment:
+gestures/custom actions, search extras, backup completion,
+drawer virtualization, accessibility follow-through, widget drag
+handles). **0.4.0** is in preparation, addressing the owner's
+first device feedback: home-screen pages, HOME always returning
+home, Apps+Search merged, Settings as an app, wallpaper fix,
+standard gestures — see [docs/CHANGELOG.md](docs/CHANGELOG.md)
+and the numbered [docs/DEVICE-TEST.md](docs/DEVICE-TEST.md)
+checklist (not device-verified yet). See
 [docs/M3-PLAN.md](docs/M3-PLAN.md) for tracks and the status
 checklist, and [docs/M2-PLAN.md](docs/M2-PLAN.md) for the honest
 M2 state (WP1–WP5 landed, WP6 partial, WP7/WP8/WP9 in progress;
@@ -121,12 +139,14 @@ for plan and research. CI builds a debug APK artifact
 (`rustyhome-m2-debug-apk`) and enforces the privacy gates
 (exact permission allow-list, network/telemetry grep) on every push.
 
-Permissions: M1 shipped with zero permissions. M2 adds only what
-each feature cannot work without, each justified in
-[docs/M2-PLAN.md](docs/M2-PLAN.md#permissions-table) — declaring
+Permissions: M1 shipped with zero permissions. Later versions add
+only what each feature cannot work without — declaring
 `BIND_APPWIDGET` (signature-level; binding still needs the
-per-widget system prompt) for widgets, `ACCESS_HIDDEN_PROFILES` for
-Private Space, and a notification-listener service for badges that
-is off by default, user-granted in system settings, count-only and
-in-memory (it never reads notification content). Still no
-`INTERNET`, ever, and no `QUERY_ALL_PACKAGES`.
+per-widget system prompt) for widgets, `ACCESS_HIDDEN_PROFILES`
+for Private Space, `EXPAND_STATUS_BAR` (normal-level, no data
+access; expands the notification shade for swipe-down, owner-
+requested for 0.4.0), and a notification-listener service for
+badges that is off by default, user-granted in system settings,
+count-only and in-memory (it never reads notification content).
+Exactly three declared permissions. Still no `INTERNET`, ever,
+and no `QUERY_ALL_PACKAGES`.

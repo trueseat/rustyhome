@@ -1,7 +1,10 @@
 # rustyhome — release and signing
 
 Status: first signed release **0.2.0 / versionCode 200** cut
-2026-12-15. Distribution decision D3 in [PLAN.md](PLAN.md):
+2026-12-15; latest signed release **0.3.0 / versionCode 300**
+(2026-12-17, main `d0ad61d`); **0.4.0 / versionCode 400** in
+preparation (owner-feedback release — [CHANGELOG.md](CHANGELOG.md),
+[DEVICE-TEST.md](DEVICE-TEST.md)). Distribution decision D3 in [PLAN.md](PLAN.md):
 GitHub-first, dedicated signing key, cert fingerprint published and
 pinned, no in-app updater (no `INTERNET` permission, ever).
 
@@ -57,8 +60,8 @@ Pre-release debug builds used small codes (M0 = 1, M1 = 2,
 codes stay monotonic. First signed release: **0.2.0 / versionCode 200** (2026-12-15,
 after M2). Never reuse a code.
 
-Next release target: **0.3.0 / versionCode 300** (draft, M3
-increment — [M3-PLAN.md](M3-PLAN.md)); entries accumulate in
+Next release target: **0.4.0 / versionCode 400** (owner-feedback
+release, in preparation); entries accumulate in
 [CHANGELOG.md](CHANGELOG.md) and the notes follow
 [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md). Version
 literals change only in the release change itself, on the owner's
@@ -80,14 +83,16 @@ instruction to cut the release.
    NDK r27 pinned, cargo-ndk 4.1.2 pinned) → signed
    `assembleRelease` (keystore decoded from secrets; Gradle reads
    `RUSTYHOME_KEYSTORE_PATH` / `RUSTYHOME_KEYSTORE_PASSWORD` /
-   `RUSTYHOME_KEY_ALIAS`) → verify the exact two-permission allow-list and signer
+   `RUSTYHOME_KEY_ALIAS`) → verify the exact three-permission allow-list (0.4.0+) and signer
    fingerprint → `rustyhome-<version>-arm64-v8a.apk` +
    `SHA256SUMS.txt` uploaded to the release.
 4. Verify the release assets by download: `sha256sum -c
    SHA256SUMS.txt`, `apksigner verify --print-certs` fingerprint
-   equals the pinned value above, `aapt2 dump permissions` shows exactly the two
-   signature-level declarations (`BIND_APPWIDGET`,
-   `ACCESS_HIDDEN_PROFILES`) and no `INTERNET`.
+   equals the pinned value above, `aapt2 dump permissions` shows exactly the
+   three declared permissions (`BIND_APPWIDGET` and
+   `ACCESS_HIDDEN_PROFILES`, signature-level, plus
+   `EXPAND_STATUS_BAR`, normal-level, since 0.4.0) and no
+   `INTERNET`.
 5. Add the APK to the owner's F-Droid repo (see
    [FDROID.md](FDROID.md)).
 
