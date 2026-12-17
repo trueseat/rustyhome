@@ -1528,7 +1528,14 @@ impl PlatformWindow for AndroidPlatformWindow {
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
-        WindowBackgroundAppearance::Opaque
+        // rustyhome local patch: report the renderer's real state
+        // instead of always Opaque (windows open transparent so the
+        // wallpaper shows through; see VENDOR.md local patches).
+        if self.window.state.lock().transparent {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Opaque
+        }
     }
 
     fn set_title(&mut self, title: &str) {
@@ -1537,8 +1544,13 @@ impl PlatformWindow for AndroidPlatformWindow {
         log::debug!("AndroidPlatformWindow::set_title({title})");
     }
 
-    fn set_background_appearance(&self, _background: WindowBackgroundAppearance) {
-        // Could toggle transparency on the renderer, but for now no-op.
+    fn set_background_appearance(&self, background: WindowBackgroundAppearance) {
+        // rustyhome local patch: was a no-op. Toggle the renderer's
+        // alpha mode so Transparent (wallpaper) / Opaque requests take
+        // effect; Blurred/Mica have no Android equivalent here and map
+        // to plain transparency.
+        self.window
+            .set_transparent(background != WindowBackgroundAppearance::Opaque);
     }
 
     fn minimize(&self) {

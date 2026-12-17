@@ -19,9 +19,10 @@ jobs:
         run: |
           set -e
           # Exact permission allow-list: the two signature-level,
-          # HOME-role permissions widget hosting / private space need
-          # (see manifest comments). Anything else, INTERNET above
-          # all, fails the build.
+          # HOME-role permissions widget hosting / private space need,
+          # plus normal-level EXPAND_STATUS_BAR for the swipe-down
+          # notification-shade gesture (see manifest comments).
+          # Anything else, INTERNET above all, fails the build.
           python3 - <<'PYEOF'
           import sys
           import xml.etree.ElementTree as ET
@@ -32,6 +33,7 @@ jobs:
           allowed = {
               "android.permission.BIND_APPWIDGET",
               "android.permission.ACCESS_HIDDEN_PROFILES",
+              "android.permission.EXPAND_STATUS_BAR",
           }
           if declared != allowed:
               print(f"FAIL: manifest permissions {sorted(declared)} "

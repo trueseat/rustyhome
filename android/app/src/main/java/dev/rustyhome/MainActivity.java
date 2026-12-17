@@ -2,7 +2,9 @@ package dev.rustyhome;
 
 import android.content.Intent;
 import android.content.res.Configuration;
+import android.graphics.PixelFormat;
 import android.os.Bundle;
+import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -17,9 +19,18 @@ import dev.gpui.mobile.GpuiInputActivity;
 public final class MainActivity extends GpuiInputActivity {
     @Override
     protected void onCreate(Bundle state) {
-        // Wallpaper behind the home screen (M0 transparency test).
+        // Wallpaper behind the home screen. FLAG_SHOW_WALLPAPER +
+        // theme windowShowWallpaper put the wallpaper behind this
+        // window; the window and the GPUI SurfaceView must also carry
+        // an alpha channel or SurfaceFlinger composites an opaque
+        // (black) layer over it. NativeActivity creates its
+        // SurfaceView with the default opaque holder format, so set
+        // TRANSLUCENT here, before the surface is created (the view is
+        // not attached yet during onCreate).
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER);
+        getWindow().setFormat(PixelFormat.TRANSLUCENT);
         super.onCreate(state);
+        makeSurfaceTranslucent(getWindow().getDecorView());
         // Start receiving LauncherApps package callbacks; Rust drains
         // the queue via poll_events.
         LauncherBridge.ensureCallbacks(this);
@@ -27,7 +38,50 @@ public final class MainActivity extends GpuiInputActivity {
         WidgetBridge.attach(this);
         // Pin-widget / pin-shortcut confirmation intents.
         WidgetBridge.handleIntent(this, getIntent());
+        // Cold start from the HOME button / our own launcher icon:
+        // queue now; the static event queue persists until Rust's
+        // first poll_events, so this is not lost.
+        queueHomeIntentIfNeeded(getIntent());
         hideInputProxyFromAccessibility();
+    }
+
+    /**
+     * Set PixelFormat.TRANSLUCENT on the first SurfaceView under
+     * {@code view} — NativeActivity's GPUI surface. Called before
+     * WidgetBridge.attach adds the widget overlay, so a widget's own
+     * SurfaceView is never touched. Idempotent.
+     */
+    private static boolean makeSurfaceTranslucent(View view) {
+        if (view == null) return false;
+        if (view instanceof SurfaceView) {
+            ((SurfaceView) view).getHolder().setFormat(PixelFormat.TRANSLUCENT);
+            return true;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                if (makeSurfaceTranslucent(group.getChildAt(i))) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Home must always return home: an explicit MAIN+HOME intent
+     * (HOME button/gesture) or MAIN+LAUNCHER (tapping our own icon
+     * in another launcher/drawer) queues a "home_intent" platform
+     * event; Rust resets to the home surface on it. Deliberately
+     * NOT queued from onResume — returning from an app via recents
+     * or back is not a home press. Pin confirmation intents
+     * (CONFIRM_PIN_SHORTCUT / CONFIRM_PIN_APPWIDGET) are not
+     * ACTION_MAIN, so they never trigger this.
+     */
+    private static void queueHomeIntentIfNeeded(Intent intent) {
+        if (intent == null || !Intent.ACTION_MAIN.equals(intent.getAction())) return;
+        if (intent.hasCategory(Intent.CATEGORY_HOME)
+                || intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            LauncherBridge.queueEvent("home_intent");
+        }
     }
 
     @Override
@@ -35,6 +89,7 @@ public final class MainActivity extends GpuiInputActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         WidgetBridge.handleIntent(this, intent);
+        queueHomeIntentIfNeeded(intent);
     }
 
     @Override

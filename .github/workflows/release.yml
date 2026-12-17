@@ -51,8 +51,9 @@ jobs:
           set -e
           # Exact permission allow-list, same as android.yml: the two
           # signature-level HOME-role permissions widget hosting /
-          # private space need. Anything else, INTERNET above all,
-          # fails the build.
+          # private space need, plus normal-level EXPAND_STATUS_BAR
+          # for the swipe-down notification-shade gesture. Anything
+          # else, INTERNET above all, fails the build.
           python3 - <<'PYEOF'
           import sys
           import xml.etree.ElementTree as ET
@@ -63,6 +64,7 @@ jobs:
           allowed = {
               "android.permission.BIND_APPWIDGET",
               "android.permission.ACCESS_HIDDEN_PROFILES",
+              "android.permission.EXPAND_STATUS_BAR",
           }
           if declared != allowed:
               print(f"FAIL: manifest permissions {sorted(declared)} "
@@ -142,11 +144,13 @@ jobs:
           PERMS=$("$ANDROID_HOME/build-tools/35.0.0/aapt2" dump permissions "$APK" || true)
           echo "permissions: ${PERMS:-<none>}"
           # Exact allow-list: only the two signature-level HOME-role
-          # declarations; no INTERNET or anything else.
+          # declarations plus normal-level EXPAND_STATUS_BAR; no
+          # INTERNET or anything else.
           DECLARED=$(echo "$PERMS" | sed -n "s/.*uses-permission: name='\([^']*\)'.*/\1/p" | sort)
           EXPECTED=$(printf '%s\n' \
             "android.permission.ACCESS_HIDDEN_PROFILES" \
-            "android.permission.BIND_APPWIDGET" | sort)
+            "android.permission.BIND_APPWIDGET" \
+            "android.permission.EXPAND_STATUS_BAR" | sort)
           if [ "$DECLARED" != "$EXPECTED" ]; then
             echo "FAIL: APK permissions != allow-list"
             echo "declared: $DECLARED"

@@ -771,7 +771,9 @@ pub fn run_event_loop(app: &AndroidApp) {
 
                         INIT_WINDOW_DONE.store(true, Ordering::Relaxed);
                     } else {
-                        match platform.open_window(native_window, scale_factor, false) {
+                        // rustyhome local patch: transparent=true (wallpaper;
+                        // see VENDOR.md local patches).
+                        match platform.open_window(native_window, scale_factor, true) {
                             Ok(win) => {
                                 log::info!(
                                     "window opened — id={:#x} scale={:.1}",
