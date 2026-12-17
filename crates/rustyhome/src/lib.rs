@@ -21,7 +21,7 @@
 
 use gpui::{
     div, img, point, prelude::*, px, rgb, rgba, AccessibleAction, App, Context, Div, ElementId,
-    RenderImage, ScrollHandle, Toggled, Window, WindowOptions,
+    RenderImage, ScrollHandle, Toggled, Window, WindowBackgroundAppearance, WindowOptions,
 };
 use rustyhome_core::badges::BadgeCounts;
 use rustyhome_core::icon_cache::{DiskIconCache, IconKey, MemoryIconCache, DEFAULT_MEMORY_BUDGET};
@@ -6406,6 +6406,10 @@ pub fn open_home(cx: &mut App) {
     let open_window = cx.open_window(
         WindowOptions {
             window_bounds: None,
+            // Wallpaper behind the home screen: GPUI applies this
+            // at window open; the default (Opaque) would toggle the
+            // transparent surface back off (0.4.0 wallpaper fix).
+            window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         },
         |_window, cx| cx.new(|_| Home::new()),
