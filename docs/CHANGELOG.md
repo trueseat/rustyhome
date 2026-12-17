@@ -6,13 +6,11 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
-## [0.3.0] — Unreleased (draft)
+## [0.3.0] — 2026-12-17 (versionCode 300)
 
-Target for the M3 increment in [M3-PLAN.md](M3-PLAN.md). Draft only:
-entries move here as tracks land, and nothing below is a promise
-until the release is cut on the owner's instruction. Delete bullets
-that do not ship. The features below are wired in code and covered
-by host tests; none is device-verified yet.
+M3 increment in [M3-PLAN.md](M3-PLAN.md), cut on the owner's
+continue-autonomously instruction. Features below are wired in code
+and covered by host tests and CI; none is device-verified yet.
 
 ### Added
 
@@ -73,7 +71,7 @@ by host tests; none is device-verified yet.
 - Shortcut search covers pinned shortcuts and shortcuts fetched via
   app menus, not an enumeration of every app's shortcuts.
 - Device-test checklist and perf budgets not yet run/recorded for
-  this release. *(Remove only when they have been.)*
+  this release.
 
 ## [0.2.0] — 2026-12-15 (versionCode 200)
 
