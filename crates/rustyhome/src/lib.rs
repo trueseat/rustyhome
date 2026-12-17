@@ -45,7 +45,9 @@ thread_local! {
     static PENDING_TEXT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-const HEADER_H: f32 = 48.0;
+// No header chrome: Apps/Settings are app icons + gestures (0.4.0
+// device feedback). Kept as a named zero so geometry stays explicit.
+const HEADER_H: f32 = 0.0;
 const DOTS_H: f32 = 48.0; // 48dp page-dot touch targets (audit G7)
 const DOCK_H: f32 = 96.0;
 const LONG_PRESS_MS: u128 = 450;
@@ -84,19 +86,21 @@ enum PressKind {
 enum GestureAction {
     None,
     OpenDrawer,
-    Search,
+    Notifications,
     OpenSettings,
+    HomeOptions,
     AddWidget,
     NextPage,
     PreviousPage,
 }
 
 impl GestureAction {
-    const ALL: [GestureAction; 7] = [
+    const ALL: [GestureAction; 8] = [
         GestureAction::None,
         GestureAction::OpenDrawer,
-        GestureAction::Search,
+        GestureAction::Notifications,
         GestureAction::OpenSettings,
+        GestureAction::HomeOptions,
         GestureAction::AddWidget,
         GestureAction::NextPage,
         GestureAction::PreviousPage,
@@ -105,9 +109,10 @@ impl GestureAction {
     fn label(self) -> &'static str {
         match self {
             GestureAction::None => "Nothing",
-            GestureAction::OpenDrawer => "Open app drawer",
-            GestureAction::Search => "Search apps",
-            GestureAction::OpenSettings => "Open settings",
+            GestureAction::OpenDrawer => "Open apps",
+            GestureAction::Notifications => "Notifications",
+            GestureAction::OpenSettings => "rustyhome Settings",
+            GestureAction::HomeOptions => "Home options",
             GestureAction::AddWidget => "Add widget",
             GestureAction::NextPage => "Next page",
             GestureAction::PreviousPage => "Previous page",
@@ -118,8 +123,9 @@ impl GestureAction {
         match self {
             GestureAction::None => "none",
             GestureAction::OpenDrawer => "drawer",
-            GestureAction::Search => "search",
+            GestureAction::Notifications => "notifications",
             GestureAction::OpenSettings => "settings",
+            GestureAction::HomeOptions => "home-options",
             GestureAction::AddWidget => "widgets",
             GestureAction::NextPage => "next-page",
             GestureAction::PreviousPage => "previous-page",
@@ -127,6 +133,11 @@ impl GestureAction {
     }
 
     fn parse(text: &str) -> Option<GestureAction> {
+        // Legacy "search" (pre-0.4.0 separate Search surface) maps
+        // to the unified Apps surface.
+        if text.trim() == "search" {
+            return Some(GestureAction::OpenDrawer);
+        }
         GestureAction::ALL
             .into_iter()
             .find(|action| action.as_str() == text.trim())
@@ -156,12 +167,17 @@ struct GestureConfig {
 
 impl Default for GestureConfig {
     fn default() -> Self {
-        // Preserve the pre-M3 behaviour exactly.
+        // Standard launcher gestures (0.4.0 device feedback):
+        // up = Apps (search field on top), down = notifications,
+        // long-press empty = home options (pages/widgets/wallpaper).
+        // Recents/quick-switch stays a system gesture: a
+        // third-party launcher cannot own it without an
+        // AccessibilityService, which rustyhome deliberately lacks.
         GestureConfig {
             swipe_up: GestureAction::OpenDrawer,
-            swipe_down: GestureAction::OpenSettings,
+            swipe_down: GestureAction::Notifications,
             double_tap_empty: GestureAction::None,
-            long_press_empty: GestureAction::None,
+            long_press_empty: GestureAction::HomeOptions,
         }
     }
 }
@@ -484,6 +500,46 @@ struct AppInfo {
     last_update_ms: i64,
 }
 
+/// rustyhome's own surfaces as apps (0.4.0 feedback: Settings
+/// should be an app, not a button; Apps opens by gesture or icon).
+/// Synthetic entries injected into the app list so they appear in
+/// Apps/search, can be placed/moved/removed/foldered like any app,
+/// and persist in layout/backup as ordinary placements. Launch is
+/// intercepted in `Home::launch`; they never reach the platform
+/// launcher, app-info, or uninstall.
+fn settings_app() -> AppId {
+    AppId::new(
+        "dev.rustyhome",
+        "dev.rustyhome.SettingsActivity",
+        ProfileId::PERSONAL,
+    )
+    .expect("static id")
+}
+
+fn apps_app() -> AppId {
+    AppId::new(
+        "dev.rustyhome",
+        "dev.rustyhome.AppsActivity",
+        ProfileId::PERSONAL,
+    )
+    .expect("static id")
+}
+
+fn is_synthetic(app: &AppId) -> bool {
+    *app == settings_app() || *app == apps_app()
+}
+
+fn synthetic_info(label: &str) -> AppInfo {
+    AppInfo {
+        key: String::new(),
+        label: label.to_string(),
+        managed: false,
+        quiet: false,
+        version_code: 0,
+        last_update_ms: 0,
+    }
+}
+
 pub struct Home {
     screen: Screen,
     layout: Layout,
@@ -570,6 +626,7 @@ pub struct Home {
     override_scroll: ScrollHandle,
     menu_scroll: ScrollHandle,
     reset_armed: bool,
+    home_options: bool,
     last_drop_at: Option<Instant>,
 }
 
@@ -629,7 +686,6 @@ const DOCK_SEED: &[&[&str]] = &[
     ],
 ];
 const HOME_SEED: &[&[&str]] = &[
-    &["com.android.settings"],
     &[
         "com.google.android.calendar",
         "com.samsung.android.calendar",
@@ -665,13 +721,31 @@ fn seed_layout(apps: &HashMap<AppId, AppInfo>) -> Layout {
             let _ = layout.place_app(Loc::Dock { slot }, app);
         }
     }
+    // Apps + rustyhome Settings icons first (gesture or icon).
+    let _ = layout.place_app(
+        Loc::Home {
+            page: 0,
+            col: 0,
+            row: 0,
+        },
+        apps_app(),
+    );
+    let _ = layout.place_app(
+        Loc::Home {
+            page: 0,
+            col: 1,
+            row: 0,
+        },
+        settings_app(),
+    );
     for (i, candidates) in HOME_SEED.iter().enumerate() {
         if let Some(app) = find(candidates) {
             if !layout.contains_app(&app) {
+                let slot = i + 2;
                 let loc = Loc::Home {
                     page: 0,
-                    col: (i % 4) as u8,
-                    row: (i / 4) as u8,
+                    col: (slot % 4) as u8,
+                    row: (slot / 4) as u8,
                 };
                 let _ = layout.place_app(loc, app);
             }
@@ -843,6 +917,7 @@ impl Home {
             override_scroll: ScrollHandle::new(),
             menu_scroll: ScrollHandle::new(),
             reset_armed: false,
+            home_options: false,
             last_drop_at: None,
         };
 
@@ -866,6 +941,30 @@ impl Home {
             home.set_status("Welcome to rustyhome — long-press apps to arrange");
         }
         home.prune_layout();
+        // 0.4.0 migration, once: existing layouts get Apps +
+        // rustyhome Settings icons (removable afterwards; the
+        // marker stops re-adding what the user removed).
+        if let Some(dir) = platform::files_dir() {
+            let marker = PathBuf::from(dir).join("settings-app-seeded");
+            if !marker.exists() {
+                let mut added = false;
+                for app in [apps_app(), settings_app()] {
+                    if !home.layout.contains_app(&app) {
+                        home.layout.place_app_first_free(app);
+                        added = true;
+                    }
+                }
+                if added {
+                    home.save();
+                    if have_layout {
+                        home.set_status(
+                            "Apps and rustyhome Settings icons added — long-press to move or remove",
+                        );
+                    }
+                }
+                let _ = std::fs::write(marker, b"1");
+            }
+        }
         if home.settings.icon_pack.is_some() || !home.settings.icon_overrides.is_empty() {
             home.refresh_icons();
         }
@@ -974,32 +1073,52 @@ impl Home {
         }
     }
 
-    /// Open the drawer at the top: a fresh open (or a new query)
-    /// must not inherit a deep scroll offset from last time.
-    fn open_drawer(&mut self, search: bool) {
+    /// Open Apps: one surface, search field on top, all apps
+    /// below; typing filters. Fresh open starts unfiltered at the
+    /// top, keyboard down until the field is tapped.
+    fn open_drawer(&mut self) {
         self.screen = Screen::Drawer;
+        self.query.clear();
+        self.search_focused = false;
         self.drawer_scroll.set_offset(point(px(0.0), px(0.0)));
         self.drawer_window_row = usize::MAX;
-        if search {
-            self.search_focused = true;
-            platform::show_keyboard();
-        }
+    }
+
+    /// HOME always lands on the home screen (first page), whatever
+    /// surface was open: Apps/search, Settings, folders, menus.
+    fn reset_to_home(&mut self) {
+        self.screen = Screen::Home;
+        self.page = 0;
+        self.page_offset = 0.0;
+        self.query.clear();
+        self.search_focused = false;
+        self.menu = None;
+        self.open_folder = None;
+        self.rename_folder = None;
+        self.widget_menu = None;
+        self.alias_edit = None;
+        self.home_options = false;
+        self.close_widget_editor();
+        platform::hide_keyboard();
+        platform::set_wallpaper_offset(self.wallpaper_x());
     }
 
     fn run_gesture_action(&mut self, action: GestureAction) {
         match action {
             GestureAction::None => {}
-            GestureAction::OpenDrawer => self.open_drawer(false),
-            GestureAction::Search => self.open_drawer(true),
+            GestureAction::OpenDrawer => self.open_drawer(),
+            GestureAction::Notifications => {
+                if let Err(e) = platform::expand_notifications() {
+                    self.set_status(format!("Notifications unavailable: {e}"));
+                }
+            }
             GestureAction::OpenSettings => self.screen = Screen::Settings,
+            GestureAction::HomeOptions => self.home_options = true,
             GestureAction::AddWidget => {
                 self.load_widget_providers();
                 self.screen = Screen::Widgets;
             }
-            GestureAction::NextPage => {
-                let next = self.page + 1;
-                self.set_page(next);
-            }
+            GestureAction::NextPage => self.next_page_or_add(),
             GestureAction::PreviousPage => {
                 if self.page > 0 {
                     let prev = self.page - 1;
@@ -1147,10 +1266,20 @@ impl Home {
                     }
                     apps.insert(app, info);
                 }
+                apps.insert(settings_app(), synthetic_info("rustyhome Settings"));
+                apps.insert(apps_app(), synthetic_info("Apps"));
                 self.apps = apps;
                 self.rebuild_index();
             }
-            Err(e) => self.set_status(format!("Could not list apps: {e}")),
+            Err(e) => {
+                // Settings/Apps must stay reachable even if
+                // enumeration fails.
+                self.apps
+                    .insert(settings_app(), synthetic_info("rustyhome Settings"));
+                self.apps.insert(apps_app(), synthetic_info("Apps"));
+                self.rebuild_index();
+                self.set_status(format!("Could not list apps: {e}"));
+            }
         }
     }
 
@@ -1324,6 +1453,21 @@ impl Home {
     }
 
     fn launch(&mut self, app: &AppId) {
+        if *app == settings_app() {
+            self.menu = None;
+            self.open_folder = None;
+            self.query.clear();
+            self.search_focused = false;
+            platform::hide_keyboard();
+            self.screen = Screen::Settings;
+            return;
+        }
+        if *app == apps_app() {
+            self.menu = None;
+            self.open_folder = None;
+            self.open_drawer();
+            return;
+        }
         if let Some((last, at)) = &self.last_launch {
             if last == app && at.elapsed() < Duration::from_millis(600) {
                 return; // double-tap debounce
@@ -1357,11 +1501,14 @@ impl Home {
     fn open_menu(&mut self, kind: &PressKind) {
         match kind {
             PressKind::App(app, source) => {
-                let shortcuts = self
-                    .apps
-                    .get(app)
-                    .map(|info| platform::shortcuts(&info.key))
-                    .unwrap_or_default();
+                let shortcuts = if is_synthetic(app) {
+                    Vec::new()
+                } else {
+                    self.apps
+                        .get(app)
+                        .map(|info| platform::shortcuts(&info.key))
+                        .unwrap_or_default()
+                };
                 if !shortcuts.is_empty() {
                     // Feed unified search (see rebuild_index).
                     self.shortcut_cache.insert(
@@ -1540,21 +1687,9 @@ impl Home {
     }
 
     fn after_layout_change(&mut self) {
-        // Drop trailing empty pages (keep at least one).
-        while self.layout.pages.len() > 1
-            && self.layout.pages.last().map(|p| p.cells.is_empty()) == Some(true)
-            && !self
-                .layout
-                .widgets
-                .iter()
-                .any(|w| w.page == self.layout.pages.len() - 1)
-            && self.page < self.layout.pages.len() - 1
-        {
-            let last = self.layout.pages.len() - 1;
-            if self.layout.remove_page(last).is_err() {
-                break;
-            }
-        }
+        // Empty pages persist until explicitly removed (home
+        // options): a screen the user added must not vanish when
+        // they arrange another page.
         if self.page >= self.layout.pages.len() {
             self.page = self.layout.pages.len() - 1;
         }
@@ -1581,6 +1716,55 @@ impl Home {
             // Audit G4: page changes are otherwise silent.
             let _ =
                 platform::announce(&format!("Page {} of {}", page + 1, self.layout.pages.len()));
+        }
+    }
+
+    /// Swipe/gesture to the next screen; past the last screen a
+    /// new empty screen is added (discoverable screens support).
+    fn next_page_or_add(&mut self) {
+        if self.page + 1 < self.layout.pages.len() {
+            let next = self.page + 1;
+            self.set_page(next);
+        } else {
+            let page = self.layout.add_page();
+            self.page = page;
+            self.save();
+            platform::set_wallpaper_offset(self.wallpaper_x());
+            self.set_status(format!(
+                "Screen {} added — long-press empty space to remove it",
+                page + 1
+            ));
+        }
+    }
+
+    fn add_page(&mut self) {
+        let page = self.layout.add_page();
+        self.page = page;
+        self.save();
+        platform::set_wallpaper_offset(self.wallpaper_x());
+        self.set_status(format!(
+            "Screen {} of {}",
+            page + 1,
+            self.layout.pages.len()
+        ));
+    }
+
+    fn remove_current_page(&mut self) {
+        let page = self.page;
+        match self.layout.remove_page(page) {
+            Ok(()) => {
+                if self.page >= self.layout.pages.len() {
+                    self.page = self.layout.pages.len() - 1;
+                }
+                self.after_layout_change();
+                self.set_status(format!(
+                    "Screen removed — {} screen(s) left",
+                    self.layout.pages.len()
+                ));
+            }
+            Err(_) => {
+                self.set_status("Only an empty screen can be removed (and not the last one)");
+            }
         }
     }
 
@@ -1757,6 +1941,10 @@ impl Home {
                     self.reload_apps();
                     self.prune_layout();
                     self.pin_home_icons();
+                    changed = true;
+                }
+                Some("home_intent") => {
+                    self.reset_to_home();
                     changed = true;
                 }
                 Some("trim") => {
@@ -1978,6 +2166,19 @@ impl Home {
             // swipe up/down).
             self.gesture_pos = pos;
             if let Some((sx, sy, at)) = self.gesture_start {
+                // Apps: swipe down from the top closes to home.
+                if self.screen == Screen::Drawer
+                    && self.menu.is_none()
+                    && pos.1 - sy > 110.0
+                    && (pos.1 - sy) > (pos.0 - sx).abs() * 1.5
+                    && at.elapsed().as_millis() < 700
+                    && f32::from(self.drawer_scroll.offset().y) >= -1.0
+                {
+                    self.gesture_start = None;
+                    self.reset_to_home();
+                    cx.notify();
+                    return;
+                }
                 let dx = pos.0 - sx;
                 let dy = pos.1 - sy;
                 if self.screen == Screen::Home
@@ -1985,7 +2186,7 @@ impl Home {
                     && self.open_folder.is_none()
                     && !self.gesture_consumed
                 {
-                    if dy.abs() > 90.0
+                    if dy.abs() > 72.0
                         && dy.abs() > dx.abs() * 1.5
                         && at.elapsed().as_millis() < 700
                     {
@@ -2034,13 +2235,12 @@ impl Home {
         // Horizontal page swipe before long-press.
         if self.screen == Screen::Home
             && !press.menu_opened
-            && dx.abs() > 60.0
+            && dx.abs() > 48.0
             && dx.abs() > dy.abs() * 1.5
             && press.at.elapsed().as_millis() < 700
         {
             if dx < 0.0 {
-                let next = self.page + 1;
-                self.set_page(next);
+                self.next_page_or_add();
             } else if self.page > 0 {
                 let prev = self.page - 1;
                 self.set_page(prev);
@@ -2115,12 +2315,12 @@ impl Home {
             if self.screen == Screen::Home
                 && self.press.is_none()
                 && !self.gesture_consumed
-                && dx.abs() > 60.0
+                && dx.abs() > 48.0
+                && dx.abs() > dy.abs() * 1.2
                 && at.elapsed().as_millis() < 700
             {
                 if dx < 0.0 {
-                    let next = self.page + 1;
-                    self.set_page(next);
+                    self.next_page_or_add();
                 } else if self.page > 0 {
                     let prev = self.page - 1;
                     self.set_page(prev);
@@ -2183,7 +2383,9 @@ impl Home {
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
-        if self.widget_editor.is_some() {
+        if self.home_options {
+            self.home_options = false;
+        } else if self.widget_editor.is_some() {
             self.close_widget_editor();
         } else if self.alias_edit.is_some() {
             self.alias_edit = None;
@@ -2984,6 +3186,33 @@ impl Home {
 
     // ---- render helpers ----
     fn icon_el(&self, app: &AppId, size: f32) -> gpui::AnyElement {
+        if *app == settings_app() {
+            return div()
+                .size(px(size))
+                .rounded_full()
+                .bg(rgb(0x3f6212))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(0xffffff))
+                .child("⚙")
+                .into_any_element();
+        }
+        if *app == apps_app() {
+            let dot = |_: usize| div().size(px(size / 5.0)).rounded_full().bg(rgb(0xffffff));
+            return div()
+                .size(px(size))
+                .rounded_full()
+                .bg(rgb(0x7c2d12))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(px(size / 10.0))
+                .p(px(size / 5.0))
+                .children((0..4).map(dot))
+                .into_any_element();
+        }
         match self.icons.get(app) {
             Some(icon) => img(icon.clone()).size(px(size)).into_any_element(),
             None => div()
@@ -3125,7 +3354,10 @@ impl Home {
         if show_label {
             cell = cell.child(
                 div()
-                    .w(px(w - 6.0))
+                    .max_w(px(w - 6.0))
+                    .px_1()
+                    .rounded_full()
+                    .bg(rgba(0x00000059))
                     .text_xs()
                     .text_center()
                     .truncate()
@@ -3656,6 +3888,23 @@ impl Home {
             );
         }
 
+        dots = dots.child(
+            div()
+                .id("dot-add-page")
+                .role(gpui::Role::Button)
+                .aria_label("Add screen")
+                .size(px(48.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgba(0xffffffcc))
+                .child("+")
+                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                    this.add_page();
+                    cx.notify();
+                })),
+        );
+
         let dock_slots = self.layout.grid.dock_slots;
         let dock_w = (self.viewport.0 - 32.0) / dock_slots as f32;
         let mut dock = div()
@@ -3927,6 +4176,12 @@ impl Home {
             .flex_col()
             .w_full()
             .flex_1()
+            .child(
+                self.heading("apps-title", "Apps".into(), 1)
+                    .px_4()
+                    .pt_2()
+                    .text_lg(),
+            )
             .child(search_row)
             .child(
                 self.label_node("drawer-count", count_label)
@@ -3976,7 +4231,7 @@ impl Home {
             .pb_4()
             .overflow_y_scroll()
             .flex_1()
-            .child(self.heading("settings-title", "Settings".into(), 1).text_lg())
+            .child(self.heading("settings-title", "rustyhome Settings".into(), 1).text_lg())
             .child(self.menu_row(
                 "set-cols".into(),
                 format!("Home columns: {} (tap to change)", g.cols),
@@ -4078,6 +4333,14 @@ impl Home {
                 },
             ))
             .child(self.heading("settings-gestures", "Gestures".into(), 2))
+            .child(
+                self.label_node(
+                    "settings-gestures-note",
+                    "Swipe left/right changes screen (past the last screen adds one). Recents / quick-switch is a system gesture — rustyhome cannot own it without an accessibility service, which it deliberately does not use.".into(),
+                )
+                .text_xs()
+                .text_color(rgb(0xd0d0d0)),
+            )
             .child(self.menu_row(
                 "set-gesture-swipe-up".into(),
                 format!("Swipe up: {}", self.gestures.swipe_up.label()),
@@ -5097,6 +5360,9 @@ impl Home {
             .collect();
         let pack = self.settings.icon_pack.clone().unwrap_or_default();
         for (app, info) in apps {
+            if is_synthetic(&app) {
+                continue;
+            }
             let over = self
                 .settings
                 .icon_overrides
@@ -5228,6 +5494,89 @@ impl Home {
             }))
     }
 
+    /// Long-press empty home space: screens, widgets, wallpaper,
+    /// Apps, rustyhome Settings — no header buttons anywhere.
+    fn render_home_options(&self, cx: &mut Context<Self>) -> Div {
+        let page = self.page + 1;
+        let pages = self.layout.pages.len();
+        let panel = div()
+            .id("home-options")
+            .mx_4()
+            .mb_4()
+            .p_4()
+            .rounded_3xl()
+            .bg(rgba(0x1c1c22f5))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                self.heading(
+                    "home-options-title",
+                    format!("Home — screen {page} of {pages}"),
+                    1,
+                )
+                .text_lg(),
+            )
+            .child(
+                self.menu_row("home-opt-apps".into(), "Apps".into(), cx, |this, _cx| {
+                    this.home_options = false;
+                    this.open_drawer();
+                }),
+            )
+            .child(self.menu_row(
+                "home-opt-add-page".into(),
+                "Add screen".into(),
+                cx,
+                |this, _cx| {
+                    this.home_options = false;
+                    this.add_page();
+                },
+            ))
+            .child(self.menu_row(
+                "home-opt-remove-page".into(),
+                "Remove this screen (empty screens only)".into(),
+                cx,
+                |this, _cx| {
+                    this.home_options = false;
+                    this.remove_current_page();
+                },
+            ))
+            .child(self.menu_row(
+                "home-opt-widgets".into(),
+                "Add widget…".into(),
+                cx,
+                |this, _cx| {
+                    this.home_options = false;
+                    this.load_widget_providers();
+                    this.screen = Screen::Widgets;
+                },
+            ))
+            .child(self.menu_row(
+                "home-opt-wallpaper".into(),
+                "Wallpaper…".into(),
+                cx,
+                |this, _cx| {
+                    this.home_options = false;
+                    platform::open_wallpaper_picker();
+                },
+            ))
+            .child(self.menu_row(
+                "home-opt-settings".into(),
+                "rustyhome Settings".into(),
+                cx,
+                |this, _cx| {
+                    this.home_options = false;
+                    this.screen = Screen::Settings;
+                },
+            ))
+            .child(
+                self.chip("home-opt-close", "Close".into(), cx, |this, _cx| {
+                    this.home_options = false;
+                }),
+            );
+        div().flex().flex_col().child(panel)
+    }
+
     fn render_menu_overlay(&self, menu: &Menu, cx: &mut Context<Self>) -> Div {
         let mut panel = div()
             .id("app-menu")
@@ -5297,7 +5646,7 @@ impl Home {
                     },
                 ));
             }
-            {
+            if !is_synthetic(&app) {
                 let a = app.clone();
                 panel = panel.child(self.menu_row(
                     "menu-icon-override".into(),
@@ -5499,34 +5848,36 @@ impl Home {
                     ));
                 }
             }
-            let a = app.clone();
-            panel = panel.child(self.menu_row(
-                "menu-info".into(),
-                "App info".into(),
-                cx,
-                move |this, _cx| {
-                    if let Some(info) = this.apps.get(&a) {
-                        if let Err(e) = platform::app_info(&info.key) {
-                            this.set_status(format!("App info failed: {e}"));
+            if !is_synthetic(&app) {
+                let a = app.clone();
+                panel = panel.child(self.menu_row(
+                    "menu-info".into(),
+                    "App info".into(),
+                    cx,
+                    move |this, _cx| {
+                        if let Some(info) = this.apps.get(&a) {
+                            if let Err(e) = platform::app_info(&info.key) {
+                                this.set_status(format!("App info failed: {e}"));
+                            }
                         }
-                    }
-                    this.menu = None;
-                },
-            ));
-            let a = app.clone();
-            panel = panel.child(self.menu_row(
-                "menu-uninstall".into(),
-                "Uninstall".into(),
-                cx,
-                move |this, _cx| {
-                    if let Some(info) = this.apps.get(&a) {
-                        if let Err(e) = platform::uninstall(&info.key) {
-                            this.set_status(format!("Uninstall failed: {e}"));
+                        this.menu = None;
+                    },
+                ));
+                let a = app.clone();
+                panel = panel.child(self.menu_row(
+                    "menu-uninstall".into(),
+                    "Uninstall".into(),
+                    cx,
+                    move |this, _cx| {
+                        if let Some(info) = this.apps.get(&a) {
+                            if let Err(e) = platform::uninstall(&info.key) {
+                                this.set_status(format!("Uninstall failed: {e}"));
+                            }
                         }
-                    }
-                    this.menu = None;
-                },
-            ));
+                        this.menu = None;
+                    },
+                ));
+            }
         }
 
         if let Some(sc) = &menu.shortcut {
@@ -5660,7 +6011,7 @@ impl Render for Home {
             self.poll_started = true;
             cx.spawn(async move |weak, cx| loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(700))
+                    .timer(Duration::from_millis(250))
                     .await;
                 let alive = weak
                     .update(cx, |this, cx| {
@@ -5679,33 +6030,8 @@ impl Render for Home {
         let top_pad = self.insets.top.max(20.0);
         let bottom_pad = self.insets.bottom.max(8.0);
 
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .h(px(HEADER_H))
-            .px_4()
-            .child(div().text_lg().text_color(rgb(0xffffff)).child("rustyhome"))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(self.chip("hdr-search", "Search".into(), cx, |this, _cx| {
-                        this.open_drawer(true);
-                    }))
-                    .child(self.chip("hdr-apps", "Apps".into(), cx, |this, _cx| {
-                        this.open_drawer(false);
-                    }))
-                    .child(
-                        self.chip("hdr-settings", "Settings".into(), cx, |this, _cx| {
-                            this.screen = Screen::Settings;
-                        }),
-                    ),
-            );
-
-        let overlay_open = self.menu.is_some()
+        let overlay_open = self.home_options
+            || self.menu.is_some()
             || self.open_folder.is_some()
             || self.widget_menu.is_some()
             || self.pin_prompt.is_some()
@@ -5732,8 +6058,15 @@ impl Render for Home {
             .flex_col()
             .size_full()
             .relative()
-            // Translucent: wallpaper shows through (verified on device M0).
-            .bg(rgba(0x101014b3))
+            // Wallpaper shows through on Home (light scrim only);
+            // Apps/Settings keep a readable scrim. The GPUI surface
+            // itself is transparent (vendored patch, 0.4.0) — before
+            // that it was opaque and the wallpaper never showed.
+            .bg(if self.screen == Screen::Home && !overlay_open {
+                rgba(0x10101426)
+            } else {
+                rgba(0x101014d9)
+            })
             .text_color(rgb(0xffffff))
             .pt(px(top_pad))
             .pb(px(bottom_pad))
@@ -5789,11 +6122,6 @@ impl Render for Home {
             .on_back_gesture(cx.listener(|this, _ev, _win, cx| {
                 this.back(cx);
             }))
-            .child(if overlay_open {
-                div().h(px(HEADER_H)).into_any_element()
-            } else {
-                header.into_any_element()
-            })
             .child(body);
 
         if let Some(fid) = self.open_folder {
@@ -5809,6 +6137,18 @@ impl Render for Home {
                         .child(self.render_folder_overlay(fid, cx)),
                 );
             }
+        }
+        if self.home_options {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .bg(rgba(0x00000055))
+                    .child(self.render_home_options(cx)),
+            );
         }
         if let Some(menu) = &self.menu {
             // Rebuild panel from a snapshot to avoid borrow issues.
@@ -6127,18 +6467,23 @@ mod tests {
     #[test]
     fn gesture_config_round_trip_and_defaults() {
         let config = GestureConfig {
-            swipe_up: GestureAction::Search,
+            swipe_up: GestureAction::Notifications,
             swipe_down: GestureAction::None,
             double_tap_empty: GestureAction::OpenSettings,
             long_press_empty: GestureAction::AddWidget,
         };
         assert_eq!(GestureConfig::decode(&config.encode()), config);
-        // Defaults preserve pre-M3 behaviour.
+        // Standard launcher defaults (0.4.0).
         let default = GestureConfig::default();
         assert_eq!(default.swipe_up, GestureAction::OpenDrawer);
-        assert_eq!(default.swipe_down, GestureAction::OpenSettings);
+        assert_eq!(default.swipe_down, GestureAction::Notifications);
         assert_eq!(default.double_tap_empty, GestureAction::None);
-        assert_eq!(default.long_press_empty, GestureAction::None);
+        assert_eq!(default.long_press_empty, GestureAction::HomeOptions);
+        // Legacy separate-Search configs map to unified Apps.
+        assert_eq!(
+            GestureConfig::decode("swipe_up=search\n").swipe_up,
+            GestureAction::OpenDrawer
+        );
     }
 
     #[test]
@@ -6154,6 +6499,8 @@ mod tests {
             GestureAction::None,
             "cycle wraps"
         );
+        assert!(is_synthetic(&settings_app()));
+        assert!(is_synthetic(&apps_app()));
     }
     #[test]
     fn font_scale_clamp_is_safe() {
