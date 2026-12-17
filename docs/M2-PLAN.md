@@ -1,6 +1,10 @@
 # rustyhome M2 — implementation plan
 
-Date: 2026-12-15. Companion to [PLAN.md](PLAN.md) (M2 scope/exit
+Date: 2026-12-15; status updated 2026-12-17. Signed 0.2.0 shipped
+2026-12-15 with WP7/WP8 not started and WP6/WP9 partial; those work
+packages are in progress in the M3 increment
+([M3-PLAN.md](M3-PLAN.md) tracks A–C), and M2 exit criteria are not
+yet signed off. Companion to [PLAN.md](PLAN.md) (M2 scope/exit
 criteria), [RESEARCH.md](RESEARCH.md) §5/§8, and
 [M1-PLAN.md](M1-PLAN.md) (build status and honest gaps). M1 shipped
 on main `4b6e6ba` (CI green, zero permissions, debug-signed); the
@@ -404,11 +408,15 @@ partial credit without a note.
 - [~] WP6 profiles — ACCESS_HIDDEN_PROFILES declared, work-profile
       enumeration/badging from M1; pause toggle bridge exists but no
       UI yet; Private Space states unverified on device
-- [ ] WP7 gestures + custom actions — M1 gestures only
-- [ ] WP8 search extras — not started
-- [~] WP9 backup/export/import v1 — SAF export/import of layout JSON
-      (atomic apply, imported widgets dropped for re-bind); no ZIP,
-      no undo yet
+- [~] WP7 gestures + custom actions — in progress (M3 increment,
+      track A); M1 gestures only on main
+- [~] WP8 search extras — in progress (M3 increment, track B);
+      not started on main
+- [~] WP9 backup/export/import v1 — in progress (M3 increment,
+      track C); SAF export/import of layout JSON shipped in 0.2.0
+      (atomic apply, imported widgets dropped for re-bind; format
+      spec in [BACKUP-FORMAT.md](BACKUP-FORMAT.md)); no ZIP, no
+      undo, no rebind prompts yet
 - [x] Permissions table verified against merged manifest (CI gate)
 - [x] TalkBack G1/G2 (quality-prep audit): cells have on_click
       activation; optional visible options buttons open menus

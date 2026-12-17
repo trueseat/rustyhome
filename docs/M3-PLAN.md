@@ -1,0 +1,184 @@
+# rustyhome M3 — implementation plan (this increment)
+
+Date: 2026-12-17. Companion to [PLAN.md](PLAN.md) (M3 scope/exit
+criteria: polish and release), [M2-PLAN.md](M2-PLAN.md) (work
+packages and status), [PERFORMANCE.md](PERFORMANCE.md), and
+[ACCESSIBILITY-AUDIT.md](ACCESSIBILITY-AUDIT.md).
+
+Entry state, honestly: signed **0.2.0 / versionCode 200** released
+2026-12-15 (main `7c2c901`) and live in the owner's F-Droid repo
+([FDROID.md](FDROID.md)). M2 WP1–WP5 landed; WP6 is partial (work
+profile basics, Private Space states unverified on device); WP7/WP8
+had not started and WP9 was partial when 0.2.0 shipped — M2 exit
+criteria in PLAN.md were **not** signed off item by item, and the
+device-test checklist in M2-PLAN.md has not been run and recorded.
+This increment therefore does two things at once: finishes the
+carried-over M2 work packages, and starts the M3 polish/release
+hardening. It does not by itself reach the PLAN.md M3 exit criteria
+(v1.0.0, budgets met on reference devices, external tester,
+signing-key backup confirmed in two places) — those stay open below.
+
+Hard constraints unchanged: GPUI only (D1); no telemetry, reporting,
+ads, internet, or log scraping; no `INTERNET` or
+`QUERY_ALL_PACKAGES`, ever; no AccessibilityService, overlay windows,
+or usage-stats requirement. Licence and repo-public timing are owner
+decisions still pending — nothing in this increment changes either.
+
+## Tracks in this increment
+
+Parallel tracks, one branch each; the integrator merges and fills in
+the status checklist as work lands. Unchecked = not done, `[~]` = in
+progress or partial, no partial credit without a note.
+
+### A. Gestures and custom actions (M2 WP7, carried over)
+
+Scope and acceptance as written in
+[M2-PLAN.md WP7](M2-PLAN.md#wp7--gestures-and-custom-actions-sm):
+configurable double-tap / swipe up / swipe down / pinch mapped to a
+small action set, M1 defaults preserved, no gesture fights page
+swipe, drawer scroll, widget touch, or drag.
+
+- `EXPAND_STATUS_BAR` (swipe-down notifications) still needs explicit
+  owner sign-off; default remains **no new permission**. If sign-off
+  is not given, the action is absent, not stubbed.
+- No double-tap-to-lock via AccessibilityService or device admin.
+- Predictive-back / `GestureNavContract` work only behind a toggle,
+  default off, device-tested.
+
+### B. Search extras (M2 WP8, carried over)
+
+Scope and acceptance as written in
+[M2-PLAN.md WP8](M2-PLAN.md#wp8--search-extras-sm): shortcut search,
+user aliases (editing UI + storage, included in export), opt-in local
+frequency ranking (off by default, clearable, never exported, turning
+it off deletes the data), folder/settings results.
+
+- Locked Private Space apps/shortcuts must not leak into any result
+  type (WP6 rule: exclude at enumeration).
+- Typing frame budget held with all extras on (PERFORMANCE.md B7,
+  still proposed/not owner-ratified).
+
+### C. Backup / export / import completion (M2 WP9, carried over)
+
+Current state: SAF export/import of a single JSON file
+(`rustyhome-export` envelope, format v2 — see
+[BACKUP-FORMAT.md](BACKUP-FORMAT.md)); import validates, applies
+atomically, and drops imported widget placements for re-binding. Not
+yet: ZIP container, undo snapshot, widget rebind prompts, missing-app
+report/choice, Private Space opt-in inclusion.
+
+Decision needed in this track: keep the single-JSON export (simpler,
+already shipped in 0.2.0, format documented) or move to the ZIP
+container M2-PLAN originally sketched. Either way the format doc and
+the reader must agree, old exports must still import, and hostile
+input (oversize, future version, malformed JSON; zip-slip if ZIP)
+must be refused with the current layout untouched.
+
+- Export should stop carrying non-portable `appWidgetId` values
+  (currently present inside the exported layout object; import drops
+  them). Provider + profile + span + cell is the portable shape.
+- Exclusions stay: badge counts, search/frequency history, logs,
+  diagnostics, and Private Space items unless explicitly opted in
+  with a plain-language warning.
+
+### D. Docs / release / perf hardening (this track)
+
+- This plan; PLAN.md/M2-PLAN.md status made honest (WP7/WP8/WP9 in
+  progress, M2 exit not signed off).
+- README install/verify instructions; privacy page corrected to the
+  shipped permission set; backup format documented as implemented.
+- Release-notes template + changelog with a 0.3.0 draft
+  ([RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md),
+  [CHANGELOG.md](CHANGELOG.md)). 0.3.0 is a draft target for this
+  increment, not a commitment; version literals change only in the
+  release change itself ([RELEASE.md](RELEASE.md)).
+- Perf/a11y docs updated with current status; no new numbers claimed
+  without a device run (PERFORMANCE.md validity rules).
+
+### E. Drawer virtualization
+
+Known gap since M1: the drawer renders every app; at 300+ apps this
+costs frame time and pollutes the TalkBack tree (audit G3). Render
+only the visible window (plus a small overscan), keeping incremental
+search, profile sections, and scroll position behaviour unchanged.
+
+Acceptance: drawer scroll and search typing budgets
+(PERFORMANCE.md B3/B7) measured on device before/after with a large
+app set; TalkBack traversal length bounded by the visible window;
+no regression in icon-cache behaviour or profile badging.
+
+### F. Accessibility follow-through
+
+G1/G2 from [ACCESSIBILITY-AUDIT.md](ACCESSIBILITY-AUDIT.md) landed in
+quality-prep (cell `on_click` activation; optional visible options
+buttons). Remaining register items are this track's backlog, in
+audit order: G3 scroll actions/tree size (with track E), G4 status
+announcements, G5 search-field value/results, G6 modal overlays,
+G7–G11 targets/state/headings/drag alternatives/collection
+semantics, G12 font scale, G14 contrast, G15 reduced-motion gate for
+any new animation, G16 adapter-failure surfacing.
+
+Acceptance is the audit's device verification checklist run with
+TalkBack on a real device, recorded with device/Android version —
+static review alone does not close any item.
+
+### G. Widget native resize/move handles
+
+WP1 shipped resize/move via the long-press menu; native drag handles
+in the widget layer (frame + handles as Android Views above the
+widget, GPUI placeholder/ghost at target cells during drag) were
+deferred. This track adds them without regressing the WP1 geometry
+contract or touch arbitration (widget buttons/scroll untouched,
+long-press still offers move/resize/remove, page swipe starting on a
+widget still turns the page).
+
+Acceptance: resize to provider min/max by dragging handles, move
+across cells/pages, cancel restores the original span/position, no
+leaked widget IDs, idle home still schedules zero frames.
+
+## Status checklist
+
+- [~] A. WP7 gestures + custom actions — in progress; M1 gestures
+      only on main
+- [~] B. WP8 search extras — in progress; not started on main
+- [~] C. WP9 backup/export/import completion — in progress; SAF JSON
+      export/import shipped in 0.2.0, ZIP/undo/rebind not done
+- [~] D. Docs/release/perf hardening — this plan, README
+      install/verify, privacy + backup-format docs, 0.3.0 draft
+      changelog/template; perf/a11y status addenda
+- [ ] E. Drawer virtualization — not started
+- [ ] F. Accessibility follow-through (G3–G16) — G1/G2 done in
+      quality-prep; rest open, device checklist unrun
+- [ ] G. Widget native resize/move handles — menu-based resize/move
+      only on main
+- [ ] WP6 remainder: work pause UI; Private Space
+      locked/unlocked/hidden verified on device
+- [ ] Device-test checklist (M2-PLAN.md) run and recorded
+- [ ] Perf budgets measured on a reference device and recorded
+      (PERFORMANCE.md §5 template); Macrobenchmark module wired or
+      explicitly deferred again with a reason
+- [ ] M2 exit criteria in PLAN.md signed off item by item
+- [ ] 0.3.0 release cut (version literals, tag, signed APK +
+      SHA256SUMS verified, F-Droid repo updated) — only on owner
+      instruction
+
+## Owner decisions still open
+
+Carried from PLAN.md / M2-PLAN.md / PERFORMANCE.md; this increment
+does not decide them by default:
+
+1. Licence choice and repo public/private timing (PLAN open Q5).
+2. `EXPAND_STATUS_BAR` sign-off for swipe-down notifications (WP7).
+3. Device-to-device backup transfer on or off (PLAN D5 / open Q6;
+   default excluded, `allowBackup="false"`).
+4. Perf budgets B7/B8 ratification; reference device identity (R1);
+   device-lab CI vs manual checklist (PERFORMANCE.md §9).
+5. Signing-key backup confirmed outside CI secrets (PLAN M3 exit).
+6. Official F-Droid submission timing (FDROID.md blockers).
+
+## Non-goals for this increment
+
+No licence change, no making the repo public, no new permission
+without recorded owner sign-off, no Play Store work, no in-app
+updater, no cloud anything, no GPUI major-version migration
+(pin and defer, per PLAN.md M3 risks).

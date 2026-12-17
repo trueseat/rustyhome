@@ -191,8 +191,12 @@ across profiles/icon changes; OEM home-role quirks.
 
 ### M2 — Standard feature completeness (est. 6–10 pw)
 
-Status: started 2026-12-15. Implementation plan, work packages,
-permissions table, and status checklist: [M2-PLAN.md](M2-PLAN.md).
+Status: started 2026-12-15; WP1–WP5 landed, WP6 partial, WP7/WP8/WP9
+in progress (carried into the M3 increment). Signed 0.2.0 shipped
+2026-12-15 before the M2 exit criteria below were signed off item by
+item — that sign-off, and the recorded device-test checklist, are
+still open. Implementation plan, work packages, permissions table,
+and status checklist: [M2-PLAN.md](M2-PLAN.md).
 
 Scope: parity checklist vs Google/Nova-class launchers.
 - Widgets: picker, bind/configure flow, resize, page placement,
@@ -220,6 +224,12 @@ Risks: widget long tail; OEM Private Space/clone variance;
 notification-listener policy/UX trust; icon-pack malformed resources.
 
 ### M3 — Polish and release (est. 4–7 pw)
+
+Status: increment started 2026-12-17 — carried-over M2 WP7/WP8/WP9
+plus drawer virtualization, accessibility follow-through, widget
+drag handles, and docs/release/perf hardening, targeting a 0.3.0
+draft. Tracks and status checklist: [M3-PLAN.md](M3-PLAN.md). The
+v1.0.0 exit criteria below are not met by this increment alone.
 
 Scope: shippable v1.
 - Performance gates in CI/release checklist: Macrobenchmark journeys
