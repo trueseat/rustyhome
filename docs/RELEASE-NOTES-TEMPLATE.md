@@ -37,9 +37,9 @@ One or two sentences: what this release is for.
 ### Privacy / permissions
 
 - Permissions: exactly `BIND_APPWIDGET` and
-  `ACCESS_HIDDEN_PROFILES` (both signature-level declarations); no
-  `INTERNET`, no `QUERY_ALL_PACKAGES`. *(Update if this ever
-  changes, with justification.)*
+  `ACCESS_HIDDEN_PROFILES` (signature-level declarations) plus
+  `EXPAND_STATUS_BAR` (normal level, notification-shade gesture,
+  since 0.4.0); no `INTERNET`, no `QUERY_ALL_PACKAGES`.
 - Backup format: version N; exports from X.Y.Z import / do not
   import because …
 
@@ -58,7 +58,7 @@ aapt2 dump permissions rustyhome-X.Y.Z-arm64-v8a.apk
 Signer certificate SHA-256 must be
 `dbed1bb987b6506fc81d81475ff447f5e0c3a775b9e5de491417af9cb52d56a2`
 (pinned in [RELEASE.md](RELEASE.md)). The permission dump must list
-exactly the two declarations above and no `INTERNET`.
+exactly the three declarations above and no `INTERNET`.
 
 ### Install / update
 

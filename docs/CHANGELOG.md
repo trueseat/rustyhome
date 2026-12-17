@@ -6,7 +6,7 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
-## [0.4.0] — unreleased (versionCode 400)
+## [0.4.0] — 2026-12-17 (versionCode 400)
 
 Owner-feedback release: first on-device verdict on 0.3.0
 (2026-12-17) asked for home screens, HOME always returning home,
