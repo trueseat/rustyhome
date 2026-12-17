@@ -81,6 +81,304 @@ pub struct Insets {
     pub right: f32,
 }
 
+/// One Android profile (personal / work / private space / clone), as
+/// enumerated by `LauncherBridge.listProfiles`. `is_private` is only
+/// known on API 35+ (LauncherUserInfo user type); below that it is
+/// false and a non-primary profile is reported as managed, matching
+/// the Java heuristic. Private Space itself is an API 35+ feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileInfo {
+    pub profile_id: i32,
+    pub profile_serial: i64,
+    pub is_managed: bool,
+    pub is_quiet: bool,
+    pub is_primary: bool,
+    pub is_private: bool,
+}
+
+/// Display configuration from `LauncherBridge.configInfo`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayConfig {
+    /// System font scale (1.0 = default). Unclamped; the shell
+    /// clamps before applying it to text sizing.
+    pub font_scale: f32,
+    pub ui_mode: i32,
+    /// 0 = undefined, 1 = night off, 2 = night on.
+    pub night: i32,
+    pub density_dpi: i32,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        DisplayConfig {
+            font_scale: 1.0,
+            ui_mode: 0,
+            night: 0,
+            density_dpi: 0,
+        }
+    }
+}
+
+/// Provider/size fields for one bound widget (`WidgetBridge.widgetInfo`),
+/// used to configure the native move/resize editor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WidgetInfo {
+    /// Provider key (`pkg/class@serial`).
+    pub key: String,
+    pub min_width_dp: i32,
+    pub min_height_dp: i32,
+    /// 0 = provider did not declare a maximum.
+    pub max_width_dp: i32,
+    pub max_height_dp: i32,
+    pub target_cell_w: i32,
+    pub target_cell_h: i32,
+    /// AppWidgetProviderInfo resizeMode bitmask (1=h, 2=v).
+    pub resize_mode: i32,
+    pub configure: String,
+}
+
+/// Parse `listProfiles` output. Trailing columns default when absent
+/// so an older Java bridge still parses.
+pub fn parse_profiles(raw: &str) -> Vec<ProfileInfo> {
+    raw.lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.is_empty() || parts[0].trim().is_empty() {
+                return None;
+            }
+            let num = |i: usize| {
+                parts
+                    .get(i)
+                    .map(|v| v.trim().parse::<i64>().unwrap_or(0))
+                    .unwrap_or(0)
+            };
+            let flag = |i: usize| parts.get(i).map(|v| v.trim() == "1").unwrap_or(false);
+            Some(ProfileInfo {
+                profile_id: num(0) as i32,
+                profile_serial: num(1),
+                is_managed: flag(2),
+                is_quiet: flag(3),
+                is_primary: flag(4),
+                is_private: flag(5),
+            })
+        })
+        .collect()
+}
+
+/// Parse `configInfo` output (`fontScale \t uiMode \t night \t densityDpi`).
+pub fn parse_config_info(raw: &str) -> DisplayConfig {
+    let parts: Vec<&str> = raw.trim().split('\t').collect();
+    let font_scale = parts
+        .first()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    let num = |i: usize| {
+        parts
+            .get(i)
+            .map(|v| v.trim().parse::<i32>().unwrap_or(0))
+            .unwrap_or(0)
+    };
+    DisplayConfig {
+        font_scale,
+        ui_mode: num(1),
+        night: num(2),
+        density_dpi: num(3),
+    }
+}
+
+/// Parse `widgetInfo` output; `None` when empty/malformed.
+pub fn parse_widget_info(raw: &str) -> Option<WidgetInfo> {
+    let line = raw.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = line.split('\t').collect();
+    if parts.len() < 8 || parts[0].is_empty() {
+        return None;
+    }
+    let num = |i: usize| parts[i].trim().parse::<i32>().unwrap_or(0);
+    Some(WidgetInfo {
+        key: parts[0].to_string(),
+        min_width_dp: num(1),
+        min_height_dp: num(2),
+        max_width_dp: num(3),
+        max_height_dp: num(4),
+        target_cell_w: num(5),
+        target_cell_h: num(6),
+        resize_mode: num(7),
+        configure: parts.get(8).copied().unwrap_or("").to_string(),
+    })
+}
+
+// ---- backup ZIP spec codec (shared wire format with WidgetBridge) ----
+//
+// One entry per line: `name \t base64(content)`. The Java bridge
+// validates again on both export and import; validating here too
+// means a hostile archive is refused before any entry is trusted,
+// and a malformed export spec never opens the document picker.
+
+/// Caps mirrored from WidgetBridge (hostile-archive guard).
+pub const MAX_BACKUP_ZIP_ENTRIES: usize = 64;
+pub const MAX_BACKUP_ZIP_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_BACKUP_ZIP_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Safe relative backup entry name: `[A-Za-z0-9._/-]`, no empty, `.`
+/// or `..` segment, no leading/trailing slash (zip-slip guard).
+pub fn is_safe_backup_entry_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 256 || name.starts_with('/') || name.ends_with('/') {
+        return false;
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    {
+        return false;
+    }
+    name.split('/')
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(B64[(b[0] >> 2) as usize] as char);
+        out.push(B64[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Strict base64 decode for backup entries: canonical alphabet and
+/// padding only, unlike the lenient icon decoder.
+pub fn b64_decode_strict(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for (i, chunk) in bytes.chunks(4).enumerate() {
+        let last = (i + 1) * 4 == bytes.len();
+        let pad = chunk.iter().filter(|c| **c == b'=').count();
+        if pad > 0 && (!last || pad > 2 || chunk[4 - pad..].iter().any(|c| *c != b'=')) {
+            return None;
+        }
+        let mut acc: u32 = 0;
+        for (j, c) in chunk.iter().enumerate() {
+            let v = if *c == b'=' { 0 } else { val(*c)? };
+            acc |= v << (18 - 6 * j);
+        }
+        out.push((acc >> 16) as u8);
+        if pad < 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(acc as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Encode backup entries into the WidgetBridge spec format,
+/// validating names, duplicates and size caps.
+pub fn encode_backup_zip_spec(entries: &[(String, Vec<u8>)]) -> Result<String, String> {
+    if entries.is_empty() {
+        return Err("empty backup".into());
+    }
+    if entries.len() > MAX_BACKUP_ZIP_ENTRIES {
+        return Err("too many backup entries".into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    let mut spec = String::new();
+    for (name, content) in entries {
+        if !is_safe_backup_entry_name(name) {
+            return Err(format!("unsafe backup entry name {name:?}"));
+        }
+        if !seen.insert(name.as_str()) {
+            return Err(format!("duplicate backup entry {name:?}"));
+        }
+        if content.len() > MAX_BACKUP_ZIP_ENTRY_BYTES {
+            return Err(format!("backup entry too large {name:?}"));
+        }
+        total += content.len();
+        if total > MAX_BACKUP_ZIP_TOTAL_BYTES {
+            return Err("backup too large".into());
+        }
+        spec.push_str(name);
+        spec.push('\t');
+        spec.push_str(&b64_encode(content));
+        spec.push('\n');
+    }
+    Ok(spec)
+}
+
+/// Parse and validate a backup spec from `takeImportedBackupZip`.
+/// Any violation refuses the whole archive.
+pub fn parse_backup_zip_spec(spec: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    for line in spec.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (name, encoded) = line
+            .split_once('\t')
+            .ok_or_else(|| "malformed backup entry line".to_string())?;
+        let name = name.trim();
+        if !is_safe_backup_entry_name(name) {
+            return Err(format!("unsafe backup entry name {name:?}"));
+        }
+        if !seen.insert(name.to_string()) {
+            return Err(format!("duplicate backup entry {name:?}"));
+        }
+        let content =
+            b64_decode_strict(encoded.trim()).ok_or_else(|| format!("bad base64 for {name:?}"))?;
+        if content.len() > MAX_BACKUP_ZIP_ENTRY_BYTES {
+            return Err(format!("backup entry too large {name:?}"));
+        }
+        total += content.len();
+        if total > MAX_BACKUP_ZIP_TOTAL_BYTES {
+            return Err("backup too large".into());
+        }
+        entries.push((name.to_string(), content));
+        if entries.len() > MAX_BACKUP_ZIP_ENTRIES {
+            return Err("too many backup entries".into());
+        }
+    }
+    if entries.is_empty() {
+        return Err("empty backup".into());
+    }
+    Ok(entries)
+}
+
 static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 /// Milliseconds since `android_main` entry (process start proxy).
@@ -514,7 +812,11 @@ mod android_impl {
 
     /// Drain queued platform events. Each is one of
     /// `added|removed|changed|available|unavailable|shortcuts <pkg> <profileId>`,
-    /// `resume`, or `trim`.
+    /// `resume`, `trim`, the widget/pin/backup events documented in
+    /// WidgetBridge (`widget_ready`, `widget_editor_move/done/cancel
+    /// <id> <x> <y> <w> <h>`, `import_zip_ready`, `profile_quiet
+    /// <profileId> <0/1> <ok/pending>`, ...), or
+    /// `config_changed <fontScale> <uiMode> <night>`.
     pub fn poll_events() -> Vec<String> {
         match call_string_activity(jni::jni_str!("pollEvents")) {
             Ok(raw) => raw
@@ -675,16 +977,18 @@ mod android_impl {
         let _ =
             call_class_string_activity("dev.rustyhome.WidgetBridge", jni::jni_str!("declinePin"));
     }
-    pub fn export_layout(text: &str) {
-        let _ = call_class_string_activity_str(
+    pub fn export_layout(text: &str) -> Result<(), String> {
+        status(call_class_string_activity_str(
             "dev.rustyhome.WidgetBridge",
             jni::jni_str!("exportLayout"),
             text,
-        );
+        ))
     }
-    pub fn import_layout() {
-        let _ =
-            call_class_string_activity("dev.rustyhome.WidgetBridge", jni::jni_str!("importLayout"));
+    pub fn import_layout() -> Result<(), String> {
+        status(call_class_string_activity(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("importLayout"),
+        ))
     }
     pub fn take_imported_layout() -> Option<String> {
         call_class_string_activity(
@@ -694,23 +998,29 @@ mod android_impl {
         .ok()
         .filter(|s| !s.is_empty())
     }
-    pub fn set_profile_quiet(profile_id: i32, quiet: bool) -> Result<(), String> {
-        status(with_class(
-            "dev.rustyhome.WidgetBridge",
-            |env, activity, cls| {
-                call_string(
-                    env,
-                    cls,
-                    jni::jni_str!("setProfileQuiet"),
-                    jni::jni_sig!("(Landroid/app/Activity;IZ)Ljava/lang/String;"),
-                    &[
-                        JValue::Object(activity),
-                        JValue::Int(profile_id),
-                        JValue::Bool(quiet),
-                    ],
-                )
-            },
-        ))
+    /// Pause/resume a profile. `Ok(true)` means the system needs
+    /// user confirmation first ("pending"; the result arrives via
+    /// the `profile_quiet` event / re-enumeration), `Ok(false)`
+    /// means applied immediately.
+    pub fn set_profile_quiet(profile_id: i32, quiet: bool) -> Result<bool, String> {
+        match with_class("dev.rustyhome.WidgetBridge", |env, activity, cls| {
+            call_string(
+                env,
+                cls,
+                jni::jni_str!("setProfileQuiet"),
+                jni::jni_sig!("(Landroid/app/Activity;IZ)Ljava/lang/String;"),
+                &[
+                    JValue::Object(activity),
+                    JValue::Int(profile_id),
+                    JValue::Bool(quiet),
+                ],
+            )
+        }) {
+            Ok(s) if s == "pending" => Ok(true),
+            Ok(s) if s.is_empty() || s == "ok" => Ok(false),
+            Ok(s) => Err(s),
+            Err(e) => Err(e),
+        }
     }
 
     // ---- M2: badges (opt-in, count-only) ----
@@ -778,6 +1088,117 @@ mod android_impl {
                 .collect(),
             Err(_) => Vec::new(),
         }
+    }
+
+    // ---- M3: widget editor / announce / config / profiles / backup ZIP ----
+    /// Show the native move/resize frame for a placed widget.
+    /// `max_*_dp <= 0` means unbounded. Drag progress arrives as
+    /// `widget_editor_move/done/cancel` platform events; a refused
+    /// show arrives as `widget_editor_failed`.
+    pub fn show_widget_editor(
+        app_widget_id: i32,
+        resize_mode: i32,
+        min_width_dp: i32,
+        min_height_dp: i32,
+        max_width_dp: i32,
+        max_height_dp: i32,
+    ) -> Result<(), String> {
+        status(with_class(
+            "dev.rustyhome.WidgetBridge",
+            |env, activity, cls| {
+                call_string(
+                    env,
+                    cls,
+                    jni::jni_str!("showWidgetEditor"),
+                    jni::jni_sig!("(Landroid/app/Activity;IIIIII)Ljava/lang/String;"),
+                    &[
+                        JValue::Object(activity),
+                        JValue::Int(app_widget_id),
+                        JValue::Int(resize_mode),
+                        JValue::Int(min_width_dp),
+                        JValue::Int(min_height_dp),
+                        JValue::Int(max_width_dp),
+                        JValue::Int(max_height_dp),
+                    ],
+                )
+            },
+        ))
+    }
+
+    /// Dismiss the editor frame. No event (Rust initiated).
+    pub fn hide_widget_editor() -> Result<(), String> {
+        status(call_class_string_activity(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("hideWidgetEditor"),
+        ))
+    }
+
+    /// Provider/size fields for a bound widget, if the system knows it.
+    pub fn widget_info(app_widget_id: i32) -> Option<WidgetInfo> {
+        let raw = with_class("dev.rustyhome.WidgetBridge", |env, activity, cls| {
+            call_string(
+                env,
+                cls,
+                jni::jni_str!("widgetInfo"),
+                jni::jni_sig!("(Landroid/app/Activity;I)Ljava/lang/String;"),
+                &[JValue::Object(activity), JValue::Int(app_widget_id)],
+            )
+        })
+        .ok()?;
+        parse_widget_info(&raw)
+    }
+
+    /// Speak `text` through the accessibility service (TalkBack).
+    /// Best-effort: no-op when no service is running.
+    pub fn announce(text: &str) -> Result<(), String> {
+        status(call_string_activity_str(jni::jni_str!("announce"), text))
+    }
+
+    pub fn accessibility_enabled() -> bool {
+        call_bridge_bool(jni::jni_str!("accessibilityEnabled"))
+    }
+
+    pub fn config_info() -> DisplayConfig {
+        call_string_activity(jni::jni_str!("configInfo"))
+            .map(|raw| parse_config_info(&raw))
+            .unwrap_or_default()
+    }
+
+    pub fn list_profiles() -> Vec<ProfileInfo> {
+        call_string_activity(jni::jni_str!("listProfiles"))
+            .map(|raw| parse_profiles(&raw))
+            .unwrap_or_default()
+    }
+
+    /// Export a backup ZIP (spec from [`encode_backup_zip_spec`])
+    /// through the document picker; completion is the
+    /// `export_done` / `export_failed` platform event.
+    pub fn export_backup_zip(spec: &str) -> Result<(), String> {
+        status(call_class_string_activity_str(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("exportBackupZip"),
+            spec,
+        ))
+    }
+
+    /// Import a backup ZIP through the document picker; completion
+    /// is `import_zip_ready` (then [`take_imported_backup_zip`]) or
+    /// `import_failed`.
+    pub fn import_backup_zip() -> Result<(), String> {
+        status(call_class_string_activity(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("importBackupZip"),
+        ))
+    }
+
+    /// Imported backup ZIP spec, returned once and cleared.
+    pub fn take_imported_backup_zip() -> Option<String> {
+        call_class_string_activity(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("takeImportedBackupZip"),
+        )
+        .ok()
+        .filter(|s| !s.is_empty())
     }
 
     pub fn safe_area() -> Insets {
@@ -896,13 +1317,54 @@ mod stub {
         Err("not Android".into())
     }
     pub fn decline_pin() {}
-    pub fn export_layout(_text: &str) {}
-    pub fn import_layout() {}
+    pub fn export_layout(_text: &str) -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn import_layout() -> Result<(), String> {
+        Err("not Android".into())
+    }
     pub fn take_imported_layout() -> Option<String> {
         None
     }
-    pub fn set_profile_quiet(_profile_id: i32, _quiet: bool) -> Result<(), String> {
+    pub fn set_profile_quiet(_profile_id: i32, _quiet: bool) -> Result<bool, String> {
         Err("not Android".into())
+    }
+    pub fn show_widget_editor(
+        _app_widget_id: i32,
+        _resize_mode: i32,
+        _min_width_dp: i32,
+        _min_height_dp: i32,
+        _max_width_dp: i32,
+        _max_height_dp: i32,
+    ) -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn hide_widget_editor() -> Result<(), String> {
+        Ok(())
+    }
+    pub fn widget_info(_app_widget_id: i32) -> Option<WidgetInfo> {
+        None
+    }
+    pub fn announce(_text: &str) -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn accessibility_enabled() -> bool {
+        false
+    }
+    pub fn config_info() -> DisplayConfig {
+        DisplayConfig::default()
+    }
+    pub fn list_profiles() -> Vec<ProfileInfo> {
+        Vec::new()
+    }
+    pub fn export_backup_zip(_spec: &str) -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn import_backup_zip() -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn take_imported_backup_zip() -> Option<String> {
+        None
     }
     pub fn badge_counts() -> Vec<(String, i32, u32)> {
         Vec::new()
@@ -928,3 +1390,75 @@ mod stub {
 
 #[cfg(not(target_os = "android"))]
 pub use stub::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiles_parse_with_and_without_private_column() {
+        let raw = "0\t0\t0\t0\t1\t0\n10\t11\t1\t1\t0\t0\n12\t13\t0\t0\t0\t1\n";
+        let profiles = parse_profiles(raw);
+        assert_eq!(profiles.len(), 3);
+        assert!(profiles[0].is_primary && !profiles[0].is_private);
+        assert!(profiles[1].is_managed && profiles[1].is_quiet);
+        assert!(profiles[2].is_private && !profiles[2].is_managed);
+        // Older bridge without the private column defaults to false.
+        let old = parse_profiles("0\t0\t0\t0\t1\n");
+        assert_eq!(old.len(), 1);
+        assert!(!old[0].is_private);
+        assert!(parse_profiles("").is_empty());
+    }
+
+    #[test]
+    fn config_info_parses_and_defaults() {
+        let cfg = parse_config_info("1.3\t33\t2\t420");
+        assert_eq!(cfg.font_scale, 1.3);
+        assert_eq!(cfg.night, 2);
+        assert_eq!(cfg.density_dpi, 420);
+        assert_eq!(parse_config_info("").font_scale, 1.0);
+        assert_eq!(parse_config_info("bogus").font_scale, 1.0);
+        assert_eq!(parse_config_info("-1").font_scale, 1.0);
+    }
+
+    #[test]
+    fn widget_info_parses() {
+        let info = parse_widget_info("a.a/a.a.W@0\t110\t40\t0\t0\t2\t1\t3\t").unwrap();
+        assert_eq!(info.resize_mode, 3);
+        assert_eq!(info.min_width_dp, 110);
+        assert!(parse_widget_info("").is_none());
+        assert!(parse_widget_info("onlykey").is_none());
+    }
+
+    #[test]
+    fn backup_zip_spec_round_trip() {
+        let entries = vec![
+            ("manifest.json".to_string(), b"{\"v\":1}".to_vec()),
+            ("layout.json".to_string(), vec![0u8, 1, 2, 250, 251]),
+        ];
+        let spec = encode_backup_zip_spec(&entries).unwrap();
+        assert_eq!(parse_backup_zip_spec(&spec).unwrap(), entries);
+    }
+
+    #[test]
+    fn backup_zip_spec_refuses_hostile_entries() {
+        for bad in [
+            "../evil\tQQ==\n",
+            "/abs\tQQ==\n",
+            "a//b\tQQ==\n",
+            "a\\b\tQQ==\n",
+            "ok.json\tnot!base64\n",
+            "ok.json\tQQ\n",
+            "dup.json\tQQ==\ndup.json\tQQ==\n",
+            "no-tab-line\n",
+            "",
+        ] {
+            assert!(parse_backup_zip_spec(bad).is_err(), "{bad:?}");
+        }
+        assert!(encode_backup_zip_spec(&[]).is_err());
+        assert!(encode_backup_zip_spec(&[("../x".into(), vec![1])]).is_err());
+        assert!(b64_decode_strict("QQ==").unwrap() == b"A");
+        assert!(b64_decode_strict("QQ=A").is_none());
+        assert!(b64_decode_strict("QQ==QQ==").is_none());
+    }
+}

@@ -1,11 +1,11 @@
 # rustyhome — backup / export format
 
-Status: describes the format as implemented in 0.2.0
-(`crates/rustyhome-core/src/persist.rs`, SAF flow in the shell).
-M2-PLAN WP9 originally sketched a versioned ZIP; what shipped is a
-single JSON file. Whether to move to ZIP is an open decision in
-[M3-PLAN.md](M3-PLAN.md) track C — until then, this document is the
-spec, and it must be updated in the same change as any format change.
+Status: describes the format as wired in the M3 integration
+increment (`crates/rustyhome-core/src/persist.rs`, ZIP spec codec in
+`crates/rustyhome-platform`, SAF flow in the shell and
+`WidgetBridge`). Device verification of the SAF flows is still
+pending (see [M3-PLAN.md](M3-PLAN.md)); the format rules below are
+enforced by core/platform tests.
 
 There is no cloud backup: `android:allowBackup="false"`, no
 device-to-device transfer by default (PLAN D5). A user-initiated
@@ -13,26 +13,54 @@ export file, chosen through the system file picker (Storage Access
 Framework), is the only backup story. The app has no `INTERNET`
 permission, so an export can only go where the user puts it.
 
-## Export file
+## Containers
+
+Two equivalent containers, both offered in Settings:
+
+- **Backup ZIP** (`rustyhome-backup.zip`): exactly two entries.
+  - `manifest.json` —
+    `{"format":"rustyhome-backup-zip","version":1,
+    "exported_at_unix":…,"entries":["manifest.json","layout.json"],
+    "excluded_items":N}`. Counts only: it never names excluded
+    profiles or packages.
+  - `layout.json` — the export envelope below.
+- **Backup JSON**: the export envelope as a single file. This is
+  also the import path for older exports.
+
+Import accepts either container, plus a bare layout object
+(`"format":"rustyhome-layout"`, e.g. a copy of the on-device layout
+file). Unknown ZIP entries, a foreign manifest, duplicate or
+unsafe entry names (zip-slip), and oversize archives are refused
+whole, before anything is applied. Caps (enforced in both the Java
+bridge and Rust): ≤64 entries, ≤4 MiB per entry, ≤8 MiB total
+uncompressed, ≤8 MiB picked file.
+
+## Export envelope
 
 One UTF-8 JSON document, canonical form (keys in writer order, no
 insignificant whitespace, trailing newline):
 
 ```json
-{"format":"rustyhome-export","version":2,
+{"format":"rustyhome-export","version":3,
  "manifest":{"app":"rustyhome","kind":"layout-export",
-             "exported_at_unix":1766000000},
- "layout":{ "...": "layout object, see below" }}
+             "exported_at_unix":1766000000,
+             "exclusions":["badge_data","diagnostic_data",
+                           "launch_history","log_data",
+                           "search_data","widget_host_ids"]},
+ "layout":{ "...": "layout object, see below" },
+ "aliases":[{"app":{ "...": "app reference" },
+             "aliases":["mail","inbox"]}]}
 ```
 
 - `format` must be exactly `rustyhome-export`; anything else is
   refused.
-- `version` is the layout format version (currently **2**; version 1
-  files still import). A higher version is refused, never guessed at.
-- `manifest.exported_at_unix` is informational only.
-- Import also accepts a bare layout object
-  (`"format":"rustyhome-layout"`) without the export envelope, e.g.
-  a copy of the on-device layout file.
+- Envelope `version` is currently **3**; version 1 and 2 files
+  (including 0.2.0 exports) still import. A higher version is
+  refused, never guessed at. Aliases only exist in v3; their
+  presence in an older envelope is refused.
+- Forbidden keys (`frequency`, badge counts, logs, diagnostics,
+  …) anywhere in the envelope/manifest/layout/settings refuse the
+  import: history data has no representation in a backup.
 
 ## Layout object
 
@@ -45,9 +73,9 @@ insignificant whitespace, trailing newline):
                                         "label":"…"}}]],
  "dock":[null,{"app":{…}}],
  "folders":[{"id":1,"name":"Tools","items":[{"package":"…",…}]}],
- "widgets":[{"app_widget_id":7,"provider_package":"…",
-             "provider_class":"…","profile":0,"page":0,"col":0,
-             "row":1,"span_cols":4,"span_rows":2}],
+ "widgets":[{"provider_package":"…","provider_class":"…",
+             "profile":0,"page":0,"col":0,"row":1,
+             "span_cols":4,"span_rows":2}],
  "next_folder_id":2,
  "settings":{"drawer_sort":"alphabetical","show_home_labels":true,
              "show_drawer_labels":true,"icon_shape":"circle",
@@ -59,63 +87,96 @@ insignificant whitespace, trailing newline):
 
 Identity is component + profile: an app reference is
 `{"package","class","profile"}` (profile `0` = primary user; other
-values are work/clone profile ids as enumerated on that device —
-profile ids are not guaranteed stable across devices).
+values are work/clone/private profile ids as enumerated on that
+device — profile ids are not guaranteed stable across devices).
 
 Version rules:
 
-- v1 files (no widgets, no shortcut placements, no M2 settings)
-  decode with the new fields defaulted; encoding always writes v2.
-  v2 fields found in a v1 file are kept, not silently dropped.
+- Layout v1 files (no widgets, no shortcut placements, no M2
+  settings) decode with the new fields defaulted; encoding always
+  writes layout v2 inside envelope v3.
 - Unknown fields are ignored within a version
   (forward-compatible); unknown placement kinds are dropped, not
   fatal.
 - Input is size-capped (4 MiB) before allocation, with caps on
-  pages/folders/items/widgets/icon overrides, and the decoded layout
-  must pass validation (no overlapping widgets, no duplicate widget
-  ids, no cells under widgets). A file that fails any check is
-  refused whole: import is all-or-nothing, and a failed import
-  leaves the current layout untouched.
+  pages/folders/items/widgets/icon overrides/aliases, and the
+  decoded layout must pass validation (no overlapping widgets, no
+  cells under widgets). A file that fails any check is refused
+  whole: import is all-or-nothing, and a failed import leaves the
+  current layout untouched.
 
 ## What is and is not in an export
 
 Included: grid, pages, dock, folders, shortcut placements, widget
-placements (see caveat below), settings, icon-pack choice, and
-per-icon overrides.
+specs (provider + profile + page + cell + span), settings,
+icon-pack choice, per-icon overrides, and user search aliases.
+Work and clone profile placements travel — their layout is
+legitimate backup content.
+
+**Private Space is excluded by default.** Profiles positively
+identified as Private Space (API 35+ `LauncherUserInfo` user type;
+Private Space is itself an API 35+ feature) have their placements,
+folder items, widgets, aliases and icon overrides filtered out of
+the export, and the export summary reports how many items were
+excluded. Settings has an explicit opt-in switch ("Include Private
+Space in export", default off, resets each app start) with a
+plain-language warning that package names will be in the file.
+Profiles whose type cannot be determined are not excluded —
+exclusion must not silently drop a work/clone profile the system
+merely failed to classify.
 
 Never included, by design:
 
+- Launch-frequency counts (opt-in, on-device only; turning the
+  opt-in off deletes the local file).
 - Badge counts (in-memory only; they do not exist on disk).
-- Search or launch/frequency history, logs, diagnostics.
+- Search history, logs, diagnostics.
 - Notification content (never read in the first place).
 - Icon/label caches (rebuilt on the target device).
+- Widget host ids (`app_widget_id`): they belong to one install on
+  one device and never travel. Legacy v1/v2 exports that contain
+  them have them stripped into widget specs on import.
 
-Known caveats, honestly:
+## Import behaviour
 
-- **Widgets do not restore.** Widget ids are not portable across
-  devices or installs, so import drops imported widget placements
-  and tells the user how many need re-adding; the previously placed
-  widgets are deleted. The exported file currently still contains
-  the source device's `app_widget_id` values — they are ignored on
-  import, and removing them from the export is M3 track C work.
-  Rebind prompts on import (M2-PLAN WP9) are not implemented yet.
-- **No undo yet.** Import replaces the layout after validation;
-  there is no pre-import snapshot/undo (M3 track C). Export before
-  importing if the current layout matters.
-- **Private Space:** there is no opt-in inclusion yet, and no
-  exclusion filter either — whatever placements exist in the layout
-  are exported. Do not export a layout containing Private Space
-  placements to a place you would not want their package names
-  known. The explicit opt-in with a warning (M2-PLAN WP9) is M3
-  track C work.
-- Apps that do not exist on the target device are pruned on import;
-  there is no missing-app report yet.
+1. The file is validated end-to-end first (`prepare_import`); on
+   any error nothing changes.
+2. An **undo snapshot** of the pre-import state (layout including
+   widget host ids, settings, aliases) is written atomically to
+   app-private storage (`import-undo.json`) before anything is
+   replaced. If it cannot be written, the import aborts. Settings
+   offers "Undo last import" and "Dismiss import undo" until
+   dismissed; the snapshot is local-only and never exported.
+   Pre-import widget host ids stay bound (views un-synced) while
+   undo is available so undo restores live widgets; they are
+   deleted when undo is dismissed or superseded by a new import.
+3. Layout, settings and aliases are replaced; the result is saved
+   and pruned with the usual discipline (apps missing from a
+   present profile are removed; placements in profiles absent from
+   this device are kept).
+4. A **missing-app report** is shown in Settings (and summarized
+   in the status toast): apps not installed here, split from apps
+   whose profile is not on this device.
+5. Widgets arrive as specs in a **rebind queue**: rustyhome prompts
+   per widget (Restore / Skip / Skip all / Later), placeholders
+   mark their exported rects on the home screen, and Settings can
+   reopen the prompt. Restoring re-runs the system bind/configure
+   flow and places the widget at its exported rect when it fits,
+   else the first free rect on that page, else a new page. A spec
+   whose profile is not on this device is reported and dropped.
+   The queue is in-memory: restarting the app before restoring
+   drops the queue (the undo snapshot still persists).
 
 ## On-device storage (for reference)
 
-The same layout object is stored in app-private storage as
-`rustyhome-layout`, written atomically (tmp file + fsync + rename +
-directory fsync) with the previous file kept as a `.bak` fallback
-that load falls back to. This file is not a backup: it is excluded
-from cloud backup and device transfer, and uninstalling removes it.
-Export is the backup.
+App-private files, all excluded from cloud backup and device
+transfer; uninstalling removes them. Export is the backup.
+
+- `layout.json` — the layout object (with widget host ids), written
+  atomically (tmp + fsync + rename + directory fsync) with the
+  previous file kept as `layout.json.bak` for load fallback.
+- `aliases.json` — live copy of the search aliases.
+- `frequency.json` — opt-in launch counts; absent while the
+  opt-in is off.
+- `import-undo.json` — pre-import undo snapshot, until dismissed.
+- `gestures.txt` — gesture configuration (not yet part of export).

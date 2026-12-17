@@ -10,6 +10,14 @@
 //! overrides, pin shortcut/widget confirmation, and SAF backup
 //! export/import. Android access only via rustyhome-platform.
 //! See docs/M1-PLAN.md and docs/M2-PLAN.md.
+//!
+//! M3 integration wiring: native widget move/resize editor,
+//! accessibility announcements + system font scale, search extras
+//! (user aliases, opt-in frequency ranking, shortcut/folder hits),
+//! and backup completion (ZIP container, Private Space exclusion
+//! with opt-in, import undo snapshot, widget rebind queue/prompts,
+//! missing-app report). See docs/M3-PLAN.md and
+//! docs/BACKUP-FORMAT.md.
 
 use gpui::{
     div, img, point, prelude::*, px, rgb, rgba, AccessibleAction, App, Context, Div, ElementId,
@@ -21,10 +29,14 @@ use rustyhome_core::model::{
     AppId, DrawerSort, FolderId, GridSpec, IconShape, Layout, Loc, Placement, ProfileId, Settings,
     ShortcutPlacement, WidgetPlacement,
 };
-use rustyhome_core::search::SearchIndex;
+use rustyhome_core::persist::atomic_write;
+use rustyhome_core::search::{
+    AliasStore, FolderSearchEntry, FrequencyStore, SearchIndex, SearchTarget, ShortcutSearchEntry,
+};
+use rustyhome_core::{ExportOptions, ExportedWidget, ImportUndoSnapshot};
 use rustyhome_platform as platform;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,8 +73,8 @@ enum Source {
 #[derive(Clone)]
 enum PressKind {
     App(AppId, Source),
-    Folder(FolderId, Loc),
-    Shortcut(ShortcutPlacement, Loc),
+    Folder(FolderId, Source),
+    Shortcut(ShortcutPlacement, Source),
 }
 
 /// An action a configurable home-screen gesture can trigger. Only
@@ -233,6 +245,210 @@ fn drawer_window(
     }
 }
 
+/// Clamp the system font scale before applying it as GPUI rem size.
+/// The full Android range (up to ~2.0) would break fixed-height
+/// cells/menus, so this is a deliberate partial G12: text scales,
+/// layout geometry does not. Non-finite/non-positive means 1.0.
+fn clamped_font_scale(font_scale: f32) -> f32 {
+    if font_scale.is_finite() && font_scale > 0.0 {
+        font_scale.clamp(0.85, 1.5)
+    } else {
+        1.0
+    }
+}
+
+/// Snap a native widget-editor rect (dp, as synced to the overlay:
+/// `x = 16 + col*cell_w + 4`, `w = span_cols*cell_w - 8`) to grid
+/// cells. Returns `(col, row, span_cols, span_rows)`, always inside
+/// the grid; overlap with placements/other widgets is the caller's
+/// validation (layout clone + `validate`).
+fn snap_widget_rect(
+    grid: GridSpec,
+    cell_w: f32,
+    cell_h: f32,
+    grid_top: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> (u8, u8, u8, u8) {
+    let col = (((x - 20.0) / cell_w.max(1.0)).round() as i32)
+        .clamp(0, grid.cols.saturating_sub(1) as i32) as u8;
+    let row = (((y - grid_top - 4.0) / cell_h.max(1.0)).round() as i32)
+        .clamp(0, grid.rows.saturating_sub(1) as i32) as u8;
+    let span_cols =
+        (((w + 8.0) / cell_w.max(1.0)).round() as i32).clamp(1, (grid.cols - col) as i32) as u8;
+    let span_rows =
+        (((h + 8.0) / cell_h.max(1.0)).round() as i32).clamp(1, (grid.rows - row) as i32) as u8;
+    (col, row, span_cols, span_rows)
+}
+
+/// Parse the alias editor's comma-separated text into alias strings
+/// (validation/cleaning happens in `AliasStore::set_aliases`).
+fn parse_alias_text(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .collect()
+}
+
+/// ZIP backup entries: a small manifest plus the v3 export envelope
+/// as `layout.json` (layout + settings + aliases + widget specs).
+/// The manifest carries counts only — never profile ids or package
+/// names of excluded items.
+fn backup_zip_entries(
+    bundle_text: &str,
+    exported_at_unix: i64,
+    excluded_items: usize,
+) -> Vec<(String, Vec<u8>)> {
+    let manifest = format!(
+        "{{\"format\":\"rustyhome-backup-zip\",\"version\":1,\"exported_at_unix\":{exported_at_unix},\"entries\":[\"manifest.json\",\"layout.json\"],\"excluded_items\":{excluded_items}}}\n"
+    );
+    vec![
+        ("manifest.json".to_string(), manifest.into_bytes()),
+        ("layout.json".to_string(), bundle_text.as_bytes().to_vec()),
+    ]
+}
+
+/// Extract the export-envelope text from validated ZIP entries.
+/// Only the two known entries are accepted; a present manifest must
+/// be ours, version 1. Anything else refuses the whole import.
+fn layout_text_from_backup_entries(entries: &[(String, Vec<u8>)]) -> Result<String, String> {
+    let mut layout: Option<String> = None;
+    for (name, content) in entries {
+        if !rustyhome_core::is_safe_bundle_entry_name(name) {
+            return Err(format!("unsafe backup entry {name:?}"));
+        }
+        match name.as_str() {
+            "manifest.json" => {
+                let text = std::str::from_utf8(content)
+                    .map_err(|_| "backup manifest is not UTF-8".to_string())?;
+                if !text.contains("\"format\":\"rustyhome-backup-zip\"")
+                    || !text.contains("\"version\":1")
+                {
+                    return Err("unrecognized backup manifest".into());
+                }
+            }
+            "layout.json" => {
+                layout = Some(
+                    String::from_utf8(content.clone())
+                        .map_err(|_| "backup layout is not UTF-8".to_string())?,
+                );
+            }
+            other => return Err(format!("unknown backup entry {other:?}")),
+        }
+    }
+    layout.ok_or_else(|| "backup has no layout.json".to_string())
+}
+
+/// Every app a layout references (placements, dock, folder items,
+/// shortcut owners).
+fn referenced_apps(layout: &Layout) -> BTreeSet<AppId> {
+    let mut apps = BTreeSet::new();
+    let mut collect = |placement: &Placement| match placement {
+        Placement::App(app) => {
+            apps.insert(app.clone());
+        }
+        Placement::Shortcut(sc) => {
+            apps.insert(sc.app.clone());
+        }
+        Placement::Folder(_) => {}
+    };
+    for page in &layout.pages {
+        for placement in page.cells.values() {
+            collect(placement);
+        }
+    }
+    for placement in layout.dock.iter().flatten() {
+        collect(placement);
+    }
+    for folder in layout.folders.values() {
+        apps.extend(folder.items.iter().cloned());
+    }
+    apps
+}
+
+/// Human-readable missing-app report for an import: referenced apps
+/// that enumeration does not know, split into "profile not on this
+/// device" (placements are kept, per prune discipline) and plain
+/// missing apps (placements are pruned). Returns `(report, missing)`;
+/// report is empty when nothing is missing.
+fn missing_apps_report(
+    layout: &Layout,
+    installed: &HashSet<AppId>,
+    present_profiles: &HashSet<ProfileId>,
+) -> (String, usize) {
+    let missing: Vec<AppId> = referenced_apps(layout)
+        .into_iter()
+        .filter(|app| !installed.contains(app))
+        .collect();
+    if missing.is_empty() {
+        return (String::new(), 0);
+    }
+    let describe = |app: &AppId| {
+        if app.profile == ProfileId::PERSONAL {
+            app.package.clone()
+        } else {
+            format!("{} (profile {})", app.package, app.profile.0)
+        }
+    };
+    let mut lines = Vec::new();
+    let absent_profile: Vec<&AppId> = missing
+        .iter()
+        .filter(|app| !present_profiles.contains(&app.profile))
+        .collect();
+    let plain: Vec<&AppId> = missing
+        .iter()
+        .filter(|app| present_profiles.contains(&app.profile))
+        .collect();
+    let summarize = |apps: &[&AppId]| -> String {
+        let shown: Vec<String> = apps.iter().take(12).map(|a| describe(a)).collect();
+        let extra = apps.len().saturating_sub(shown.len());
+        if extra > 0 {
+            format!("{} and {extra} more", shown.join(", "))
+        } else {
+            shown.join(", ")
+        }
+    };
+    if !plain.is_empty() {
+        lines.push(format!(
+            "{} app(s) not installed here, removed from layout: {}",
+            plain.len(),
+            summarize(&plain)
+        ));
+    }
+    if !absent_profile.is_empty() {
+        lines.push(format!(
+            "{} app(s) in profiles not on this device, kept in layout: {}",
+            absent_profile.len(),
+            summarize(&absent_profile)
+        ));
+    }
+    (lines.join("\n"), missing.len())
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Live native widget-editor session: the placement as it was when
+/// editing started, plus the snapped preview rect
+/// `(col, row, span_cols, span_rows)` from the latest drag event.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WidgetEditorEvent {
+    Move,
+    Done,
+    Cancel,
+}
+
+struct WidgetEditorState {
+    id: i32,
+    preview: Option<(u8, u8, u8, u8)>,
+}
+
 struct Press {
     id: u64,
     kind: PressKind,
@@ -322,6 +538,31 @@ pub struct Home {
     icon_packs: Vec<platform::IconPack>,
     override_app: Option<AppId>,
     override_drawables: Vec<String>,
+    // M3 state.
+    aliases: AliasStore,
+    aliases_path: Option<PathBuf>,
+    frequency: FrequencyStore,
+    frequency_path: Option<PathBuf>,
+    alias_edit: Option<AppId>,
+    alias_text: String,
+    profiles: Vec<platform::ProfileInfo>,
+    font_scale: f32,
+    night_mode: i32,
+    accessibility_enabled: bool,
+    include_private_in_export: bool,
+    undo_path: Option<PathBuf>,
+    undo_available: bool,
+    undo_widget_ids: Vec<i32>,
+    import_report: Option<String>,
+    pending_rebind: Vec<ExportedWidget>,
+    rebind_in_flight: Option<ExportedWidget>,
+    rebind_prompt_open: bool,
+    widget_editor: Option<WidgetEditorState>,
+    shortcut_cache: HashMap<AppId, Vec<platform::Shortcut>>,
+    last_export_summary: Option<String>,
+    announced_query: String,
+    profile_change_pending: bool,
+    query_changed_at: Option<Instant>,
     drawer_scroll: ScrollHandle,
     drawer_window_row: usize,
     settings_scroll: ScrollHandle,
@@ -456,6 +697,67 @@ impl Home {
             .and_then(|path| std::fs::read_to_string(path).ok())
             .map(|text| GestureConfig::decode(&text))
             .unwrap_or_default();
+        // M3 local files, next to the layout: aliases (live copy;
+        // also carried by export), opt-in frequency counts (absent
+        // file = opted out; a corrupt file is deleted and ranking
+        // stays off rather than guessing), import undo snapshot.
+        let aliases_path = files_dir.as_ref().map(|d| d.join("aliases.json"));
+        let aliases = aliases_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| match rustyhome_core::decode_aliases(&text) {
+                Ok(store) => Some(store),
+                Err(e) => {
+                    log::error!("rustyhome: aliases file unreadable ({e}); starting empty");
+                    None
+                }
+            })
+            .unwrap_or_default();
+        let frequency_path = files_dir.as_ref().map(|d| d.join("frequency.json"));
+        let frequency = match frequency_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+        {
+            Some(text) => match rustyhome_core::decode_frequency(&text) {
+                Ok(store) => store,
+                Err(e) => {
+                    log::error!(
+                        "rustyhome: frequency file unreadable ({e}); deleting, ranking off"
+                    );
+                    if let Some(path) = &frequency_path {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    FrequencyStore::new()
+                }
+            },
+            None => FrequencyStore::new(),
+        };
+        let undo_path = files_dir.as_ref().map(|d| d.join("import-undo.json"));
+        let (undo_available, undo_widget_ids) = match undo_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+        {
+            Some(text) => match ImportUndoSnapshot::decode(&text) {
+                Ok(snapshot) => (
+                    true,
+                    snapshot
+                        .layout()
+                        .widgets
+                        .iter()
+                        .map(|w| w.app_widget_id)
+                        .collect(),
+                ),
+                Err(e) => {
+                    log::error!("rustyhome: undo snapshot unreadable ({e}); deleting");
+                    if let Some(path) = &undo_path {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    (false, Vec::new())
+                }
+            },
+            None => (false, Vec::new()),
+        };
+        let config = platform::config_info();
 
         let mut home = Home {
             screen: Screen::Home,
@@ -510,6 +812,30 @@ impl Home {
             icon_packs: Vec::new(),
             override_app: None,
             override_drawables: Vec::new(),
+            aliases,
+            aliases_path,
+            frequency,
+            frequency_path,
+            alias_edit: None,
+            alias_text: String::new(),
+            profiles: platform::list_profiles(),
+            font_scale: config.font_scale,
+            night_mode: config.night,
+            accessibility_enabled: platform::accessibility_enabled(),
+            include_private_in_export: false,
+            undo_path,
+            undo_available,
+            undo_widget_ids,
+            import_report: None,
+            pending_rebind: Vec::new(),
+            rebind_in_flight: None,
+            rebind_prompt_open: false,
+            widget_editor: None,
+            shortcut_cache: HashMap::new(),
+            last_export_summary: None,
+            announced_query: String::new(),
+            profile_change_pending: false,
+            query_changed_at: None,
             drawer_scroll: ScrollHandle::new(),
             drawer_window_row: usize::MAX,
             settings_scroll: ScrollHandle::new(),
@@ -561,6 +887,72 @@ impl Home {
     fn set_status(&mut self, msg: impl Into<String>) {
         self.status = msg.into();
         self.status_at = Instant::now();
+        // Audit G4: the toast has no GPUI live region, so speak it
+        // through the accessibility bridge. Best-effort no-op when
+        // no accessibility service is running.
+        if !self.status.is_empty() {
+            let _ = platform::announce(&self.status);
+        }
+    }
+
+    fn save_aliases(&mut self) {
+        if let Some(path) = &self.aliases_path {
+            let text = rustyhome_core::encode_aliases(&self.aliases);
+            if let Err(e) = atomic_write(path, text.as_bytes()) {
+                log::error!("rustyhome: save aliases failed: {e}");
+                self.set_status("Could not save search aliases");
+            }
+        }
+    }
+
+    /// Persist frequency counts, or delete the file while the
+    /// opt-in is off — "off" must mean no launch history on disk.
+    fn save_frequency(&mut self) {
+        let Some(path) = &self.frequency_path else {
+            return;
+        };
+        match rustyhome_core::encode_frequency(&self.frequency) {
+            Some(text) => {
+                if let Err(e) = atomic_write(path, text.as_bytes()) {
+                    log::error!("rustyhome: save frequency failed: {e}");
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Record a launch for opt-in frequency ranking. No-op (and no
+    /// file write) while the opt-in is off.
+    fn record_launch(&mut self, app: &AppId) {
+        if self.frequency.record_launch(app) {
+            self.save_frequency();
+        }
+    }
+
+    fn refresh_profiles(&mut self) {
+        let profiles = platform::list_profiles();
+        if !profiles.is_empty() {
+            self.profiles = profiles;
+        }
+    }
+
+    /// Profiles positively identified as Private Space (API 35+).
+    fn private_profiles(&self) -> Vec<ProfileId> {
+        self.profiles
+            .iter()
+            .filter(|p| p.is_private)
+            .map(|p| ProfileId(p.profile_id))
+            .collect()
+    }
+
+    fn profile_label(&self, profile: ProfileId) -> String {
+        match self.profiles.iter().find(|p| p.profile_id == profile.0) {
+            Some(p) if p.is_private => "Private Space".to_string(),
+            Some(p) if p.is_managed => "Work profile".to_string(),
+            _ => format!("Profile {}", profile.0),
+        }
     }
 
     fn save(&mut self) {
@@ -617,39 +1009,73 @@ impl Home {
         }
     }
 
-    /// Managed (work) profiles present in the current enumeration,
-    /// as (profile, paused). A profile counts as paused when every
-    /// enumerated app in it is quiet; enumeration may omit a paused
-    /// profile entirely, in which case there is nothing to show —
-    /// the resume path then is the system work-profile toggle.
-    fn managed_profiles(&self) -> Vec<(ProfileId, bool)> {
-        let mut profiles: Vec<(ProfileId, bool)> = Vec::new();
+    /// Non-primary profiles (work, Private Space, clone) as
+    /// `(profile, paused, label)`, from `listProfiles` so a paused
+    /// profile with no enumerated apps still gets a resume row.
+    /// Falls back to the app enumeration when the profile list is
+    /// unavailable (host build / older bridge).
+    fn managed_profiles(&self) -> Vec<(ProfileId, bool, String)> {
+        if !self.profiles.is_empty() {
+            let mut profiles: Vec<(ProfileId, bool, String)> = self
+                .profiles
+                .iter()
+                .filter(|p| !p.is_primary)
+                .map(|p| {
+                    (
+                        ProfileId(p.profile_id),
+                        p.is_quiet,
+                        self.profile_label(ProfileId(p.profile_id)),
+                    )
+                })
+                .collect();
+            profiles.sort_by_key(|(id, _, _)| id.0);
+            // Disambiguate duplicate labels (two work profiles).
+            let mut seen: HashMap<String, usize> = HashMap::new();
+            for (_, _, label) in &mut profiles {
+                *seen.entry(label.clone()).or_default() += 1;
+            }
+            for (id, _, label) in &mut profiles {
+                if seen.get(label).copied().unwrap_or(0) > 1 {
+                    *label = format!("{label} {}", id.0);
+                }
+            }
+            return profiles;
+        }
+        let mut profiles: Vec<(ProfileId, bool, String)> = Vec::new();
         for (app, info) in &self.apps {
             if !info.managed {
                 continue;
             }
-            match profiles.iter_mut().find(|(id, _)| *id == app.profile) {
-                Some((_, paused)) => *paused = *paused && info.quiet,
-                None => profiles.push((app.profile, info.quiet)),
+            match profiles.iter_mut().find(|(id, _, _)| *id == app.profile) {
+                Some((_, paused, _)) => *paused = *paused && info.quiet,
+                None => profiles.push((app.profile, info.quiet, "Work profile".to_string())),
             }
         }
-        profiles.sort_by_key(|(id, _)| id.0);
+        profiles.sort_by_key(|(id, _, _)| id.0);
         profiles
     }
 
     fn toggle_profile_paused(&mut self, profile: ProfileId, paused: bool) {
+        let label = self.profile_label(profile);
         match platform::set_profile_quiet(profile.0, !paused) {
-            Ok(()) => {
+            Ok(pending) => {
+                self.profile_change_pending = pending;
+                self.refresh_profiles();
                 self.reload_apps();
                 self.prune_layout();
                 self.pin_home_icons();
-                self.set_status(if paused {
-                    "Work profile resumed"
+                self.set_status(if pending {
+                    format!(
+                        "{label} {} needs system confirmation",
+                        if paused { "resume" } else { "pause" }
+                    )
+                } else if paused {
+                    format!("{label} resumed")
                 } else {
-                    "Work profile paused"
+                    format!("{label} paused")
                 });
             }
-            Err(e) => self.set_status(format!("Work profile toggle failed: {e}")),
+            Err(e) => self.set_status(format!("{label} toggle failed: {e}")),
         }
     }
 
@@ -680,6 +1106,7 @@ impl Home {
     }
 
     fn reload_apps(&mut self) {
+        self.refresh_profiles();
         match platform::load_apps() {
             Ok(entries) => {
                 let mut apps = HashMap::new();
@@ -728,14 +1155,69 @@ impl Home {
     }
 
     fn rebuild_index(&mut self) {
-        let entries: Vec<rustyhome_core::model::AppEntry> = self
+        let mut entries: Vec<rustyhome_core::model::AppEntry> = self
             .apps
             .iter()
             .map(|(app, info)| {
                 rustyhome_core::model::AppEntry::new(app.clone(), info.label.clone())
             })
             .collect();
-        self.index = SearchIndex::build(&entries, self.settings.drawer_sort);
+        self.aliases.apply_to_entries(&mut entries);
+        // Searchable shortcuts: pinned placements (labels known
+        // locally) plus shortcuts already fetched for app menus.
+        // Enumerating every app's shortcuts on each reload would be
+        // one JNI round-trip per app, so unpinned shortcuts enter
+        // search once their app menu has been opened; the core
+        // index drops shortcuts whose app was not enumerated, so a
+        // locked profile cannot leak back in.
+        let mut shortcuts: Vec<ShortcutSearchEntry> = Vec::new();
+        for page in &self.layout.pages {
+            for placement in page.cells.values() {
+                if let Placement::Shortcut(sc) = placement {
+                    if let Ok(entry) = ShortcutSearchEntry::new(
+                        sc.app.clone(),
+                        sc.shortcut_id.clone(),
+                        sc.label.clone(),
+                    ) {
+                        shortcuts.push(entry);
+                    }
+                }
+            }
+        }
+        for placement in self.layout.dock.iter().flatten() {
+            if let Placement::Shortcut(sc) = placement {
+                if let Ok(entry) = ShortcutSearchEntry::new(
+                    sc.app.clone(),
+                    sc.shortcut_id.clone(),
+                    sc.label.clone(),
+                ) {
+                    shortcuts.push(entry);
+                }
+            }
+        }
+        for (app, app_shortcuts) in &self.shortcut_cache {
+            for shortcut in app_shortcuts {
+                if let Ok(entry) = ShortcutSearchEntry::new(
+                    app.clone(),
+                    shortcut.id.clone(),
+                    shortcut.label.clone(),
+                ) {
+                    shortcuts.push(entry);
+                }
+            }
+        }
+        let folders: Vec<FolderSearchEntry> = self
+            .layout
+            .folders
+            .values()
+            .map(FolderSearchEntry::from_folder)
+            .collect();
+        self.index = SearchIndex::build_with_extras(
+            &entries,
+            &shortcuts,
+            &folders,
+            self.settings.drawer_sort,
+        );
     }
 
     /// Remove placements for apps confirmed gone. Apps in profiles
@@ -820,13 +1302,24 @@ impl Home {
     }
 
     fn label_of(&self, app: &AppId) -> String {
-        match self.apps.get(app) {
-            Some(info) if info.managed && info.quiet => {
-                format!("{} · work · paused", info.label)
-            }
-            Some(info) if info.managed => format!("{} · work", info.label),
-            Some(info) => info.label.clone(),
-            None => app.package.clone(),
+        let Some(info) = self.apps.get(app) else {
+            return app.package.clone();
+        };
+        let kind = if self
+            .profiles
+            .iter()
+            .any(|p| p.profile_id == app.profile.0 && p.is_private)
+        {
+            Some("private")
+        } else if info.managed {
+            Some("work")
+        } else {
+            None
+        };
+        match (kind, info.quiet) {
+            (Some(kind), true) => format!("{} · {kind} · paused", info.label),
+            (Some(kind), false) => format!("{} · {kind}", info.label),
+            (None, _) => info.label.clone(),
         }
     }
 
@@ -841,13 +1334,14 @@ impl Home {
             return;
         };
         if info.quiet {
-            self.set_status(format!("{} is paused (work profile off)", info.label));
+            self.set_status(format!("{} is paused (profile off)", info.label));
             return;
         }
         let key = info.key.clone();
         let label = info.label.clone();
         match platform::launch_app(&key) {
             Ok(()) => {
+                self.record_launch(app);
                 self.last_launch = Some((app.clone(), Instant::now()));
                 self.menu = None;
                 self.open_folder = None;
@@ -868,6 +1362,20 @@ impl Home {
                     .get(app)
                     .map(|info| platform::shortcuts(&info.key))
                     .unwrap_or_default();
+                if !shortcuts.is_empty() {
+                    // Feed unified search (see rebuild_index).
+                    self.shortcut_cache.insert(
+                        app.clone(),
+                        shortcuts
+                            .iter()
+                            .map(|sc| platform::Shortcut {
+                                id: sc.id.clone(),
+                                label: sc.label.clone(),
+                            })
+                            .collect(),
+                    );
+                    self.rebuild_index();
+                }
                 self.menu = Some(Menu {
                     title: self.label_of(app),
                     app: Some(app.clone()),
@@ -877,7 +1385,7 @@ impl Home {
                     shortcuts,
                 });
             }
-            PressKind::Folder(id, loc) => {
+            PressKind::Folder(id, source) => {
                 let title = self
                     .layout
                     .folders
@@ -889,17 +1397,17 @@ impl Home {
                     app: None,
                     folder: Some(*id),
                     shortcut: None,
-                    source: Source::Home(*loc),
+                    source: *source,
                     shortcuts: Vec::new(),
                 });
             }
-            PressKind::Shortcut(sc, loc) => {
+            PressKind::Shortcut(sc, source) => {
                 self.menu = Some(Menu {
                     title: sc.label.clone(),
                     app: None,
                     folder: None,
                     shortcut: Some(sc.clone()),
-                    source: Source::Home(*loc),
+                    source: *source,
                     shortcuts: Vec::new(),
                 });
             }
@@ -1052,6 +1560,7 @@ impl Home {
         }
         self.pin_home_icons();
         self.save();
+        self.rebuild_index();
         platform::set_wallpaper_offset(self.wallpaper_x());
     }
 
@@ -1066,12 +1575,65 @@ impl Home {
 
     fn set_page(&mut self, page: usize) {
         if page < self.layout.pages.len() && page != self.page {
+            self.close_widget_editor();
             self.page = page;
             platform::set_wallpaper_offset(self.wallpaper_x());
+            // Audit G4: page changes are otherwise silent.
+            let _ =
+                platform::announce(&format!("Page {} of {}", page + 1, self.layout.pages.len()));
         }
     }
 
     // ---- input ----
+    /// Activate one unified search hit (tap or Enter).
+    fn activate_search_target(&mut self, target: &SearchTarget) {
+        match target {
+            SearchTarget::App(app) => self.launch(app),
+            SearchTarget::Shortcut {
+                app,
+                shortcut_id,
+                label,
+            } => {
+                let placement = ShortcutPlacement {
+                    app: app.clone(),
+                    shortcut_id: shortcut_id.clone(),
+                    label: label.clone(),
+                };
+                self.launch_shortcut_placement(&placement);
+            }
+            SearchTarget::Folder { id, .. } => {
+                self.open_folder = Some(*id);
+                self.query.clear();
+                self.search_focused = false;
+                platform::hide_keyboard();
+            }
+        }
+    }
+
+    /// Save the alias editor's text for its app. Keeps the editor
+    /// open on a validation error so the text is not lost.
+    fn save_alias_edit(&mut self) {
+        let Some(app) = self.alias_edit.clone() else {
+            return;
+        };
+        let aliases = parse_alias_text(&self.alias_text);
+        match self.aliases.set_aliases(app, &aliases) {
+            Ok(()) => {
+                self.alias_edit = None;
+                self.alias_text.clear();
+                self.save_aliases();
+                self.rebuild_index();
+                platform::hide_keyboard();
+                self.set_status(if aliases.is_empty() {
+                    "Search aliases cleared"
+                } else {
+                    "Search aliases saved"
+                });
+            }
+            Err(e) => self.set_status(format!("Alias not saved: {e}")),
+        }
+    }
+
     fn drain_text(&mut self) -> bool {
         let texts: Vec<String> = PENDING_TEXT.with(|p| p.borrow_mut().drain(..).collect());
         if texts.is_empty() {
@@ -1081,19 +1643,24 @@ impl Home {
         for text in texts {
             match text.as_str() {
                 "\x08" => {
-                    if self.rename_folder.is_some() {
+                    if self.alias_edit.is_some() {
+                        self.alias_text.pop();
+                    } else if self.rename_folder.is_some() {
                         self.rename_text.pop();
                     } else {
                         self.query.pop();
                     }
                 }
                 "\x1b" => {
+                    self.alias_edit = None;
                     self.rename_folder = None;
                     self.search_focused = false;
                     platform::hide_keyboard();
                 }
                 "\n" | "\r" => {
-                    if let Some(id) = self.rename_folder.take() {
+                    if self.alias_edit.is_some() {
+                        self.save_alias_edit();
+                    } else if let Some(id) = self.rename_folder.take() {
                         let name = self.rename_text.trim().to_string();
                         if !name.is_empty() {
                             match self.layout.folder_rename(id, &name) {
@@ -1103,16 +1670,24 @@ impl Home {
                         }
                         platform::hide_keyboard();
                     } else {
-                        // Enter launches the top search hit.
-                        let hits = self.index.query(&self.query, 1);
+                        // Enter activates the top unified search hit.
+                        let hits = self.index.query_all_with_frequency(
+                            &self.query,
+                            Some(&self.frequency),
+                            1,
+                        );
                         if let Some(hit) = hits.first() {
-                            let app = hit.app.clone();
-                            self.launch(&app);
+                            let target = hit.target.clone();
+                            self.activate_search_target(&target);
                         }
                     }
                 }
                 other if !other.starts_with('\x1b') => {
-                    if self.rename_folder.is_some() {
+                    if self.alias_edit.is_some() {
+                        if self.alias_text.chars().count() < 512 {
+                            self.alias_text.push_str(other);
+                        }
+                    } else if self.rename_folder.is_some() {
                         self.rename_text.push_str(other);
                     } else {
                         self.query.push_str(other);
@@ -1125,12 +1700,37 @@ impl Home {
             // New result set starts at the top of the window.
             self.drawer_scroll.set_offset(point(px(0.0), px(0.0)));
             self.drawer_window_row = usize::MAX;
+            self.query_changed_at = Some(Instant::now());
+            if self.query.is_empty() {
+                self.announced_query.clear();
+            }
         }
         true
     }
 
     fn poll_platform(&mut self) -> bool {
         let mut changed = self.drain_text();
+        // Audit G5: announce the search result count, debounced so
+        // TalkBack is not spammed per keystroke.
+        if self.screen == Screen::Drawer
+            && !self.query.is_empty()
+            && self.query != self.announced_query
+            && self
+                .query_changed_at
+                .map(|at| at.elapsed() > Duration::from_millis(600))
+                .unwrap_or(false)
+        {
+            self.announced_query = self.query.clone();
+            let count = self
+                .index
+                .query_all_with_frequency(&self.query, Some(&self.frequency), 0)
+                .len();
+            let _ = platform::announce(&if count == 0 {
+                format!("No results for {}", self.query)
+            } else {
+                format!("{count} results")
+            });
+        }
         // Drawer windowing safety net: `on_scroll` normally drives
         // window updates, but if a platform scroll path ever moves
         // the offset without a ScrollEvent, re-window within one
@@ -1166,6 +1766,64 @@ impl Home {
                     self.insets = platform::safe_area();
                     self.badge_access = platform::notification_access_enabled();
                     self.refresh_badges();
+                    // Font scale changes recreate the activity, but
+                    // re-read config/profiles/a11y on resume too.
+                    let config = platform::config_info();
+                    self.font_scale = config.font_scale;
+                    self.night_mode = config.night;
+                    self.accessibility_enabled = platform::accessibility_enabled();
+                    self.refresh_profiles();
+                    changed = true;
+                }
+                Some("config_changed") => {
+                    // config_changed <fontScale> <uiMode> <night>
+                    if let Some(scale) = parts.next().and_then(|v| v.parse::<f32>().ok()) {
+                        if scale.is_finite() && scale > 0.0 {
+                            self.font_scale = scale;
+                        }
+                    }
+                    let _ui_mode = parts.next();
+                    if let Some(night) = parts.next().and_then(|v| v.parse::<i32>().ok()) {
+                        self.night_mode = night;
+                    }
+                    self.insets = platform::safe_area();
+                    changed = true;
+                }
+                Some("profile_quiet") => {
+                    // profile_quiet <profileId> <0/1> <ok/pending>:
+                    // refresh enumeration so paused/resumed state
+                    // (and Private Space lock) is truthful.
+                    let _profile = parts.next();
+                    let quiet = parts.next() == Some("1");
+                    let pending = parts.next() == Some("pending");
+                    self.refresh_profiles();
+                    self.reload_apps();
+                    self.prune_layout();
+                    self.pin_home_icons();
+                    // The toggle already announced the immediate
+                    // outcome; here only announce a pending change
+                    // completing, to avoid double-speaking.
+                    if pending {
+                        self.profile_change_pending = true;
+                    } else if self.profile_change_pending {
+                        self.profile_change_pending = false;
+                        self.set_status(if quiet {
+                            "Profile paused"
+                        } else {
+                            "Profile resumed"
+                        });
+                    }
+                    changed = true;
+                }
+                Some("shortcuts") => {
+                    // shortcuts <pkg> <profileId>: drop cached
+                    // shortcuts for that app; they re-enter search
+                    // next time its menu fetches them.
+                    let pkg = parts.next().unwrap_or("");
+                    let profile: i32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    self.shortcut_cache
+                        .retain(|app, _| !(app.package == pkg && app.profile.0 == profile));
+                    self.rebuild_index();
                     changed = true;
                 }
                 Some("badges") => {
@@ -1180,17 +1838,29 @@ impl Home {
                 Some("widget_cancelled") => {
                     self.pending_widget = None;
                     self.pending_pin_widget = false;
-                    self.set_status("Widget setup cancelled");
+                    if let Some(spec) = self.rebind_in_flight.take() {
+                        self.set_status(format!(
+                            "Widget restore skipped: {}",
+                            spec.provider_package
+                        ));
+                        self.rebind_prompt_open = !self.pending_rebind.is_empty();
+                    } else {
+                        self.set_status("Widget setup cancelled");
+                    }
                     changed = true;
                 }
                 Some("widget_longpress") => {
                     if let Some(id) = parts.next().and_then(|v| v.parse::<i32>().ok()) {
+                        self.close_widget_editor();
                         self.widget_menu = Some(id);
                         changed = true;
                     }
                 }
                 Some("widget_gone") => {
                     if let Some(id) = parts.next().and_then(|v| v.parse::<i32>().ok()) {
+                        if self.widget_editor.as_ref().map(|e| e.id) == Some(id) {
+                            self.close_widget_editor();
+                        }
                         if self.layout.remove_widget(id).is_some() {
                             self.set_status("Widget provider gone — removed");
                             self.after_layout_change();
@@ -1209,15 +1879,45 @@ impl Home {
                     changed = true;
                 }
                 Some("export_done") => {
-                    self.set_status("Layout exported");
+                    let summary = self
+                        .last_export_summary
+                        .take()
+                        .unwrap_or_else(|| "Backup exported".to_string());
+                    self.set_status(summary);
                     changed = true;
                 }
                 Some("export_failed") => {
-                    self.set_status("Export failed");
+                    self.last_export_summary = None;
+                    self.set_status("Export failed or cancelled");
                     changed = true;
                 }
                 Some("import_ready") => {
                     self.on_import_ready();
+                    changed = true;
+                }
+                Some("import_zip_ready") => {
+                    self.on_import_zip_ready();
+                    changed = true;
+                }
+                Some("import_failed") => {
+                    self.set_status("Import failed or cancelled");
+                    changed = true;
+                }
+                Some("widget_editor_move") => {
+                    self.on_widget_editor_event(WidgetEditorEvent::Move, &mut parts);
+                    changed = true;
+                }
+                Some("widget_editor_done") => {
+                    self.on_widget_editor_event(WidgetEditorEvent::Done, &mut parts);
+                    changed = true;
+                }
+                Some("widget_editor_cancel") => {
+                    self.on_widget_editor_event(WidgetEditorEvent::Cancel, &mut parts);
+                    changed = true;
+                }
+                Some("widget_editor_failed") => {
+                    self.widget_editor = None;
+                    self.set_status("Widget editor unavailable for that widget");
                     changed = true;
                 }
                 _ => {}
@@ -1357,7 +2057,7 @@ impl Home {
         let long_enough = press.at.elapsed().as_millis() >= LONG_PRESS_MS;
         if long_enough && dist2 > 18.0 * 18.0 {
             match &press.kind {
-                PressKind::App(_, Source::Home(loc)) | PressKind::Folder(_, loc) => {
+                PressKind::App(_, Source::Home(loc)) | PressKind::Folder(_, Source::Home(loc)) => {
                     let from = *loc;
                     if let Some(placement) = self.placement_at(from) {
                         self.menu = None;
@@ -1369,7 +2069,7 @@ impl Home {
                         cx.notify();
                     }
                 }
-                PressKind::Shortcut(_, loc) => {
+                PressKind::Shortcut(_, Source::Home(loc)) => {
                     let from = *loc;
                     if let Some(placement) = self.placement_at(from) {
                         self.menu = None;
@@ -1483,7 +2183,16 @@ impl Home {
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
-        if self.pin_prompt.is_some() {
+        if self.widget_editor.is_some() {
+            self.close_widget_editor();
+        } else if self.alias_edit.is_some() {
+            self.alias_edit = None;
+            self.alias_text.clear();
+            platform::hide_keyboard();
+        } else if self.rebind_prompt_open {
+            // Defer: queue and placeholders stay; Settings reopens.
+            self.rebind_prompt_open = false;
+        } else if self.pin_prompt.is_some() {
             platform::decline_pin();
             self.pin_prompt = None;
         } else if self.widget_menu.is_some() {
@@ -1538,9 +2247,14 @@ impl Home {
         let key = info.key.clone();
         match platform::launch_shortcut(&key, &sc.shortcut_id) {
             Ok(()) => {
+                self.record_launch(&sc.app);
                 self.last_launch = Some((sc.app.clone(), Instant::now()));
                 self.menu = None;
+                self.open_folder = None;
                 self.screen = Screen::Home;
+                self.query.clear();
+                self.search_focused = false;
+                platform::hide_keyboard();
             }
             Err(e) => self.set_status(format!("Shortcut failed: {e}")),
         }
@@ -1580,6 +2294,30 @@ impl Home {
         };
         if pending_id != id {
             platform::delete_widget(id);
+            return;
+        }
+        // Import rebind: place at the exported rect/span when it
+        // still fits, else first free rect on that page, else a new
+        // page. The spec is consumed either way; failure is
+        // reported, never silently dropped.
+        if let Some(spec) = self.rebind_in_flight.take() {
+            let placed = self.place_rebound_widget(id, &spec);
+            match placed {
+                Ok(page) => {
+                    self.page = page;
+                    self.screen = Screen::Home;
+                    self.after_layout_change();
+                    self.set_status(format!("Widget restored: {}", spec.provider_package));
+                }
+                Err(e) => {
+                    platform::delete_widget(id);
+                    self.set_status(format!(
+                        "Could not restore widget {}: {e}",
+                        spec.provider_package
+                    ));
+                }
+            }
+            self.rebind_prompt_open = !self.pending_rebind.is_empty();
             return;
         }
         let (span_cols, span_rows) = Self::widget_span(&provider, self.layout.grid);
@@ -1628,40 +2366,581 @@ impl Home {
         }
     }
 
+    fn place_rebound_widget(&mut self, id: i32, spec: &ExportedWidget) -> Result<usize, String> {
+        let span_cols = spec.span_cols.min(self.layout.grid.cols).max(1);
+        let span_rows = spec.span_rows.min(self.layout.grid.rows).max(1);
+        let mut candidate = spec.clone();
+        candidate.span_cols = span_cols;
+        candidate.span_rows = span_rows;
+        if candidate.page >= self.layout.pages.len() {
+            candidate.page = self.layout.pages.len() - 1;
+        }
+        // Exported rect first.
+        let placement = candidate.bind(id).map_err(|e| e.to_string())?;
+        if self.layout.place_widget(placement).is_ok() {
+            return Ok(candidate.page);
+        }
+        // Then first free rect on the exported page.
+        if let Some((col, row)) = self
+            .layout
+            .first_free_rect(candidate.page, span_cols, span_rows)
+        {
+            candidate.col = col;
+            candidate.row = row;
+            let placement = candidate.bind(id).map_err(|e| e.to_string())?;
+            self.layout
+                .place_widget(placement)
+                .map_err(|e| e.to_string())?;
+            return Ok(candidate.page);
+        }
+        // Then a fresh page.
+        let page = self.layout.add_page();
+        candidate.page = page;
+        candidate.col = 0;
+        candidate.row = 0;
+        let placement = candidate.bind(id).map_err(|e| e.to_string())?;
+        self.layout
+            .place_widget(placement)
+            .map_err(|e| e.to_string())?;
+        Ok(page)
+    }
+
+    // ---- native widget editor (M3 track G) ----
+    /// Open the native move/resize frame for a placed widget. The
+    /// widget menu closes first and the overlay is re-synced
+    /// visible before the editor shows, in JNI queue order.
+    fn open_widget_editor(&mut self, id: i32) {
+        let Some(widget) = self.layout.widget(id).cloned() else {
+            self.set_status("Widget no longer placed");
+            return;
+        };
+        self.widget_menu = None;
+        self.menu = None;
+        self.screen = Screen::Home;
+        self.page = widget.page;
+        self.page_offset = 0.0;
+        self.last_widget_spec.clear();
+        self.sync_widget_overlay();
+        let info = platform::widget_info(id);
+        let (resize_mode, min_w, min_h, max_w, max_h) = match &info {
+            Some(info) => (
+                info.resize_mode,
+                info.min_width_dp,
+                info.min_height_dp,
+                info.max_width_dp,
+                info.max_height_dp,
+            ),
+            // Provider unknown to the system: move-only frame.
+            None => (0, 0, 0, 0, 0),
+        };
+        match platform::show_widget_editor(id, resize_mode, min_w, min_h, max_w, max_h) {
+            Ok(()) => {
+                self.widget_editor = Some(WidgetEditorState { id, preview: None });
+                self.set_status(
+                    "Drag the widget to move it, drag its edges to resize. Done editing when finished.",
+                );
+            }
+            Err(e) => self.set_status(format!("Widget editor failed: {e}")),
+        }
+    }
+
+    fn close_widget_editor(&mut self) {
+        if self.widget_editor.take().is_some() {
+            let _ = platform::hide_widget_editor();
+            // Force an overlay re-sync so the host view returns to
+            // the layout rect even if the spec string is unchanged.
+            self.last_widget_spec.clear();
+        }
+    }
+
+    /// Snapped rect for an editor drag rect, plus whether it fits.
+    fn widget_editor_target(
+        &self,
+        id: i32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) -> Option<((u8, u8, u8, u8), bool)> {
+        let widget = self.layout.widget(id)?;
+        let snapped = snap_widget_rect(
+            self.layout.grid,
+            self.cell_w(),
+            self.cell_h(),
+            self.grid_top(),
+            x,
+            y,
+            w,
+            h,
+        );
+        let mut trial = self.layout.clone();
+        let fits = match trial.widgets.iter_mut().find(|w| w.app_widget_id == id) {
+            Some(candidate) => {
+                candidate.page = widget.page;
+                candidate.col = snapped.0;
+                candidate.row = snapped.1;
+                candidate.span_cols = snapped.2;
+                candidate.span_rows = snapped.3;
+                trial.validate().is_ok()
+            }
+            None => false,
+        };
+        Some((snapped, fits))
+    }
+
+    fn on_widget_editor_event(
+        &mut self,
+        kind: WidgetEditorEvent,
+        parts: &mut std::str::SplitWhitespace<'_>,
+    ) {
+        let Some(id) = parts.next().and_then(|v| v.parse::<i32>().ok()) else {
+            return;
+        };
+        let mut num = || parts.next().and_then(|v| v.parse::<f32>().ok());
+        let (x, y, w, h) = (num(), num(), num(), num());
+        let (Some(x), Some(y), Some(w), Some(h)) = (x, y, w, h) else {
+            return;
+        };
+        if self.widget_editor.as_ref().map(|e| e.id) != Some(id) {
+            return;
+        }
+        let Some((snapped, fits)) = self.widget_editor_target(id, x, y, w, h) else {
+            self.close_widget_editor();
+            return;
+        };
+        match kind {
+            WidgetEditorEvent::Move => {
+                if let Some(editor) = &mut self.widget_editor {
+                    editor.preview = Some(snapped);
+                }
+            }
+            WidgetEditorEvent::Cancel => {
+                if let Some(editor) = &mut self.widget_editor {
+                    editor.preview = None;
+                }
+                self.last_widget_spec.clear();
+                self.set_status("Widget move cancelled");
+            }
+            WidgetEditorEvent::Done => {
+                if let Some(editor) = &mut self.widget_editor {
+                    editor.preview = None;
+                }
+                if !fits {
+                    self.last_widget_spec.clear();
+                    self.set_status("Widget does not fit there — unchanged");
+                    return;
+                }
+                let mut trial = self.layout.clone();
+                if let Some(candidate) = trial.widgets.iter_mut().find(|w| w.app_widget_id == id) {
+                    candidate.col = snapped.0;
+                    candidate.row = snapped.1;
+                    candidate.span_cols = snapped.2;
+                    candidate.span_rows = snapped.3;
+                }
+                if trial.validate().is_ok() {
+                    self.layout = trial;
+                    self.after_layout_change();
+                    // Editor stays open (frame follows the snapped
+                    // sync) for further adjustment; Done chip closes.
+                    self.set_status(format!(
+                        "Widget at column {}, row {}, size {} by {}",
+                        snapped.0 + 1,
+                        snapped.1 + 1,
+                        snapped.2,
+                        snapped.3
+                    ));
+                } else {
+                    self.last_widget_spec.clear();
+                    self.set_status("Widget does not fit there — unchanged");
+                }
+            }
+        }
+    }
+
+    // ---- backup export / import / undo / rebind (M3 track C) ----
+    /// Export via preview + v3 bundle encoding. Private Space
+    /// profiles are excluded unless the user opted in for this
+    /// session (Settings switch, default off, warning in its
+    /// label); work/clone profiles travel, since their layout is
+    /// legitimate backup content. Frequency counts, badge counts
+    /// and logs have no representation in the format.
+    fn export_backup(&mut self, zip: bool) {
+        self.refresh_profiles();
+        let private = self.private_profiles();
+        let excluded: Vec<ProfileId> = if self.include_private_in_export {
+            Vec::new()
+        } else {
+            private.clone()
+        };
+        let options = ExportOptions::excluding_profiles(excluded);
+        let preview = match rustyhome_core::preview_export(
+            &self.layout,
+            &self.settings,
+            &self.aliases,
+            &options,
+        ) {
+            Ok(preview) => preview,
+            Err(e) => {
+                self.set_status(format!("Export failed: {e}"));
+                return;
+            }
+        };
+        let excluded_items = preview.excluded_placements
+            + preview.excluded_folder_items
+            + preview.excluded_widgets
+            + preview.excluded_aliases
+            + preview.excluded_icon_overrides;
+        let exported_at = now_unix();
+        let bundle = match rustyhome_core::encode_export_bundle(
+            &self.layout,
+            &self.settings,
+            &self.aliases,
+            &options,
+            exported_at,
+        ) {
+            Ok(bundle) => bundle,
+            Err(e) => {
+                self.set_status(format!("Export failed: {e}"));
+                return;
+            }
+        };
+        let mut summary = if zip {
+            "Backup ZIP exported".to_string()
+        } else {
+            "Backup JSON exported".to_string()
+        };
+        if excluded_items > 0 {
+            summary.push_str(&format!(
+                " ({excluded_items} Private Space item(s) excluded)"
+            ));
+        } else if self.include_private_in_export && !private.is_empty() {
+            summary.push_str(" (includes Private Space items)");
+        }
+        let result = if zip {
+            let entries = backup_zip_entries(&bundle, exported_at, excluded_items);
+            match platform::encode_backup_zip_spec(&entries) {
+                Ok(spec) => platform::export_backup_zip(&spec),
+                Err(e) => Err(e),
+            }
+        } else {
+            platform::export_layout(&bundle)
+        };
+        match result {
+            Ok(()) => self.last_export_summary = Some(summary),
+            Err(e) => self.set_status(format!("Export failed: {e}")),
+        }
+    }
+
     fn on_import_ready(&mut self) {
         let Some(text) = platform::take_imported_layout() else {
             self.set_status("Import failed: empty file");
             return;
         };
-        match rustyhome_core::decode_export(&text).or_else(|_| rustyhome_core::decode_layout(&text))
-        {
-            Ok((layout, settings)) => {
-                // Widget ids are not portable across devices/installs:
-                // imported widgets need re-binding, so drop placements
-                // and say so (M2-PLAN WP9).
-                let dropped = layout.widgets.len();
-                let mut layout = layout;
-                layout.widgets.clear();
-                for w in &self.layout.widgets {
-                    platform::delete_widget(w.app_widget_id);
-                }
-                self.layout = layout;
-                self.settings = settings;
-                self.page = 0;
-                self.rebuild_index();
-                self.prune_layout();
-                self.refresh_icons();
-                self.refresh_badges();
-                self.after_layout_change();
-                if dropped > 0 {
-                    self.set_status(format!(
-                        "Layout imported ({dropped} widgets need re-adding)"
-                    ));
-                } else {
-                    self.set_status("Layout imported");
+        self.import_from_text(&text);
+    }
+
+    fn on_import_zip_ready(&mut self) {
+        let Some(spec) = platform::take_imported_backup_zip() else {
+            self.set_status("Import failed: empty backup");
+            return;
+        };
+        let entries = match platform::parse_backup_zip_spec(&spec) {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.set_status(format!("Import failed: {e}"));
+                return;
+            }
+        };
+        match layout_text_from_backup_entries(&entries) {
+            Ok(text) => self.import_from_text(&text),
+            Err(e) => self.set_status(format!("Import failed: {e}")),
+        }
+    }
+
+    /// Validate an import (v1-v3 envelope, or a bare layout object
+    /// whose widget host ids are converted to rebind specs, never
+    /// trusted) and apply it with an undo snapshot persisted first.
+    /// On any error the current layout is untouched.
+    fn import_from_text(&mut self, text: &str) {
+        let prepared = match rustyhome_core::prepare_import(
+            &self.layout,
+            &self.settings,
+            &self.aliases,
+            text,
+            now_unix(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(envelope_error) => {
+                // Bare layout object (e.g. a copy of the on-device
+                // layout file), as accepted before M3.
+                match rustyhome_core::decode_layout(text) {
+                    Ok((mut layout, settings)) => {
+                        let widgets = layout
+                            .widgets
+                            .drain(..)
+                            .map(|w| ExportedWidget::from_placement(&w))
+                            .collect();
+                        let undo = match ImportUndoSnapshot::capture(
+                            &self.layout,
+                            &self.settings,
+                            &self.aliases,
+                            now_unix(),
+                        ) {
+                            Ok(undo) => undo,
+                            Err(e) => {
+                                self.set_status(format!("Import failed: {e}"));
+                                return;
+                            }
+                        };
+                        rustyhome_core::PreparedImport {
+                            bundle: rustyhome_core::ExportBundle {
+                                layout,
+                                settings,
+                                aliases: AliasStore::new(),
+                                widgets,
+                                exported_at_unix: None,
+                                envelope_version: 0,
+                            },
+                            undo,
+                        }
+                    }
+                    Err(_) => {
+                        self.set_status(format!("Import failed: {envelope_error}"));
+                        return;
+                    }
                 }
             }
-            Err(e) => self.set_status(format!("Import failed: {e}")),
+        };
+        self.apply_prepared_import(prepared);
+    }
+
+    fn apply_prepared_import(&mut self, prepared: rustyhome_core::PreparedImport) {
+        let rustyhome_core::PreparedImport { bundle, undo } = prepared;
+        // Persist the undo snapshot before changing anything; if it
+        // cannot be written, the import does not happen.
+        if let Some(path) = &self.undo_path {
+            if let Err(e) = atomic_write(path, undo.encode().as_bytes()) {
+                self.set_status(format!("Import aborted, could not save undo: {e}"));
+                return;
+            }
+        }
+        // A superseded undo snapshot's orphaned widget ids are
+        // deleted now (they were kept bound only for that undo).
+        let current_ids: HashSet<i32> = self
+            .layout
+            .widgets
+            .iter()
+            .map(|w| w.app_widget_id)
+            .collect();
+        for id in self.undo_widget_ids.drain(..) {
+            if !current_ids.contains(&id) {
+                platform::delete_widget(id);
+            }
+        }
+        self.undo_widget_ids = undo
+            .layout()
+            .widgets
+            .iter()
+            .map(|w| w.app_widget_id)
+            .collect();
+        self.undo_available = self.undo_path.is_some();
+
+        // Missing-app report against the imported layout, before
+        // pruning decides what stays.
+        self.refresh_profiles();
+        let installed: HashSet<AppId> = self.apps.keys().cloned().collect();
+        let mut present_profiles: HashSet<ProfileId> =
+            self.apps.keys().map(|a| a.profile).collect();
+        present_profiles.extend(self.profiles.iter().map(|p| ProfileId(p.profile_id)));
+        present_profiles.insert(ProfileId::PERSONAL);
+        let (missing_report, missing_count) =
+            missing_apps_report(&bundle.layout, &installed, &present_profiles);
+
+        self.close_widget_editor();
+        self.widget_menu = None;
+        self.menu = None;
+        self.open_folder = None;
+        self.alias_edit = None;
+        // Old widget host ids stay bound (views un-synced) while
+        // undo is available, so undo restores live widgets; they
+        // are deleted on undo-dismiss or the next import.
+        self.layout = bundle.layout;
+        self.settings = bundle.settings;
+        self.aliases = bundle.aliases;
+        self.page = 0;
+        self.pending_rebind = bundle.widgets;
+        self.rebind_in_flight = None;
+        self.rebind_prompt_open = !self.pending_rebind.is_empty();
+        self.save_aliases();
+        self.rebuild_index();
+        self.prune_layout();
+        self.refresh_icons();
+        self.refresh_badges();
+        self.after_layout_change();
+
+        let widget_count = self.pending_rebind.len();
+        let mut report_lines = Vec::new();
+        if !missing_report.is_empty() {
+            report_lines.push(missing_report);
+        }
+        if widget_count > 0 {
+            report_lines.push(format!(
+                "{widget_count} widget(s) to restore — rustyhome will prompt for each;                  placeholders mark their places until then."
+            ));
+        }
+        if self.undo_available {
+            report_lines.push("Undo is available in Settings until dismissed.".to_string());
+        }
+        self.import_report = if report_lines.is_empty() {
+            None
+        } else {
+            Some(report_lines.join("\n"))
+        };
+        self.screen = Screen::Home;
+        let mut status = "Layout imported".to_string();
+        if widget_count > 0 {
+            status.push_str(&format!(" · {widget_count} widget(s) to restore"));
+        }
+        if missing_count > 0 {
+            status.push_str(&format!(" · {missing_count} app(s) missing"));
+        }
+        if self.undo_available {
+            status.push_str(" · undo in Settings");
+        }
+        self.set_status(status);
+    }
+
+    /// Restore the pre-import snapshot exactly (layout incl. widget
+    /// host ids, settings, aliases). Widgets bound since the import
+    /// are deleted; frequency counts are untouched throughout.
+    fn undo_import(&mut self) {
+        let Some(path) = &self.undo_path else {
+            return;
+        };
+        let snapshot = match std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| ImportUndoSnapshot::decode(&text).map_err(|e| e.to_string()))
+        {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                self.set_status(format!("Undo unavailable: {e}"));
+                return;
+            }
+        };
+        let (layout, settings, aliases) = snapshot.into_parts();
+        let restored_ids: HashSet<i32> = layout.widgets.iter().map(|w| w.app_widget_id).collect();
+        for widget in &self.layout.widgets {
+            if !restored_ids.contains(&widget.app_widget_id) {
+                platform::delete_widget(widget.app_widget_id);
+            }
+        }
+        self.close_widget_editor();
+        self.layout = layout;
+        self.settings = settings;
+        self.aliases = aliases;
+        self.page = 0;
+        self.pending_rebind.clear();
+        self.rebind_in_flight = None;
+        self.rebind_prompt_open = false;
+        self.import_report = None;
+        self.undo_available = false;
+        self.undo_widget_ids.clear();
+        if let Some(path) = &self.undo_path {
+            let _ = std::fs::remove_file(path);
+        }
+        self.save_aliases();
+        self.rebuild_index();
+        self.prune_layout();
+        self.refresh_icons();
+        self.refresh_badges();
+        self.after_layout_change();
+        self.screen = Screen::Home;
+        self.set_status("Import undone");
+    }
+
+    /// Dismiss undo: delete the snapshot and the orphaned pre-import
+    /// widget ids it was keeping alive.
+    fn dismiss_undo(&mut self) {
+        let current_ids: HashSet<i32> = self
+            .layout
+            .widgets
+            .iter()
+            .map(|w| w.app_widget_id)
+            .collect();
+        for id in self.undo_widget_ids.drain(..) {
+            if !current_ids.contains(&id) {
+                platform::delete_widget(id);
+            }
+        }
+        self.undo_available = false;
+        if let Some(path) = &self.undo_path {
+            let _ = std::fs::remove_file(path);
+        }
+        self.set_status("Undo dismissed");
+    }
+
+    /// Start binding the next queued widget spec. Provider key is
+    /// rebuilt from the spec plus the profile's current serial; a
+    /// profile that is not on this device cannot bind and the spec
+    /// is reported and dropped.
+    fn start_next_rebind(&mut self) {
+        if self.rebind_in_flight.is_some() || self.pending_widget.is_some() {
+            self.set_status("Widget setup already in progress");
+            return;
+        }
+        let Some(spec) = self.pending_rebind.first().cloned() else {
+            self.rebind_prompt_open = false;
+            return;
+        };
+        self.refresh_profiles();
+        let serial = self
+            .profiles
+            .iter()
+            .find(|p| p.profile_id == spec.profile.0)
+            .map(|p| p.profile_serial);
+        let Some(serial) = serial else {
+            self.pending_rebind.remove(0);
+            self.set_status(format!(
+                "Cannot restore {}: profile {} is not on this device",
+                spec.provider_package, spec.profile.0
+            ));
+            self.rebind_prompt_open = !self.pending_rebind.is_empty();
+            return;
+        };
+        let key = format!(
+            "{}/{}@{}",
+            spec.provider_package, spec.provider_class, serial
+        );
+        match platform::start_widget_bind(&key) {
+            Ok(id) => {
+                self.pending_rebind.remove(0);
+                let provider = platform::WidgetProvider {
+                    key,
+                    label: spec.provider_package.clone(),
+                    package: spec.provider_package.clone(),
+                    class: spec.provider_class.clone(),
+                    profile_id: spec.profile.0,
+                    profile_serial: serial,
+                    min_width_dp: 0,
+                    min_height_dp: 0,
+                    max_width_dp: 0,
+                    max_height_dp: 0,
+                    target_cell_w: spec.span_cols as i32,
+                    target_cell_h: spec.span_rows as i32,
+                    resize_mode: 0,
+                    configure: String::new(),
+                    icon_png: Vec::new(),
+                };
+                self.pending_widget = Some((id, provider));
+                self.rebind_in_flight = Some(spec);
+                self.rebind_prompt_open = false;
+                self.set_status("Setting up widget…");
+            }
+            Err(e) => {
+                self.pending_rebind.remove(0);
+                self.set_status(format!("Cannot restore {}: {e}", spec.provider_package));
+                self.rebind_prompt_open = !self.pending_rebind.is_empty();
+            }
         }
     }
 
@@ -1675,6 +2954,8 @@ impl Home {
             && self.open_folder.is_none()
             && self.widget_menu.is_none()
             && self.pin_prompt.is_none()
+            && self.alias_edit.is_none()
+            && !self.rebind_prompt_open
             && self.drag.is_none();
         let cw = self.cell_w();
         let ch = self.cell_h();
@@ -1901,13 +3182,13 @@ impl Home {
     fn shortcut_cell(
         &self,
         sc: &ShortcutPlacement,
-        loc: Loc,
+        source: Source,
         w: f32,
         h: f32,
         show_label: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
-        let kind = PressKind::Shortcut(sc.clone(), loc);
+        let kind = PressKind::Shortcut(sc.clone(), source);
         let menu_kind = kind.clone();
         let weak = cx.weak_entity();
         let click_sc = sc.clone();
@@ -1948,7 +3229,7 @@ impl Home {
             });
         if self.settings.show_options_buttons {
             cell = cell.child(self.options_button(
-                PressKind::Shortcut(sc.clone(), loc),
+                PressKind::Shortcut(sc.clone(), source),
                 &sc.label,
                 cx,
             ));
@@ -1970,7 +3251,7 @@ impl Home {
     fn folder_cell(
         &self,
         id: FolderId,
-        loc: Loc,
+        source: Source,
         w: f32,
         h: f32,
         show_label: bool,
@@ -1982,7 +3263,7 @@ impl Home {
             .get(&id)
             .map(|f| f.name.clone())
             .unwrap_or_else(|| "Folder".into());
-        let kind = PressKind::Folder(id, loc);
+        let kind = PressKind::Folder(id, source);
         let menu_kind = kind.clone();
         let weak = cx.weak_entity();
         let item_count = self
@@ -2044,7 +3325,7 @@ impl Home {
                 });
             });
         if self.settings.show_options_buttons {
-            cell = cell.child(self.options_button(PressKind::Folder(id, loc), &name, cx));
+            cell = cell.child(self.options_button(PressKind::Folder(id, source), &name, cx));
         }
         if show_label {
             cell = cell.child(
@@ -2077,12 +3358,22 @@ impl Home {
                 self.settings.show_home_labels,
                 cx,
             ),
-            Placement::Folder(id) => {
-                self.folder_cell(*id, loc, w, h, self.settings.show_home_labels, cx)
-            }
-            Placement::Shortcut(sc) => {
-                self.shortcut_cell(sc, loc, w, h, self.settings.show_home_labels, cx)
-            }
+            Placement::Folder(id) => self.folder_cell(
+                *id,
+                Source::Home(loc),
+                w,
+                h,
+                self.settings.show_home_labels,
+                cx,
+            ),
+            Placement::Shortcut(sc) => self.shortcut_cell(
+                sc,
+                Source::Home(loc),
+                w,
+                h,
+                self.settings.show_home_labels,
+                cx,
+            ),
         };
         match loc {
             Loc::Home { col, row, .. } => cell
@@ -2452,7 +3743,12 @@ impl Home {
     fn render_drawer(&self, cx: &mut Context<Self>) -> Div {
         let cols = self.layout.grid.cols.max(4) as usize;
         let cw = (self.viewport.0 - 16.0) / cols as f32;
-        let hits = self.index.query(&self.query, 0);
+        // Unified search: apps, shortcuts and folders, with the
+        // opt-in frequency bonus. Empty query is drawer order
+        // (apps only) by core contract.
+        let hits = self
+            .index
+            .query_all_with_frequency(&self.query, Some(&self.frequency), 0);
         let search_label = if self.query.is_empty() {
             "Search apps…".to_string()
         } else {
@@ -2502,19 +3798,45 @@ impl Home {
                     break;
                 }
                 let hit = &hits[index];
-                row_el = row_el.child(
-                    self.app_cell(
-                        &hit.app,
+                let cell = match &hit.target {
+                    SearchTarget::App(app) => self.app_cell(
+                        app,
                         Source::Drawer,
                         cw,
                         DRAWER_ROW_H,
                         self.settings.show_drawer_labels,
                         cx,
-                    )
-                    .aria_position_in_set(index + 1)
-                    .aria_size_of_set(hits.len())
-                    .aria_row_index(index / cols)
-                    .aria_column_index(index % cols),
+                    ),
+                    SearchTarget::Shortcut {
+                        app,
+                        shortcut_id,
+                        label,
+                    } => self.shortcut_cell(
+                        &ShortcutPlacement {
+                            app: app.clone(),
+                            shortcut_id: shortcut_id.clone(),
+                            label: label.clone(),
+                        },
+                        Source::Drawer,
+                        cw,
+                        DRAWER_ROW_H,
+                        self.settings.show_drawer_labels,
+                        cx,
+                    ),
+                    SearchTarget::Folder { id, .. } => self.folder_cell(
+                        *id,
+                        Source::Drawer,
+                        cw,
+                        DRAWER_ROW_H,
+                        self.settings.show_drawer_labels,
+                        cx,
+                    ),
+                };
+                row_el = row_el.child(
+                    cell.aria_position_in_set(index + 1)
+                        .aria_size_of_set(hits.len())
+                        .aria_row_index(index / cols)
+                        .aria_column_index(index % cols),
                 );
                 index += 1;
             }
@@ -2527,7 +3849,7 @@ impl Home {
             grid = grid.child(
                 self.label_node(
                     "drawer-empty",
-                    format!("No apps match \u{201c}{}\u{201d}", self.query),
+                    format!("No results match \u{201c}{}\u{201d}", self.query),
                 )
                 .w_full()
                 .py_8()
@@ -2587,10 +3909,18 @@ impl Home {
                 this.search_focused = false;
                 platform::hide_keyboard();
             }));
-        let paused_note = if self.managed_profiles().iter().any(|(_, paused)| *paused) {
-            " · work profile paused"
+        let paused_note = if self.managed_profiles().iter().any(|(_, paused, _)| *paused) {
+            " · a profile is paused"
         } else {
             ""
+        };
+        let count_label = if self.query.is_empty() {
+            format!("{} apps · long-press for options{paused_note}", hits.len())
+        } else {
+            format!(
+                "{} result(s) · apps, shortcuts, folders{paused_note}",
+                hits.len()
+            )
         };
         div()
             .flex()
@@ -2599,15 +3929,12 @@ impl Home {
             .flex_1()
             .child(search_row)
             .child(
-                self.label_node(
-                    "drawer-count",
-                    format!("{} apps · long-press for options{paused_note}", hits.len()),
-                )
-                .px_4()
-                .pb_1()
-                .text_xs()
-                // Raised from #aaaaaa (3.1:1 on scrim) for AA (G14).
-                .text_color(rgb(0xd0d0d0)),
+                self.label_node("drawer-count", count_label)
+                    .px_4()
+                    .pb_1()
+                    .text_xs()
+                    // Raised from #aaaaaa (3.1:1 on scrim) for AA (G14).
+                    .text_color(rgb(0xd0d0d0)),
             )
             .child(grid)
     }
@@ -2619,7 +3946,7 @@ impl Home {
             DrawerSort::ProfileThenAlphabetical => "Work profile last",
         };
         let diag = format!(
-            "{} apps · load {}ms · first frame {}ms · frame p95 {:.1}ms · PSS {}MiB · home role: {} · pages {}",
+            "{} apps · load {}ms · first frame {}ms · frame p95 {:.1}ms · PSS {}MiB · home role: {} · pages {} · font scale {:.2} · accessibility {} · aliases {} · frequency {}",
             self.apps.len(),
             self.load_ms,
             self.first_frame_ms.unwrap_or(0),
@@ -2627,6 +3954,18 @@ impl Home {
             platform::pss_kb() / 1024,
             if self.home_held { "held" } else { "not held" },
             self.layout.pages.len(),
+            self.font_scale,
+            if self.accessibility_enabled {
+                "on"
+            } else {
+                "off"
+            },
+            self.aliases.total_aliases(),
+            if self.frequency.is_enabled() {
+                "on"
+            } else {
+                "off"
+            },
         );
         let mut col = div()
             .id("settings-scroll")
@@ -2880,25 +4219,86 @@ impl Home {
                     this.save();
                 },
             ))
-            .child(self.menu_row(
-                "set-export".into(),
-                "Export layout…".into(),
+            .child(self.heading("settings-search", "Search".into(), 2))
+            .child(self.switch_row(
+                "set-frequency",
+                "Rank search by launch frequency (on-device only, never exported)",
+                self.frequency.is_enabled(),
                 cx,
                 |this, _cx| {
-                    let text = rustyhome_core::encode_export(
-                        &this.layout,
-                        &this.settings,
-                        0,
-                    );
-                    platform::export_layout(&text);
+                    let enable = !this.frequency.is_enabled();
+                    this.frequency.set_enabled(enable);
+                    // Off deletes the counts and the file.
+                    this.save_frequency();
+                    this.set_status(if enable {
+                        "Launch-frequency ranking on (counts stay on this device)"
+                    } else {
+                        "Launch-frequency ranking off, counts deleted"
+                    });
+                },
+            ))
+            .child(self.menu_row(
+                "set-frequency-clear".into(),
+                format!(
+                    "Clear launch-frequency data ({} app(s) counted)",
+                    self.frequency.len()
+                ),
+                cx,
+                |this, _cx| {
+                    this.frequency.clear();
+                    this.save_frequency();
+                    this.set_status("Launch-frequency data cleared");
+                },
+            ))
+            .child(self.heading("settings-backup", "Backup".into(), 2))
+            .child(self.menu_row(
+                "set-export-zip".into(),
+                "Export backup ZIP…".into(),
+                cx,
+                |this, _cx| {
+                    this.export_backup(true);
+                },
+            ))
+            .child(self.menu_row(
+                "set-export".into(),
+                "Export backup JSON…".into(),
+                cx,
+                |this, _cx| {
+                    this.export_backup(false);
+                },
+            ))
+            .child(self.switch_row(
+                "set-export-private",
+                "Include Private Space in export (warning: its package names will be in the file)",
+                self.include_private_in_export,
+                cx,
+                |this, _cx| {
+                    this.include_private_in_export = !this.include_private_in_export;
+                    if this.include_private_in_export {
+                        this.set_status(
+                            "Private Space items will be included in the next export",
+                        );
+                    }
+                },
+            ))
+            .child(self.menu_row(
+                "set-import-zip".into(),
+                "Import backup ZIP…".into(),
+                cx,
+                |this, _cx| {
+                    if let Err(e) = platform::import_backup_zip() {
+                        this.set_status(format!("Import failed: {e}"));
+                    }
                 },
             ))
             .child(self.menu_row(
                 "set-import".into(),
-                "Import layout…".into(),
+                "Import backup JSON…".into(),
                 cx,
-                |_this, _cx| {
-                    platform::import_layout();
+                |this, _cx| {
+                    if let Err(e) = platform::import_layout() {
+                        this.set_status(format!("Import failed: {e}"));
+                    }
                 },
             ))
             .child(self.menu_row("set-wallpaper".into(), "Wallpaper…".into(), cx, |_this, _cx| {
@@ -2935,9 +4335,16 @@ impl Home {
                         return;
                     }
                     this.reset_armed = false;
+                    this.close_widget_editor();
                     for w in &this.layout.widgets {
                         platform::delete_widget(w.app_widget_id);
                     }
+                    // Reset supersedes any import undo/rebind state.
+                    this.dismiss_undo();
+                    this.pending_rebind.clear();
+                    this.rebind_in_flight = None;
+                    this.rebind_prompt_open = false;
+                    this.import_report = None;
                     this.layout = seed_layout(&this.apps);
                     this.page = 0;
                     this.after_layout_change();
@@ -2956,22 +4363,60 @@ impl Home {
             .child(
                 self.label_node(
                     "settings-privacy",
-                    "Privacy: no tracking, no reporting, no ads, no internet permission, no log scraping. Badges are opt-in and count-only. Layout and icon cache stay on this device."
+                    "Privacy: no tracking, no reporting, no ads, no internet permission, no log scraping. Badges and launch-frequency ranking are opt-in and on-device only; frequency counts are never exported. Private Space items are excluded from export unless you opt in above. Layout, aliases and icon cache stay on this device."
                         .into(),
                 )
                 .text_xs()
                 .text_color(rgb(0xd0d0d0)),
             )
             ;
+        if self.undo_available {
+            col = col
+                .child(self.menu_row(
+                    "set-undo-import".into(),
+                    "Undo last import".into(),
+                    cx,
+                    |this, _cx| {
+                        this.undo_import();
+                    },
+                ))
+                .child(self.menu_row(
+                    "set-dismiss-undo".into(),
+                    "Dismiss import undo".into(),
+                    cx,
+                    |this, _cx| {
+                        this.dismiss_undo();
+                    },
+                ));
+        }
+        if !self.pending_rebind.is_empty() {
+            col = col.child(self.menu_row(
+                "set-rebind".into(),
+                format!(
+                    "Restore {} widget(s) from import…",
+                    self.pending_rebind.len()
+                ),
+                cx,
+                |this, _cx| {
+                    this.screen = Screen::Home;
+                    this.rebind_prompt_open = true;
+                },
+            ));
+        }
+        if let Some(report) = &self.import_report {
+            col = col.child(
+                self.label_node("settings-import-report", format!("Last import: {report}"))
+                    .text_xs()
+                    .text_color(rgb(0xd0d0d0)),
+            );
+        }
         let managed = self.managed_profiles();
-        for (profile, paused) in managed.iter().copied() {
-            let label = if managed.len() > 1 {
-                format!("Work profile {}", profile.0)
-            } else {
-                "Work profile".to_string()
-            };
+        if !managed.is_empty() {
+            col = col.child(self.heading("settings-profiles", "Profiles".into(), 2));
+        }
+        for (profile, paused, label) in managed.iter().cloned() {
             col = col.child(self.switch_row(
-                &format!("set-work-profile-{}", profile.0),
+                &format!("set-profile-{}", profile.0),
                 &label,
                 !paused,
                 cx,
@@ -3251,6 +4696,14 @@ impl Home {
                     });
                     (label, action)
                 };
+            panel = panel.child(self.menu_row(
+                "w-editor".into(),
+                "Resize / move by dragging…".into(),
+                cx,
+                move |this, _cx| {
+                    this.open_widget_editor(id);
+                },
+            ));
             panel = panel.child(self.heading("widget-menu-size", "Size".into(), 2));
             let size_actions = vec![
                 resize(
@@ -3377,6 +4830,151 @@ impl Home {
         // Scrollable panel: many rows overflow small screens.
         let panel = self.scrollable(panel, "Widget options".into(), self.menu_scroll.clone(), cx);
         div().flex().flex_col().child(panel)
+    }
+
+    fn render_alias_editor(&self, app: &AppId, cx: &mut Context<Self>) -> Div {
+        let label = self.label_of(app);
+        div()
+            .mx_4()
+            .mb_4()
+            .p_4()
+            .rounded_3xl()
+            .bg(rgba(0x1c1c22f5))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                self.heading(
+                    "alias-title",
+                    format!("Search aliases for {label}"),
+                    1,
+                )
+                .text_lg(),
+            )
+            .child(
+                self.label_node(
+                    "alias-note",
+                    "Comma-separated names that find this app in search. Stored on this device and included in backup export."
+                        .into(),
+                )
+                .text_xs()
+                .text_color(rgb(0xd0d0d0)),
+            )
+            .child(
+                div()
+                    .id("alias-input")
+                    .role(gpui::Role::TextInput)
+                    .aria_label(format!("Search aliases for {label}"))
+                    .aria_value(self.alias_text.clone())
+                    .aria_placeholder("e.g. mail, inbox")
+                    .min_h(px(48.0))
+                    .flex()
+                    .items_center()
+                    .px_4()
+                    .py_3()
+                    .rounded_full()
+                    .bg(rgba(0xffffff2e))
+                    .text_color(rgb(0xffffff))
+                    .child(if self.alias_text.is_empty() {
+                        "e.g. mail, inbox".to_string()
+                    } else {
+                        format!("{}▏", self.alias_text)
+                    })
+                    .on_click(cx.listener(|_this, _ev, _win, cx| {
+                        platform::show_keyboard();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(self.chip("alias-save", "Save aliases".into(), cx, |this, _cx| {
+                        this.save_alias_edit();
+                    }))
+                    .child(self.chip("alias-clear", "Clear aliases".into(), cx, |this, _cx| {
+                        this.alias_text.clear();
+                        this.save_alias_edit();
+                    }))
+                    .child(self.chip("alias-cancel", "Cancel".into(), cx, |this, _cx| {
+                        this.alias_edit = None;
+                        this.alias_text.clear();
+                        platform::hide_keyboard();
+                    })),
+            )
+    }
+
+    fn render_rebind_prompt(&self, cx: &mut Context<Self>) -> Div {
+        let Some(spec) = self.pending_rebind.first() else {
+            return div();
+        };
+        let remaining = self.pending_rebind.len();
+        div()
+            .mx_4()
+            .mb_4()
+            .p_4()
+            .rounded_3xl()
+            .bg(rgba(0x1c1c22f5))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                self.heading("rebind-title", "Restore widget?".into(), 1)
+                    .text_lg(),
+            )
+            .child(
+                self.label_node(
+                    "rebind-detail",
+                    format!(
+                        "{} · page {} · column {} · row {} · {} by {} cells · {remaining} widget(s) remaining. Restoring may ask for system confirmation.",
+                        spec.provider_package,
+                        spec.page + 1,
+                        spec.col + 1,
+                        spec.row + 1,
+                        spec.span_cols,
+                        spec.span_rows
+                    ),
+                )
+                .text_xs()
+                .text_color(rgb(0xd0d0d0)),
+            )
+            .child(self.menu_row(
+                "rebind-restore".into(),
+                "Restore this widget".into(),
+                cx,
+                |this, _cx| {
+                    this.start_next_rebind();
+                },
+            ))
+            .child(self.menu_row(
+                "rebind-skip".into(),
+                "Skip this widget".into(),
+                cx,
+                |this, _cx| {
+                    if !this.pending_rebind.is_empty() {
+                        let skipped = this.pending_rebind.remove(0);
+                        this.set_status(format!(
+                            "Widget restore skipped: {}",
+                            skipped.provider_package
+                        ));
+                    }
+                    this.rebind_prompt_open = !this.pending_rebind.is_empty();
+                },
+            ))
+            .child(self.menu_row(
+                "rebind-skip-all".into(),
+                "Skip all remaining widgets".into(),
+                cx,
+                |this, _cx| {
+                    this.pending_rebind.clear();
+                    this.rebind_prompt_open = false;
+                    this.set_status("Widget restore skipped");
+                },
+            ))
+            .child(self.chip("rebind-later", "Later".into(), cx, |this, _cx| {
+                this.rebind_prompt_open = false;
+            }))
     }
 
     fn render_pin_prompt(&self, kind: &str, cx: &mut Context<Self>) -> Div {
@@ -3657,17 +5255,12 @@ impl Home {
                     aria,
                     cx,
                     move |this, _cx| {
-                        if let Some(info) = this.apps.get(&app2) {
-                            let key = info.key.clone();
-                            match platform::launch_shortcut(&key, &sid) {
-                                Ok(()) => {
-                                    this.menu = None;
-                                    this.open_folder = None;
-                                    this.screen = Screen::Home;
-                                }
-                                Err(e) => this.set_status(format!("Shortcut failed: {e}")),
-                            }
-                        }
+                        let placement = ShortcutPlacement {
+                            app: app2.clone(),
+                            shortcut_id: sid.clone(),
+                            label: String::new(),
+                        };
+                        this.launch_shortcut_placement(&placement);
                     },
                 ));
             }
@@ -3719,6 +5312,33 @@ impl Home {
                             this.screen = Screen::OverridePicker;
                         }
                         None => this.set_status("Choose an icon pack in Settings first"),
+                    },
+                ));
+            }
+            {
+                let a = app.clone();
+                let current = self.aliases.aliases_for(&app).join(", ");
+                panel = panel.child(
+                    self.label_node(
+                        "menu-aliases-current",
+                        if current.is_empty() {
+                            "Search aliases: none".to_string()
+                        } else {
+                            format!("Search aliases: {current}")
+                        },
+                    )
+                    .text_xs()
+                    .text_color(rgb(0xd0d0d0)),
+                );
+                panel = panel.child(self.menu_row(
+                    "menu-aliases".into(),
+                    "Edit search aliases…".into(),
+                    cx,
+                    move |this, _cx| {
+                        this.alias_text = this.aliases.aliases_for(&a).join(", ");
+                        this.alias_edit = Some(a.clone());
+                        this.menu = None;
+                        platform::show_keyboard();
                     },
                 ));
             }
@@ -3860,15 +5480,16 @@ impl Home {
                 }
             }
             if let Some(info) = self.apps.get(&app) {
-                if info.managed {
+                if app.profile != ProfileId::PERSONAL {
                     let profile = app.profile;
                     let paused = info.quiet;
+                    let profile_label = self.profile_label(profile);
                     panel = panel.child(self.menu_row(
-                        "menu-work-profile".into(),
+                        "menu-profile".into(),
                         if paused {
-                            "Resume work profile".into()
+                            format!("Resume {profile_label}")
                         } else {
-                            "Pause work profile".into()
+                            format!("Pause {profile_label}")
                         },
                         cx,
                         move |this, _cx| {
@@ -3994,6 +5615,10 @@ impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds = window.bounds();
         self.viewport = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        // System font scale (audit G12, partial): rem-based text and
+        // spacing scale, clamped so fixed-height cells/menus stay
+        // usable at large scales.
+        window.set_rem_size(px(16.0 * clamped_font_scale(self.font_scale)));
         if self.first_frame_ms.is_none() {
             self.first_frame_ms = Some(platform::elapsed_ms());
             log::info!(
@@ -4018,6 +5643,17 @@ impl Render for Home {
         }
         self.last_render = Some(now);
         self.drain_text();
+        if self.widget_editor.is_some()
+            && (self.screen != Screen::Home
+                || self.menu.is_some()
+                || self.open_folder.is_some()
+                || self.widget_menu.is_some()
+                || self.pin_prompt.is_some()
+                || self.alias_edit.is_some()
+                || self.rebind_prompt_open)
+        {
+            self.close_widget_editor();
+        }
         self.sync_widget_overlay();
 
         if !self.poll_started {
@@ -4072,7 +5708,9 @@ impl Render for Home {
         let overlay_open = self.menu.is_some()
             || self.open_folder.is_some()
             || self.widget_menu.is_some()
-            || self.pin_prompt.is_some();
+            || self.pin_prompt.is_some()
+            || self.alias_edit.is_some()
+            || self.rebind_prompt_open;
         let body: gpui::AnyElement = if overlay_open {
             // Modal in the accessibility tree (audit G6): the covered
             // screen is not rendered, so TalkBack cannot traverse
@@ -4226,6 +5864,126 @@ impl Render for Home {
                         .child(w.provider_package.clone()),
                 );
             }
+        }
+        if self.screen == Screen::Home && !overlay_open {
+            // Placeholders for imported widgets awaiting rebind:
+            // honest markers at their exported rects (the prompt /
+            // Settings row drives the actual bind flow).
+            let cw = self.cell_w();
+            let ch = self.cell_h();
+            for spec in &self.pending_rebind {
+                if spec.page != self.page {
+                    continue;
+                }
+                root = root.child(
+                    div()
+                        .id(ElementId::Name(
+                            format!(
+                                "rebind-placeholder-{}-{}-{}",
+                                spec.provider_package, spec.col, spec.row
+                            )
+                            .into(),
+                        ))
+                        .role(gpui::Role::Label)
+                        .aria_label(format!("Widget to restore: {}", spec.provider_package))
+                        .absolute()
+                        .left(px(16.0 + spec.col as f32 * cw + self.page_offset + 4.0))
+                        .top(px(self.grid_top() + spec.row as f32 * ch + 4.0))
+                        .w(px(spec.span_cols as f32 * cw - 8.0))
+                        .h(px(spec.span_rows as f32 * ch - 8.0))
+                        .rounded_2xl()
+                        .bg(rgba(0x8ab4f833))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(rgb(0xffffff))
+                        .child(format!("Restore widget: {}", spec.provider_package)),
+                );
+            }
+            // Snapped ghost while dragging in the native editor.
+            if let Some(editor) = &self.widget_editor {
+                if let Some((col, row, span_cols, span_rows)) = editor.preview {
+                    let fits = self.layout.rect_free(
+                        self.page,
+                        col,
+                        row,
+                        span_cols,
+                        span_rows,
+                        Some(editor.id),
+                    );
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(16.0 + col as f32 * cw + 4.0))
+                            .top(px(self.grid_top() + row as f32 * ch + 4.0))
+                            .w(px(span_cols as f32 * cw - 8.0))
+                            .h(px(span_rows as f32 * ch - 8.0))
+                            .rounded_2xl()
+                            .bg(if fits {
+                                rgba(0x8ab4f84d)
+                            } else {
+                                rgba(0xb91c1c66)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(rgb(0xffffff))
+                            .child(format!(
+                                "Column {}, row {} · {} by {}",
+                                col + 1,
+                                row + 1,
+                                span_cols,
+                                span_rows
+                            )),
+                    );
+                }
+            }
+        }
+        if self.widget_editor.is_some() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(bottom_pad + DOCK_H + 84.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .flex()
+                    .justify_center()
+                    .child(self.chip(
+                        "widget-editor-done",
+                        "Done editing widget".into(),
+                        cx,
+                        |this, _cx| {
+                            this.close_widget_editor();
+                            this.set_status("Widget editing done");
+                        },
+                    )),
+            );
+        }
+        if let Some(app) = self.alias_edit.clone() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .bg(rgba(0x00000055))
+                    .child(self.render_alias_editor(&app, cx)),
+            );
+        }
+        if self.rebind_prompt_open && !self.pending_rebind.is_empty() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .bg(rgba(0x00000055))
+                    .child(self.render_rebind_prompt(cx)),
+            );
         }
         if let Some(id) = self.widget_menu {
             root = root.child(
@@ -4396,5 +6154,127 @@ mod tests {
             GestureAction::None,
             "cycle wraps"
         );
+    }
+    #[test]
+    fn font_scale_clamp_is_safe() {
+        assert_eq!(clamped_font_scale(1.0), 1.0);
+        assert_eq!(clamped_font_scale(1.3), 1.3);
+        assert_eq!(clamped_font_scale(2.0), 1.5);
+        assert_eq!(clamped_font_scale(0.5), 0.85);
+        assert_eq!(clamped_font_scale(0.0), 1.0);
+        assert_eq!(clamped_font_scale(f32::NAN), 1.0);
+        assert_eq!(clamped_font_scale(f32::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn widget_editor_snap_round_trips_grid_rects() {
+        // 4x5 grid, 90x110 cells, grid top 100: col 1 row 2 span 2x2
+        // syncs to x=16+90+4, y=100+220+4, w=172, h=212.
+        let grid = GridSpec::default();
+        assert_eq!(
+            snap_widget_rect(grid, 90.0, 110.0, 100.0, 110.0, 324.0, 172.0, 212.0),
+            (1, 2, 2, 2)
+        );
+        // Slight drags snap back; big drags move a cell.
+        assert_eq!(
+            snap_widget_rect(grid, 90.0, 110.0, 100.0, 130.0, 340.0, 172.0, 212.0),
+            (1, 2, 2, 2)
+        );
+        assert_eq!(
+            snap_widget_rect(grid, 90.0, 110.0, 100.0, 165.0, 324.0, 172.0, 212.0),
+            (2, 2, 2, 2)
+        );
+        // Out-of-grid drags clamp inside; span clamps to remaining room.
+        assert_eq!(
+            snap_widget_rect(grid, 90.0, 110.0, 100.0, -500.0, 5000.0, 5000.0, 5000.0),
+            (0, 4, 4, 1)
+        );
+        assert_eq!(
+            snap_widget_rect(grid, 90.0, 110.0, 100.0, 290.0, 104.0, 262.0, 102.0),
+            (3, 0, 1, 1)
+        );
+    }
+
+    #[test]
+    fn alias_text_parsing() {
+        assert_eq!(
+            parse_alias_text("mail, inbox ,, bank"),
+            vec!["mail", "inbox", "bank"]
+        );
+        assert!(parse_alias_text("").is_empty());
+        assert!(parse_alias_text(" , ,").is_empty());
+    }
+
+    #[test]
+    fn backup_zip_entries_round_trip_and_refuse_unknown() {
+        let entries = backup_zip_entries("{\"format\":\"rustyhome-export\"}", 123, 2);
+        assert_eq!(entries.len(), 2);
+        let spec = platform::encode_backup_zip_spec(&entries).unwrap();
+        let parsed = platform::parse_backup_zip_spec(&spec).unwrap();
+        assert_eq!(
+            layout_text_from_backup_entries(&parsed).unwrap(),
+            "{\"format\":\"rustyhome-export\"}"
+        );
+        // Unknown entry, foreign manifest, and missing layout refuse.
+        let unknown = vec![
+            ("manifest.json".to_string(), entries[0].1.clone()),
+            ("evil.sh".to_string(), b"x".to_vec()),
+            ("layout.json".to_string(), b"{}".to_vec()),
+        ];
+        assert!(layout_text_from_backup_entries(&unknown).is_err());
+        let foreign = vec![
+            (
+                "manifest.json".to_string(),
+                b"{\"format\":\"other\",\"version\":1}".to_vec(),
+            ),
+            ("layout.json".to_string(), b"{}".to_vec()),
+        ];
+        assert!(layout_text_from_backup_entries(&foreign).is_err());
+        assert!(layout_text_from_backup_entries(&entries[..1]).is_err());
+    }
+
+    #[test]
+    fn missing_apps_report_splits_absent_profiles() {
+        let mut layout = Layout::new(GridSpec::default()).unwrap();
+        let mail = AppId::new("a.mail", "a.mail.Main", ProfileId::PERSONAL).unwrap();
+        let work = AppId::new("a.work", "a.work.Main", ProfileId(10)).unwrap();
+        let gone = AppId::new("a.gone", "a.gone.Main", ProfileId::PERSONAL).unwrap();
+        layout
+            .place_app(Loc::Dock { slot: 0 }, mail.clone())
+            .unwrap();
+        layout
+            .place_app(
+                Loc::Home {
+                    page: 0,
+                    col: 0,
+                    row: 0,
+                },
+                work,
+            )
+            .unwrap();
+        layout
+            .place_app(
+                Loc::Home {
+                    page: 0,
+                    col: 1,
+                    row: 0,
+                },
+                gone,
+            )
+            .unwrap();
+        let installed: HashSet<AppId> = [mail].into_iter().collect();
+        let present: HashSet<ProfileId> = [ProfileId::PERSONAL].into_iter().collect();
+        let (report, missing) = missing_apps_report(&layout, &installed, &present);
+        assert_eq!(missing, 2);
+        assert!(report.contains("a.gone"), "{report}");
+        assert!(report.contains("a.work (profile 10)"), "{report}");
+        assert!(report.contains("kept in layout"), "{report}");
+        let (empty, zero) = missing_apps_report(
+            &layout,
+            &referenced_apps(&layout).into_iter().collect(),
+            &present,
+        );
+        assert_eq!(zero, 0);
+        assert!(empty.is_empty());
     }
 }

@@ -65,8 +65,13 @@ import java.util.Map;
  *       event on configuration change; poll configInfo at startup and
  *       on resume too (font-scale changes recreate the activity).</li>
  *   <li>listProfiles, one profile per line: profileId \t profileSerial
- *       \t isManaged(0/1) \t isQuiet(0/1) \t isPrimary(0/1). Feeds
- *       the pause/resume UI (WidgetBridge.setProfileQuiet).</li>
+ *       \t isManaged(0/1) \t isQuiet(0/1) \t isPrimary(0/1)
+ *       \t isPrivate(0/1). Feeds the pause/resume UI
+ *       (WidgetBridge.setProfileQuiet) and the backup export
+ *       exclusion (Private Space items stay out unless the user
+ *       explicitly opts in). isPrivate is only known on API 35+
+ *       (LauncherUserInfo user type); Private Space itself is an
+ *       API 35+ feature, so 0 below that is truthful.</li>
  * </ul>
  */
 public final class LauncherBridge {
@@ -172,26 +177,45 @@ public final class LauncherBridge {
         return user.equals(Process.myUserHandle()) ? 0 : -1;
     }
 
-    private static boolean isManagedProfile(Activity activity, LauncherApps launcherApps,
-                                            UserHandle user) {
-        if (user.equals(Process.myUserHandle())) return false;
+    /** LauncherUserInfo user type (API 35+), or null when unknown. */
+    private static String userType(LauncherApps launcherApps, UserHandle user) {
         if (Build.VERSION.SDK_INT >= 35) {
             // LauncherUserInfo (API 35+) distinguishes managed from private
             // space / clone profiles. Guarded: never invoked below 35.
             try {
                 android.content.pm.LauncherUserInfo info = launcherApps.getLauncherUserInfo(user);
-                if (info != null && info.getUserType() != null) {
-                    return UserManager.USER_TYPE_PROFILE_MANAGED.equals(info.getUserType());
-                }
+                if (info != null) return info.getUserType();
             } catch (Exception e) {
-                // fall through to heuristic
+                // fall through: type unknown
             }
+        }
+        return null;
+    }
+
+    private static boolean isManagedProfile(Activity activity, LauncherApps launcherApps,
+                                            UserHandle user) {
+        if (user.equals(Process.myUserHandle())) return false;
+        String type = userType(launcherApps, user);
+        if (type != null) {
+            return UserManager.USER_TYPE_PROFILE_MANAGED.equals(type);
         }
         // No public API for "is this other profile managed" below API 35
         // (UserManager.isManagedProfile(int) is hidden). Non-primary
         // profiles exposed to a launcher there are work profiles in
         // practice (OEM clone profiles are the known false positive).
         return true;
+    }
+
+    /**
+     * True only when the profile is positively identified as Private
+     * Space (API 35+ user type). Unknown type (below 35, or the call
+     * failed) is false: backup exclusion must not silently drop a
+     * work/clone profile it merely failed to classify.
+     */
+    private static boolean isPrivateProfile(LauncherApps launcherApps, UserHandle user) {
+        if (user.equals(Process.myUserHandle())) return false;
+        String type = userType(launcherApps, user);
+        return type != null && type.toUpperCase(java.util.Locale.ROOT).contains("PRIVATE");
     }
 
     private static boolean isQuiet(UserManager um, UserHandle user) {
@@ -729,6 +753,8 @@ public final class LauncherBridge {
               .append('\t')
               .append(isQuiet(um, profile) ? '1' : '0').append('\t')
               .append(profile.equals(Process.myUserHandle()) ? '1' : '0')
+              .append('\t')
+              .append(isPrivateProfile(launcherApps, profile) ? '1' : '0')
               .append('\n');
         }
         return sb.toString();

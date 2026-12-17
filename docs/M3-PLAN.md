@@ -18,6 +18,14 @@ hardening. It does not by itself reach the PLAN.md M3 exit criteria
 (v1.0.0, budgets met on reference devices, external tester,
 signing-key backup confirmed in two places) — those stay open below.
 
+Integration status (2026-12-17, after the four track merges plus
+the integration-wiring change): tracks A/B/C/E/G and the wired
+subset of F are connected end to end in code — platform JNI for the
+new Java bridges, shell handling of every new event, search extras,
+backup ZIP/undo/rebind — and covered by host tests. None of it is
+device-verified yet: the device-test checklist, TalkBack pass and
+perf measurements below remain the gate for calling any of it done.
+
 Hard constraints unchanged: GPUI only (D1); no telemetry, reporting,
 ads, internet, or log scraping; no `INTERNET` or
 `QUERY_ALL_PACKAGES`, ever; no AccessibilityService, overlay windows,
@@ -60,26 +68,21 @@ it off deletes the data), folder/settings results.
 
 ### C. Backup / export / import completion (M2 WP9, carried over)
 
-Current state: SAF export/import of a single JSON file
-(`rustyhome-export` envelope, format v2 — see
-[BACKUP-FORMAT.md](BACKUP-FORMAT.md)); import validates, applies
-atomically, and drops imported widget placements for re-binding. Not
-yet: ZIP container, undo snapshot, widget rebind prompts, missing-app
-report/choice, Private Space opt-in inclusion.
-
-Decision needed in this track: keep the single-JSON export (simpler,
-already shipped in 0.2.0, format documented) or move to the ZIP
-container M2-PLAN originally sketched. Either way the format doc and
-the reader must agree, old exports must still import, and hostile
-input (oversize, future version, malformed JSON; zip-slip if ZIP)
-must be refused with the current layout untouched.
-
-- Export should stop carrying non-portable `appWidgetId` values
-  (currently present inside the exported layout object; import drops
-  them). Provider + profile + span + cell is the portable shape.
-- Exclusions stay: badge counts, search/frequency history, logs,
-  diagnostics, and Private Space items unless explicitly opted in
-  with a plain-language warning.
+Wired state: export envelope v3 (layout + settings + aliases,
+widget specs without host ids) in both a ZIP container
+(`manifest.json` + `layout.json`) and single-JSON form; old v1/v2
+exports and bare layout objects still import. Import validates
+end-to-end, persists an undo snapshot before replacing anything,
+reports missing apps, and queues widget specs for per-widget
+rebind prompts with home-screen placeholders. Private Space items
+are excluded by default (positively-identified profiles only) with
+an explicit opt-in switch and warning; work/clone profiles travel.
+Hostile input (oversize, future version, malformed JSON, zip-slip,
+unknown ZIP entries, forbidden history keys) is refused with the
+current layout untouched. Details: [BACKUP-FORMAT.md](BACKUP-FORMAT.md).
+Known limits: the rebind queue is in-memory (restart drops it; the
+undo snapshot persists), and there is no per-missing-app choice UI
+beyond the report.
 
 ### D. Docs / release / perf hardening (this track)
 
@@ -138,21 +141,39 @@ leaked widget IDs, idle home still schedules zero frames.
 
 ## Status checklist
 
-- [~] A. WP7 gestures + custom actions — in progress; M1 gestures
-      only on main
-- [~] B. WP8 search extras — in progress; not started on main
-- [~] C. WP9 backup/export/import completion — in progress; SAF JSON
-      export/import shipped in 0.2.0, ZIP/undo/rebind not done
+- [~] A. WP7 gestures + custom actions — configurable gestures
+      wired (shell-local `gestures.txt`, not in export yet);
+      `EXPAND_STATUS_BAR` absent without owner sign-off; device
+      verification pending
+- [~] B. WP8 search extras — wired: aliases (edit UI + storage +
+      export), opt-in frequency (off by default, off deletes the
+      file, clearable, never exported), unified shortcut/folder
+      hits (pinned shortcuts + shortcuts fetched via app menus;
+      no per-app enumeration sweep). Device verification pending
+- [~] C. WP9 backup/export/import completion — wired: ZIP + JSON,
+      envelope v3, undo snapshot + UI, rebind queue/prompts/
+      placeholders, missing-app report, Private Space exclusion
+      with opt-in. Device verification pending
 - [~] D. Docs/release/perf hardening — this plan, README
       install/verify, privacy + backup-format docs, 0.3.0 draft
       changelog/template; perf/a11y status addenda
-- [ ] E. Drawer virtualization — not started
-- [ ] F. Accessibility follow-through (G3–G16) — G1/G2 done in
-      quality-prep; rest open, device checklist unrun
-- [ ] G. Widget native resize/move handles — menu-based resize/move
-      only on main
-- [ ] WP6 remainder: work pause UI; Private Space
-      locked/unlocked/hidden verified on device
+- [~] E. Drawer virtualization — wired (visible window + overscan);
+      before/after device measurement pending
+- [~] F. Accessibility follow-through (G3–G16) — G1/G2 done in
+      quality-prep; shell track wired a G3–G14 subset and the
+      integration wired G4 announcements (status/page/search
+      count) and partial G12 font scale (rem scaling clamped
+      0.85–1.5); device checklist unrun, no item closed by static
+      review alone
+- [~] G. Widget native resize/move handles — wired: menu opens the
+      native editor, drag events snap to grid with ghost preview,
+      done commits atomically, cancel/invalid restores; menu-based
+      resize/move kept as the TalkBack path. Device verification
+      pending
+- [~] WP6 remainder: work/Private Space pause-resume UI wired via
+      `listProfiles` (incl. paused profiles with no apps);
+      Private Space locked/unlocked/hidden verified on device —
+      still open
 - [ ] Device-test checklist (M2-PLAN.md) run and recorded
 - [ ] Perf budgets measured on a reference device and recorded
       (PERFORMANCE.md §5 template); Macrobenchmark module wired or
