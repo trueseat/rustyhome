@@ -12,8 +12,8 @@
 //! See docs/M1-PLAN.md and docs/M2-PLAN.md.
 
 use gpui::{
-    div, img, prelude::*, px, rgb, rgba, App, Context, Div, ElementId, RenderImage, Window,
-    WindowOptions,
+    div, img, point, prelude::*, px, rgb, rgba, AccessibleAction, App, Context, Div, ElementId,
+    RenderImage, ScrollHandle, Toggled, Window, WindowOptions,
 };
 use rustyhome_core::badges::BadgeCounts;
 use rustyhome_core::icon_cache::{DiskIconCache, IconKey, MemoryIconCache, DEFAULT_MEMORY_BUDGET};
@@ -34,9 +34,13 @@ thread_local! {
 }
 
 const HEADER_H: f32 = 48.0;
-const DOTS_H: f32 = 28.0;
+const DOTS_H: f32 = 48.0; // 48dp page-dot touch targets (audit G7)
 const DOCK_H: f32 = 96.0;
 const LONG_PRESS_MS: u128 = 450;
+/// Drawer cell height; also the virtualization row height.
+const DRAWER_ROW_H: f32 = 92.0;
+/// Rows rendered above/below the visible drawer window.
+const DRAWER_OVERSCAN_ROWS: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -59,6 +63,174 @@ enum PressKind {
     App(AppId, Source),
     Folder(FolderId, Loc),
     Shortcut(ShortcutPlacement, Loc),
+}
+
+/// An action a configurable home-screen gesture can trigger. Only
+/// actions that already exist elsewhere in the shell are mappable;
+/// no gesture can launch an arbitrary app or reach the network.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GestureAction {
+    None,
+    OpenDrawer,
+    Search,
+    OpenSettings,
+    AddWidget,
+    NextPage,
+    PreviousPage,
+}
+
+impl GestureAction {
+    const ALL: [GestureAction; 7] = [
+        GestureAction::None,
+        GestureAction::OpenDrawer,
+        GestureAction::Search,
+        GestureAction::OpenSettings,
+        GestureAction::AddWidget,
+        GestureAction::NextPage,
+        GestureAction::PreviousPage,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            GestureAction::None => "Nothing",
+            GestureAction::OpenDrawer => "Open app drawer",
+            GestureAction::Search => "Search apps",
+            GestureAction::OpenSettings => "Open settings",
+            GestureAction::AddWidget => "Add widget",
+            GestureAction::NextPage => "Next page",
+            GestureAction::PreviousPage => "Previous page",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            GestureAction::None => "none",
+            GestureAction::OpenDrawer => "drawer",
+            GestureAction::Search => "search",
+            GestureAction::OpenSettings => "settings",
+            GestureAction::AddWidget => "widgets",
+            GestureAction::NextPage => "next-page",
+            GestureAction::PreviousPage => "previous-page",
+        }
+    }
+
+    fn parse(text: &str) -> Option<GestureAction> {
+        GestureAction::ALL
+            .into_iter()
+            .find(|action| action.as_str() == text.trim())
+    }
+
+    fn next(self) -> GestureAction {
+        let index = GestureAction::ALL
+            .iter()
+            .position(|action| *action == self)
+            .unwrap_or(0);
+        GestureAction::ALL[(index + 1) % GestureAction::ALL.len()]
+    }
+}
+
+/// Configurable home gestures. Core `Settings` has no gesture fields
+/// (and the core crate is out of scope for this track), so this is
+/// persisted shell-locally in a plain `gestures.txt` next to the
+/// layout file — same precedent as the onboarding-dismissed marker.
+/// Consequence: gestures are not part of layout export/import yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct GestureConfig {
+    swipe_up: GestureAction,
+    swipe_down: GestureAction,
+    double_tap_empty: GestureAction,
+    long_press_empty: GestureAction,
+}
+
+impl Default for GestureConfig {
+    fn default() -> Self {
+        // Preserve the pre-M3 behaviour exactly.
+        GestureConfig {
+            swipe_up: GestureAction::OpenDrawer,
+            swipe_down: GestureAction::OpenSettings,
+            double_tap_empty: GestureAction::None,
+            long_press_empty: GestureAction::None,
+        }
+    }
+}
+
+impl GestureConfig {
+    fn encode(&self) -> String {
+        format!(
+            "swipe_up={}\nswipe_down={}\ndouble_tap_empty={}\nlong_press_empty={}\n",
+            self.swipe_up.as_str(),
+            self.swipe_down.as_str(),
+            self.double_tap_empty.as_str(),
+            self.long_press_empty.as_str(),
+        )
+    }
+
+    /// Unknown keys/values are ignored (defaults kept) so a file
+    /// written by a newer build never breaks an older one.
+    fn decode(text: &str) -> GestureConfig {
+        let mut config = GestureConfig::default();
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let Some(action) = GestureAction::parse(value) else {
+                continue;
+            };
+            match key.trim() {
+                "swipe_up" => config.swipe_up = action,
+                "swipe_down" => config.swipe_down = action,
+                "double_tap_empty" => config.double_tap_empty = action,
+                "long_press_empty" => config.long_press_empty = action,
+                _ => {}
+            }
+        }
+        config
+    }
+}
+
+/// Which drawer items to render for a scroll position: the visible
+/// rows plus overscan, with spacer heights that keep the total
+/// scrollable height identical to rendering every row. Pure so the
+/// windowing maths is unit-tested without a device.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct DrawerWindow {
+    start: usize,
+    end: usize,
+    top_spacer: f32,
+    bottom_spacer: f32,
+}
+
+fn drawer_window(
+    total: usize,
+    cols: usize,
+    scroll_top: f32,
+    view_h: f32,
+    row_h: f32,
+    overscan_rows: usize,
+) -> DrawerWindow {
+    let cols = cols.max(1);
+    let total_rows = total.div_ceil(cols);
+    if total_rows == 0 || row_h <= 0.0 {
+        return DrawerWindow {
+            start: 0,
+            end: 0,
+            top_spacer: 0.0,
+            bottom_spacer: 0.0,
+        };
+    }
+    let visible_rows = ((view_h.max(row_h) / row_h).ceil() as usize).max(1);
+    let first_visible = (scroll_top.max(0.0) / row_h).floor() as usize;
+    // Clamp so a stale offset (query narrowed while scrolled deep)
+    // still shows the last full window instead of blank space.
+    let first_visible = first_visible.min(total_rows.saturating_sub(1));
+    let start_row = first_visible.saturating_sub(overscan_rows);
+    let end_row = (first_visible + visible_rows + 1 + overscan_rows).min(total_rows);
+    DrawerWindow {
+        start: (start_row * cols).min(total),
+        end: (end_row * cols).min(total),
+        top_spacer: start_row as f32 * row_h,
+        bottom_spacer: (total_rows - end_row) as f32 * row_h,
+    }
 }
 
 struct Press {
@@ -117,6 +289,12 @@ pub struct Home {
     drag: Option<Drag>,
     press_seq: u64,
     gesture_start: Option<(f32, f32, Instant)>,
+    gesture_id: u64,
+    gesture_pos: (f32, f32),
+    gesture_consumed: bool,
+    last_empty_tap: Option<((f32, f32), Instant)>,
+    gestures: GestureConfig,
+    gestures_path: Option<PathBuf>,
     page_offset: f32,
     status: String,
     status_at: Instant,
@@ -144,7 +322,13 @@ pub struct Home {
     icon_packs: Vec<platform::IconPack>,
     override_app: Option<AppId>,
     override_drawables: Vec<String>,
-    drawer_limit: usize,
+    drawer_scroll: ScrollHandle,
+    drawer_window_row: usize,
+    settings_scroll: ScrollHandle,
+    widgets_scroll: ScrollHandle,
+    override_scroll: ScrollHandle,
+    menu_scroll: ScrollHandle,
+    reset_armed: bool,
     last_drop_at: Option<Instant>,
 }
 
@@ -266,6 +450,12 @@ impl Home {
             .as_ref()
             .map(|d| d.join("onboarding-dismissed").exists())
             .unwrap_or(false);
+        let gestures_path = files_dir.as_ref().map(|d| d.join("gestures.txt"));
+        let gestures = gestures_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| GestureConfig::decode(&text))
+            .unwrap_or_default();
 
         let mut home = Home {
             screen: Screen::Home,
@@ -288,6 +478,12 @@ impl Home {
             drag: None,
             press_seq: 0,
             gesture_start: None,
+            gesture_id: 0,
+            gesture_pos: (0.0, 0.0),
+            gesture_consumed: false,
+            last_empty_tap: None,
+            gestures,
+            gestures_path,
             page_offset: 0.0,
             status: String::new(),
             status_at: Instant::now(),
@@ -314,7 +510,13 @@ impl Home {
             icon_packs: Vec::new(),
             override_app: None,
             override_drawables: Vec::new(),
-            drawer_limit: 96,
+            drawer_scroll: ScrollHandle::new(),
+            drawer_window_row: usize::MAX,
+            settings_scroll: ScrollHandle::new(),
+            widgets_scroll: ScrollHandle::new(),
+            override_scroll: ScrollHandle::new(),
+            menu_scroll: ScrollHandle::new(),
+            reset_armed: false,
             last_drop_at: None,
         };
 
@@ -369,6 +571,112 @@ impl Home {
             }
         }
         debug_assert!(self.layout.validate().is_ok());
+    }
+
+    fn save_gestures(&mut self) {
+        if let Some(path) = &self.gestures_path {
+            if let Err(e) = std::fs::write(path, self.gestures.encode()) {
+                log::error!("rustyhome: save gestures failed: {e}");
+                self.set_status("Could not save gesture settings");
+            }
+        }
+    }
+
+    /// Open the drawer at the top: a fresh open (or a new query)
+    /// must not inherit a deep scroll offset from last time.
+    fn open_drawer(&mut self, search: bool) {
+        self.screen = Screen::Drawer;
+        self.drawer_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.drawer_window_row = usize::MAX;
+        if search {
+            self.search_focused = true;
+            platform::show_keyboard();
+        }
+    }
+
+    fn run_gesture_action(&mut self, action: GestureAction) {
+        match action {
+            GestureAction::None => {}
+            GestureAction::OpenDrawer => self.open_drawer(false),
+            GestureAction::Search => self.open_drawer(true),
+            GestureAction::OpenSettings => self.screen = Screen::Settings,
+            GestureAction::AddWidget => {
+                self.load_widget_providers();
+                self.screen = Screen::Widgets;
+            }
+            GestureAction::NextPage => {
+                let next = self.page + 1;
+                self.set_page(next);
+            }
+            GestureAction::PreviousPage => {
+                if self.page > 0 {
+                    let prev = self.page - 1;
+                    self.set_page(prev);
+                }
+            }
+        }
+    }
+
+    /// Managed (work) profiles present in the current enumeration,
+    /// as (profile, paused). A profile counts as paused when every
+    /// enumerated app in it is quiet; enumeration may omit a paused
+    /// profile entirely, in which case there is nothing to show —
+    /// the resume path then is the system work-profile toggle.
+    fn managed_profiles(&self) -> Vec<(ProfileId, bool)> {
+        let mut profiles: Vec<(ProfileId, bool)> = Vec::new();
+        for (app, info) in &self.apps {
+            if !info.managed {
+                continue;
+            }
+            match profiles.iter_mut().find(|(id, _)| *id == app.profile) {
+                Some((_, paused)) => *paused = *paused && info.quiet,
+                None => profiles.push((app.profile, info.quiet)),
+            }
+        }
+        profiles.sort_by_key(|(id, _)| id.0);
+        profiles
+    }
+
+    fn toggle_profile_paused(&mut self, profile: ProfileId, paused: bool) {
+        match platform::set_profile_quiet(profile.0, !paused) {
+            Ok(()) => {
+                self.reload_apps();
+                self.prune_layout();
+                self.pin_home_icons();
+                self.set_status(if paused {
+                    "Work profile resumed"
+                } else {
+                    "Work profile paused"
+                });
+            }
+            Err(e) => self.set_status(format!("Work profile toggle failed: {e}")),
+        }
+    }
+
+    /// True when `pos` is on an empty home/dock cell (no placement,
+    /// no widget) — the target area for double-tap / long-press
+    /// empty-space gestures.
+    fn is_empty_home_pos(&self, pos: (f32, f32)) -> bool {
+        if self.screen != Screen::Home || self.menu.is_some() || self.open_folder.is_some() {
+            return false;
+        }
+        // The onboarding card overlays the top of the grid area
+        // geometrically; don't treat its taps as empty-space.
+        if !self.home_held && !self.onboarding_dismissed {
+            return false;
+        }
+        match self.loc_at(pos) {
+            Some(loc) => {
+                self.placement_at(loc).is_none()
+                    && match loc {
+                        Loc::Home { page, col, row } => {
+                            self.layout.widget_at(page, col, row).is_none()
+                        }
+                        Loc::Dock { .. } => true,
+                    }
+            }
+            None => false,
+        }
     }
 
     fn reload_apps(&mut self) {
@@ -513,6 +821,9 @@ impl Home {
 
     fn label_of(&self, app: &AppId) -> String {
         match self.apps.get(app) {
+            Some(info) if info.managed && info.quiet => {
+                format!("{} · work · paused", info.label)
+            }
             Some(info) if info.managed => format!("{} · work", info.label),
             Some(info) => info.label.clone(),
             None => app.package.clone(),
@@ -766,6 +1077,7 @@ impl Home {
         if texts.is_empty() {
             return false;
         }
+        let query_before = self.query.clone();
         for text in texts {
             match text.as_str() {
                 "\x08" => {
@@ -809,11 +1121,28 @@ impl Home {
                 _ => {}
             }
         }
+        if self.query != query_before {
+            // New result set starts at the top of the window.
+            self.drawer_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.drawer_window_row = usize::MAX;
+        }
         true
     }
 
     fn poll_platform(&mut self) -> bool {
         let mut changed = self.drain_text();
+        // Drawer windowing safety net: `on_scroll` normally drives
+        // window updates, but if a platform scroll path ever moves
+        // the offset without a ScrollEvent, re-window within one
+        // poll tick instead of showing spacer blankness.
+        if self.screen == Screen::Drawer {
+            let row = ((-f32::from(self.drawer_scroll.offset().y)).max(0.0) / DRAWER_ROW_H).floor()
+                as usize;
+            if row != self.drawer_window_row {
+                self.drawer_window_row = row;
+                changed = true;
+            }
+        }
         let held = platform::is_home_role_held();
         if held != self.home_held {
             self.home_held = held;
@@ -945,23 +1274,32 @@ impl Home {
             return;
         }
         let Some(press) = &mut self.press else {
-            // Background gesture tracking (page swipe / drawer).
+            // Background gesture tracking (page swipe / configured
+            // swipe up/down).
+            self.gesture_pos = pos;
             if let Some((sx, sy, at)) = self.gesture_start {
                 let dx = pos.0 - sx;
                 let dy = pos.1 - sy;
-                if self.screen == Screen::Home && self.menu.is_none() && self.open_folder.is_none()
+                if self.screen == Screen::Home
+                    && self.menu.is_none()
+                    && self.open_folder.is_none()
+                    && !self.gesture_consumed
                 {
-                    if dy < -90.0 && dy.abs() > dx.abs() * 1.5 && at.elapsed().as_millis() < 700 {
-                        self.screen = Screen::Drawer;
-                        self.gesture_start = None;
-                        cx.notify();
-                        return;
-                    }
-                    if dy > 90.0 && dy.abs() > dx.abs() * 1.5 && at.elapsed().as_millis() < 700 {
-                        self.screen = Screen::Settings;
-                        self.gesture_start = None;
-                        cx.notify();
-                        return;
+                    if dy.abs() > 90.0
+                        && dy.abs() > dx.abs() * 1.5
+                        && at.elapsed().as_millis() < 700
+                    {
+                        let action = if dy < 0.0 {
+                            self.gestures.swipe_up
+                        } else {
+                            self.gestures.swipe_down
+                        };
+                        if action != GestureAction::None {
+                            self.gesture_start = None;
+                            self.run_gesture_action(action);
+                            cx.notify();
+                            return;
+                        }
                     }
                     self.page_offset = dx.clamp(-120.0, 120.0);
                     cx.notify();
@@ -973,17 +1311,25 @@ impl Home {
         let dx = pos.0 - press.start.0;
         let dy = pos.1 - press.start.1;
         let dist2 = dx * dx + dy * dy;
-        // Quick swipe up from an icon opens the drawer, not a drag.
+        // Quick vertical swipe from an icon runs the configured
+        // swipe action, not a drag.
         if self.screen == Screen::Home
             && !press.menu_opened
-            && dy < -90.0
+            && dy.abs() > 90.0
             && dy.abs() > dx.abs() * 1.5
             && press.at.elapsed().as_millis() < 700
         {
-            self.press = None;
-            self.screen = Screen::Drawer;
-            cx.notify();
-            return;
+            let action = if dy < 0.0 {
+                self.gestures.swipe_up
+            } else {
+                self.gestures.swipe_down
+            };
+            if action != GestureAction::None {
+                self.press = None;
+                self.run_gesture_action(action);
+                cx.notify();
+                return;
+            }
         }
         // Horizontal page swipe before long-press.
         if self.screen == Screen::Home
@@ -1063,10 +1409,12 @@ impl Home {
             cx.notify();
             return;
         }
-        if let Some((sx, _sy, at)) = self.gesture_start.take() {
+        if let Some((sx, sy, at)) = self.gesture_start.take() {
             let dx = pos.0 - sx;
+            let dy = pos.1 - sy;
             if self.screen == Screen::Home
                 && self.press.is_none()
+                && !self.gesture_consumed
                 && dx.abs() > 60.0
                 && at.elapsed().as_millis() < 700
             {
@@ -1080,7 +1428,32 @@ impl Home {
                 cx.notify();
                 return;
             }
+            // Double-tap on empty home space. A single empty tap
+            // does nothing today, so no tap delay is needed.
+            let empty_tap = self.press.is_none()
+                && !self.gesture_consumed
+                && dx * dx + dy * dy < 24.0 * 24.0
+                && at.elapsed().as_millis() < 400
+                && self.is_empty_home_pos(pos);
+            if empty_tap && self.gestures.double_tap_empty != GestureAction::None {
+                let is_double = match self.last_empty_tap {
+                    Some(((lx, ly), lat)) => {
+                        lat.elapsed().as_millis() < 350
+                            && (pos.0 - lx).powi(2) + (pos.1 - ly).powi(2) < 48.0 * 48.0
+                    }
+                    None => false,
+                };
+                if is_double {
+                    self.last_empty_tap = None;
+                    let action = self.gestures.double_tap_empty;
+                    self.run_gesture_action(action);
+                    cx.notify();
+                    return;
+                }
+                self.last_empty_tap = Some((pos, Instant::now()));
+            }
         }
+        self.gesture_consumed = false;
         let Some(press) = self.press.take() else {
             return;
         };
@@ -1383,10 +1756,12 @@ impl Home {
             .aria_label(format!("Options for {label}"))
             .absolute()
             .top(px(0.0))
-            .right(px(2.0))
-            .size(px(28.0))
+            .right(px(0.0))
+            // 48dp touch target (audit G7); translucent so the icon
+            // underneath stays readable.
+            .size(px(48.0))
             .rounded_full()
-            .bg(rgba(0x00000055))
+            .bg(rgba(0x00000033))
             .flex()
             .items_center()
             .justify_center()
@@ -1410,6 +1785,8 @@ impl Home {
     ) -> gpui::Stateful<Div> {
         let label = self.label_of(app);
         let kind = PressKind::App(app.clone(), source);
+        let menu_kind = kind.clone();
+        let weak = cx.weak_entity();
         let click_app = app.clone();
         let mut cell = div()
             .id(ElementId::Name(
@@ -1448,7 +1825,19 @@ impl Home {
                 }
                 this.launch(&click_app);
                 cx.notify();
-            }));
+            }))
+            // Screen-reader context menu (audit G2, shell half):
+            // advertised in the tree; whether TalkBack's
+            // double-tap-and-hold reaches it depends on the
+            // accesskit_android long-click mapping, so the visible
+            // options buttons remain the guaranteed path.
+            .on_a11y_action(AccessibleAction::ShowContextMenu, move |_, _, cx| {
+                let kind = menu_kind.clone();
+                let _ = weak.update(cx, |this, cx| {
+                    this.open_menu(&kind);
+                    cx.notify();
+                });
+            });
         if self.settings.show_options_buttons {
             cell = cell.child(self.options_button(PressKind::App(app.clone(), source), &label, cx));
         }
@@ -1519,6 +1908,8 @@ impl Home {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let kind = PressKind::Shortcut(sc.clone(), loc);
+        let menu_kind = kind.clone();
+        let weak = cx.weak_entity();
         let click_sc = sc.clone();
         let mut cell = div()
             .id(ElementId::Name(
@@ -1547,7 +1938,14 @@ impl Home {
                     this.launch_shortcut_placement(&click_sc);
                     cx.notify();
                 }
-            }));
+            }))
+            .on_a11y_action(AccessibleAction::ShowContextMenu, move |_, _, cx| {
+                let kind = menu_kind.clone();
+                let _ = weak.update(cx, |this, cx| {
+                    this.open_menu(&kind);
+                    cx.notify();
+                });
+            });
         if self.settings.show_options_buttons {
             cell = cell.child(self.options_button(
                 PressKind::Shortcut(sc.clone(), loc),
@@ -1585,10 +1983,19 @@ impl Home {
             .map(|f| f.name.clone())
             .unwrap_or_else(|| "Folder".into());
         let kind = PressKind::Folder(id, loc);
+        let menu_kind = kind.clone();
+        let weak = cx.weak_entity();
+        let item_count = self
+            .layout
+            .folders
+            .get(&id)
+            .map(|f| f.items.len())
+            .unwrap_or(0);
         let mut cell = div()
             .id(ElementId::Name(format!("folder-{}", id.0).into()))
             .role(gpui::Role::Button)
-            .aria_label(format!("Folder {name}"))
+            .aria_label(format!("Folder {name}, {item_count} apps"))
+            .aria_expanded(self.open_folder == Some(id))
             .relative()
             .flex()
             .flex_col()
@@ -1628,7 +2035,14 @@ impl Home {
                     this.open_folder = Some(id);
                     cx.notify();
                 }
-            }));
+            }))
+            .on_a11y_action(AccessibleAction::ShowContextMenu, move |_, _, cx| {
+                let kind = menu_kind.clone();
+                let _ = weak.update(cx, |this, cx| {
+                    this.open_menu(&kind);
+                    cx.notify();
+                });
+            });
         if self.settings.show_options_buttons {
             cell = cell.child(self.options_button(PressKind::Folder(id, loc), &name, cx));
         }
@@ -1654,7 +2068,7 @@ impl Home {
         h: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
-        match placement {
+        let cell = match placement {
             Placement::App(app) => self.app_cell(
                 app,
                 Source::Home(loc),
@@ -1669,7 +2083,80 @@ impl Home {
             Placement::Shortcut(sc) => {
                 self.shortcut_cell(sc, loc, w, h, self.settings.show_home_labels, cx)
             }
+        };
+        match loc {
+            Loc::Home { col, row, .. } => cell
+                .aria_row_index(row as usize)
+                .aria_column_index(col as usize),
+            Loc::Dock { slot } => cell
+                .aria_position_in_set(slot + 1)
+                .aria_size_of_set(self.layout.grid.dock_slots as usize),
         }
+    }
+
+    /// Static text as a real accessibility node (audit G9): plain
+    /// GPUI text produces no node, so headings/labels were silent.
+    fn heading(&self, id: &str, text: String, level: usize) -> gpui::Stateful<Div> {
+        div()
+            .id(ElementId::Name(id.to_string().into()))
+            .role(gpui::Role::Heading)
+            .aria_level(level)
+            .aria_label(text.clone())
+            .text_color(rgb(0xffffff))
+            .child(text)
+    }
+
+    fn label_node(&self, id: &str, text: String) -> gpui::Stateful<Div> {
+        div()
+            .id(ElementId::Name(id.to_string().into()))
+            .role(gpui::Role::Label)
+            .aria_label(text.clone())
+            .child(text)
+    }
+
+    /// Scroll container semantics (audit G3): ScrollView role plus
+    /// ScrollUp/ScrollDown actions driving the tracked handle by
+    /// most of a page, so TalkBack scroll gestures have a target.
+    fn scrollable(
+        &self,
+        el: gpui::Stateful<Div>,
+        label: String,
+        handle: ScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let page = (self.viewport.1 * 0.7).max(200.0);
+        let down_handle = handle.clone();
+        let up_handle = handle.clone();
+        let weak_down = cx.weak_entity();
+        let weak_up = cx.weak_entity();
+        let scroll_by = |handle: &ScrollHandle, delta: f32| {
+            let offset = handle.offset();
+            let max = handle.max_offset();
+            let min_y = if f32::from(max.y) > 0.0 {
+                -f32::from(max.y)
+            } else {
+                f32::from(offset.y) + delta
+            };
+            let y = (f32::from(offset.y) + delta).clamp(min_y.min(0.0), 0.0);
+            handle.set_offset(point(offset.x, px(y)));
+        };
+        el.role(gpui::Role::ScrollView)
+            .aria_label(label)
+            .track_scroll(&handle)
+            .on_a11y_action(AccessibleAction::ScrollDown, move |_, _, cx| {
+                scroll_by(&down_handle, -page);
+                let _ = weak_down.update(cx, |this, cx| {
+                    this.drawer_window_row = usize::MAX;
+                    cx.notify();
+                });
+            })
+            .on_a11y_action(AccessibleAction::ScrollUp, move |_, _, cx| {
+                scroll_by(&up_handle, page);
+                let _ = weak_up.update(cx, |this, cx| {
+                    this.drawer_window_row = usize::MAX;
+                    cx.notify();
+                });
+            })
     }
 
     fn chip(
@@ -1683,10 +2170,16 @@ impl Home {
             .id(ElementId::Name(id.to_string().into()))
             .role(gpui::Role::Button)
             .aria_label(label.clone())
+            // 48dp minimum touch target (audit G7).
+            .min_h(px(48.0))
+            .min_w(px(48.0))
             .px_4()
             .py_2()
+            .flex()
+            .items_center()
+            .justify_center()
             .rounded_full()
-            .bg(rgba(0xffffff2e))
+            .bg(rgba(0xffffff40))
             .text_sm()
             .text_color(rgb(0xffffff))
             .child(label)
@@ -1708,12 +2201,78 @@ impl Home {
             .role(gpui::Role::Button)
             .aria_label(label.clone())
             .w_full()
+            .min_h(px(48.0))
+            .flex()
+            .items_center()
             .px_4()
             .py_3()
             .rounded_lg()
             .bg(rgba(0xffffff14))
             .text_color(rgb(0xffffff))
             .child(label)
+            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                action(this, cx);
+                cx.notify();
+            }))
+    }
+}
+
+impl Home {
+    /// Menu row whose spoken label carries more context than the
+    /// visible text (e.g. which app a shortcut belongs to, G9).
+    fn menu_row_aria(
+        &self,
+        id: String,
+        label: String,
+        aria: String,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id(ElementId::Name(id.into()))
+            .role(gpui::Role::Button)
+            .aria_label(aria)
+            .w_full()
+            .min_h(px(48.0))
+            .flex()
+            .items_center()
+            .px_4()
+            .py_3()
+            .rounded_lg()
+            .bg(rgba(0xffffff14))
+            .text_color(rgb(0xffffff))
+            .child(label)
+            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                action(this, cx);
+                cx.notify();
+            }))
+    }
+
+    /// Boolean setting as a real Switch with toggled state (G8),
+    /// instead of a Button with the state baked into its label.
+    fn switch_row(
+        &self,
+        id: &str,
+        label: &str,
+        on: bool,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id(ElementId::Name(id.to_string().into()))
+            .role(gpui::Role::Switch)
+            .aria_label(label.to_string())
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .w_full()
+            .min_h(px(48.0))
+            .flex()
+            .items_center()
+            .px_4()
+            .py_3()
+            .rounded_lg()
+            .bg(rgba(0xffffff14))
+            .text_color(rgb(0xffffff))
+            .child(format!("{label}: {}", if on { "on" } else { "off" }))
             .on_click(cx.listener(move |this, _ev, _win, cx| {
                 action(this, cx);
                 cx.notify();
@@ -1739,6 +2298,15 @@ impl Home {
         let page = self.page.min(self.layout.pages.len() - 1);
 
         let mut grid = div()
+            .id("home-grid")
+            .role(gpui::Role::Grid)
+            .aria_label(format!(
+                "Home screen page {} of {}",
+                page + 1,
+                self.layout.pages.len()
+            ))
+            .aria_row_count(rows as usize)
+            .aria_column_count(cols as usize)
             .flex()
             .flex_col()
             .w_full()
@@ -1763,7 +2331,6 @@ impl Home {
             .flex_row()
             .items_center()
             .justify_center()
-            .gap_2()
             .h(px(DOTS_H));
         for i in 0..self.layout.pages.len() {
             let active = i == page;
@@ -1771,14 +2338,26 @@ impl Home {
                 div()
                     .id(ElementId::Name(format!("dot-{i}").into()))
                     .role(gpui::Role::Button)
-                    .aria_label(format!("Page {}", i + 1))
-                    .size(px(if active { 9.0 } else { 7.0 }))
-                    .rounded_full()
-                    .bg(if active {
-                        rgba(0xffffffff)
-                    } else {
-                        rgba(0xffffff55)
-                    })
+                    .aria_label(format!("Page {} of {}", i + 1, self.layout.pages.len()))
+                    .aria_selected(active)
+                    .aria_position_in_set(i + 1)
+                    .aria_size_of_set(self.layout.pages.len())
+                    // 48dp hit area around the small visual dot (G7).
+                    .size(px(48.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .size(px(if active { 10.0 } else { 8.0 }))
+                            .rounded_full()
+                            .bg(if active {
+                                rgba(0xffffffff)
+                            } else {
+                                // Raised alpha for contrast (G14).
+                                rgba(0xffffff99)
+                            }),
+                    )
                     .on_click(cx.listener(move |this, _ev, _win, cx| {
                         this.set_page(i);
                         cx.notify();
@@ -1789,6 +2368,9 @@ impl Home {
         let dock_slots = self.layout.grid.dock_slots;
         let dock_w = (self.viewport.0 - 32.0) / dock_slots as f32;
         let mut dock = div()
+            .id("dock")
+            .role(gpui::Role::Group)
+            .aria_label("Dock")
             .flex()
             .flex_row()
             .mx_4()
@@ -1817,13 +2399,22 @@ impl Home {
                     .flex_col()
                     .gap_2()
                     .child(
-                        div()
-                            .text_color(rgb(0xffffff))
-                            .child("Make rustyhome your home app"),
+                        self.heading(
+                            "onboard-title",
+                            "Make rustyhome your home app".into(),
+                            1,
+                        )
+                        .text_lg(),
                     )
-                    .child(div().text_xs().text_color(rgb(0xbbbbbb)).child(
-                        "No tracking, no ads, no internet permission. Layout stays on this device.",
-                    ))
+                    .child(
+                        self.label_node(
+                            "onboard-body",
+                            "No tracking, no ads, no internet permission. Layout stays on this device."
+                                .into(),
+                        )
+                        .text_xs()
+                        .text_color(rgb(0xd8d8d8)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1859,7 +2450,7 @@ impl Home {
     }
 
     fn render_drawer(&self, cx: &mut Context<Self>) -> Div {
-        let cols = self.layout.grid.cols.max(4);
+        let cols = self.layout.grid.cols.max(4) as usize;
         let cw = (self.viewport.0 - 16.0) / cols as f32;
         let hits = self.index.query(&self.query, 0);
         let search_label = if self.query.is_empty() {
@@ -1867,99 +2458,156 @@ impl Home {
         } else {
             self.query.clone()
         };
+        // True windowing (replaces the old 96-item render cap):
+        // only the visible rows plus overscan exist as elements —
+        // and therefore in the accessibility tree — while spacers
+        // preserve the full scroll height. The window follows the
+        // tracked scroll handle; `on_scroll` re-renders only when
+        // the first visible row changes, so GPUI's own scroll
+        // translation handles movement within a row.
+        let view_h = (self.viewport.1 - self.insets.top.max(20.0) - HEADER_H - 120.0).max(200.0);
+        let scroll_top = -f32::from(self.drawer_scroll.offset().y);
+        let window = drawer_window(
+            hits.len(),
+            cols,
+            scroll_top,
+            view_h,
+            DRAWER_ROW_H,
+            DRAWER_OVERSCAN_ROWS,
+        );
         let mut grid = div()
             .id("drawer-grid")
             .flex()
-            .flex_wrap()
+            .flex_col()
             .w_full()
             .px_2()
             .overflow_y_scroll()
-            .flex_1();
-        // Render cap instead of full virtualization: GPUI scroll
-        // container + bounded element count; search narrows anyway.
-        for hit in hits.iter().take(self.drawer_limit) {
-            grid = grid.child(self.app_cell(
-                &hit.app,
-                Source::Drawer,
-                cw,
-                92.0,
-                self.settings.show_drawer_labels,
-                cx,
-            ));
+            .flex_1()
+            .on_scroll(cx.listener(|this, _ev, _win, cx| {
+                let row = ((-f32::from(this.drawer_scroll.offset().y)).max(0.0) / DRAWER_ROW_H)
+                    .floor() as usize;
+                if row != this.drawer_window_row {
+                    this.drawer_window_row = row;
+                    cx.notify();
+                }
+            }));
+        if window.top_spacer > 0.0 {
+            grid = grid.child(div().w_full().h(px(window.top_spacer)));
         }
-        if hits.len() > self.drawer_limit {
-            let remaining = hits.len() - self.drawer_limit;
-            grid = grid.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .py_3()
-                    .child(self.chip(
-                        "drawer-more",
-                        format!("Show more ({remaining} more)"),
+        let mut index = window.start;
+        while index < window.end {
+            let mut row_el = div().flex().flex_row().w_full().h(px(DRAWER_ROW_H));
+            for _ in 0..cols {
+                if index >= window.end {
+                    break;
+                }
+                let hit = &hits[index];
+                row_el = row_el.child(
+                    self.app_cell(
+                        &hit.app,
+                        Source::Drawer,
+                        cw,
+                        DRAWER_ROW_H,
+                        self.settings.show_drawer_labels,
                         cx,
-                        |this, _cx| {
-                            this.drawer_limit += 96;
-                        },
-                    )),
-            );
+                    )
+                    .aria_position_in_set(index + 1)
+                    .aria_size_of_set(hits.len())
+                    .aria_row_index(index / cols)
+                    .aria_column_index(index % cols),
+                );
+                index += 1;
+            }
+            grid = grid.child(row_el);
+        }
+        if window.bottom_spacer > 0.0 {
+            grid = grid.child(div().w_full().h(px(window.bottom_spacer)));
         }
         if hits.is_empty() {
             grid = grid.child(
-                div()
-                    .w_full()
-                    .py_8()
-                    .text_center()
-                    .text_color(rgb(0xcccccc))
-                    .child(format!("No apps match “{}”", self.query)),
+                self.label_node(
+                    "drawer-empty",
+                    format!("No apps match \u{201c}{}\u{201d}", self.query),
+                )
+                .w_full()
+                .py_8()
+                .text_center()
+                .text_color(rgb(0xd8d8d8)),
             );
         }
+        let grid = self.scrollable(
+            grid,
+            format!("App drawer, {} apps", hits.len()),
+            self.drawer_scroll.clone(),
+            cx,
+        );
+        let mut search_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .mx_4()
+            .my_2()
+            .child(
+                div()
+                    .id("search")
+                    .role(gpui::Role::SearchInput)
+                    .aria_label("Search apps")
+                    .aria_value(self.query.clone())
+                    .aria_placeholder("Search apps")
+                    .flex_1()
+                    .min_h(px(48.0))
+                    .flex()
+                    .items_center()
+                    .px_4()
+                    .py_3()
+                    .rounded_full()
+                    .bg(rgba(0xffffff40))
+                    .text_color(rgb(0xffffff))
+                    .child(search_label)
+                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                        this.search_focused = true;
+                        platform::show_keyboard();
+                        cx.notify();
+                    })),
+            );
+        if !self.query.is_empty() {
+            // Clear-query control (audit G13).
+            search_row =
+                search_row.child(self.chip("search-clear", "Clear".into(), cx, |this, _cx| {
+                    this.query.clear();
+                    this.drawer_scroll.set_offset(point(px(0.0), px(0.0)));
+                    this.drawer_window_row = usize::MAX;
+                }));
+        }
+        search_row =
+            search_row.child(self.chip("drawer-close", "Close".into(), cx, |this, _cx| {
+                this.screen = Screen::Home;
+                this.query.clear();
+                this.search_focused = false;
+                platform::hide_keyboard();
+            }));
+        let paused_note = if self.managed_profiles().iter().any(|(_, paused)| *paused) {
+            " · work profile paused"
+        } else {
+            ""
+        };
         div()
             .flex()
             .flex_col()
             .w_full()
             .flex_1()
+            .child(search_row)
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .mx_4()
-                    .my_2()
-                    .child(
-                        div()
-                            .id("search")
-                            .role(gpui::Role::TextInput)
-                            .aria_label("Search apps")
-                            .flex_1()
-                            .px_4()
-                            .py_3()
-                            .rounded_full()
-                            .bg(rgba(0xffffff2e))
-                            .text_color(rgb(0xffffff))
-                            .child(search_label)
-                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                this.search_focused = true;
-                                platform::show_keyboard();
-                                cx.notify();
-                            })),
-                    )
-                    .child(self.chip("drawer-close", "Close".into(), cx, |this, _cx| {
-                        this.screen = Screen::Home;
-                        this.query.clear();
-                        this.search_focused = false;
-                        platform::hide_keyboard();
-                    })),
-            )
-            .child(
-                div()
-                    .px_4()
-                    .pb_1()
-                    .text_xs()
-                    .text_color(rgb(0xaaaaaa))
-                    .child(format!("{} apps · long-press for options", hits.len())),
+                self.label_node(
+                    "drawer-count",
+                    format!("{} apps · long-press for options{paused_note}", hits.len()),
+                )
+                .px_4()
+                .pb_1()
+                .text_xs()
+                // Raised from #aaaaaa (3.1:1 on scrim) for AA (G14).
+                .text_color(rgb(0xd0d0d0)),
             )
             .child(grid)
     }
@@ -1989,7 +2637,7 @@ impl Home {
             .pb_4()
             .overflow_y_scroll()
             .flex_1()
-            .child(div().text_lg().text_color(rgb(0xffffff)).child("Settings"))
+            .child(self.heading("settings-title", "Settings".into(), 1).text_lg())
             .child(self.menu_row(
                 "set-cols".into(),
                 format!("Home columns: {} (tap to change)", g.cols),
@@ -2032,24 +2680,20 @@ impl Home {
                     this.save();
                 },
             ))
-            .child(self.menu_row(
-                "set-home-labels".into(),
-                format!(
-                    "Home labels: {}",
-                    if self.settings.show_home_labels { "on" } else { "off" }
-                ),
+            .child(self.switch_row(
+                "set-home-labels",
+                "Home labels",
+                self.settings.show_home_labels,
                 cx,
                 |this, _cx| {
                     this.settings.show_home_labels = !this.settings.show_home_labels;
                     this.save();
                 },
             ))
-            .child(self.menu_row(
-                "set-drawer-labels".into(),
-                format!(
-                    "Drawer labels: {}",
-                    if self.settings.show_drawer_labels { "on" } else { "off" }
-                ),
+            .child(self.switch_row(
+                "set-drawer-labels",
+                "Drawer labels",
+                self.settings.show_drawer_labels,
                 cx,
                 |this, _cx| {
                     this.settings.show_drawer_labels = !this.settings.show_drawer_labels;
@@ -2072,12 +2716,10 @@ impl Home {
                     this.save();
                 },
             ))
-            .child(self.menu_row(
-                "set-themed".into(),
-                format!(
-                    "Themed icons: {}",
-                    if self.settings.themed_icons { "on" } else { "off" }
-                ),
+            .child(self.switch_row(
+                "set-themed",
+                "Themed icons",
+                self.settings.themed_icons,
                 cx,
                 |this, _cx| {
                     this.settings.themed_icons = !this.settings.themed_icons;
@@ -2085,21 +2727,58 @@ impl Home {
                     this.save();
                 },
             ))
-            .child(self.menu_row(
-                "set-options-buttons".into(),
-                format!(
-                    "Options buttons on icons (TalkBack menus): {}",
-                    if self.settings.show_options_buttons {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                ),
+            .child(self.switch_row(
+                "set-options-buttons",
+                "Options buttons on icons (TalkBack menus)",
+                self.settings.show_options_buttons,
                 cx,
                 |this, _cx| {
                     this.settings.show_options_buttons =
                         !this.settings.show_options_buttons;
                     this.save();
+                },
+            ))
+            .child(self.heading("settings-gestures", "Gestures".into(), 2))
+            .child(self.menu_row(
+                "set-gesture-swipe-up".into(),
+                format!("Swipe up: {}", self.gestures.swipe_up.label()),
+                cx,
+                |this, _cx| {
+                    this.gestures.swipe_up = this.gestures.swipe_up.next();
+                    this.save_gestures();
+                },
+            ))
+            .child(self.menu_row(
+                "set-gesture-swipe-down".into(),
+                format!("Swipe down: {}", self.gestures.swipe_down.label()),
+                cx,
+                |this, _cx| {
+                    this.gestures.swipe_down = this.gestures.swipe_down.next();
+                    this.save_gestures();
+                },
+            ))
+            .child(self.menu_row(
+                "set-gesture-double-tap".into(),
+                format!(
+                    "Double-tap empty space: {}",
+                    self.gestures.double_tap_empty.label()
+                ),
+                cx,
+                |this, _cx| {
+                    this.gestures.double_tap_empty = this.gestures.double_tap_empty.next();
+                    this.save_gestures();
+                },
+            ))
+            .child(self.menu_row(
+                "set-gesture-long-press".into(),
+                format!(
+                    "Long-press empty space: {}",
+                    self.gestures.long_press_empty.label()
+                ),
+                cx,
+                |this, _cx| {
+                    this.gestures.long_press_empty = this.gestures.long_press_empty.next();
+                    this.save_gestures();
                 },
             ))
             .child(self.menu_row(
@@ -2111,16 +2790,10 @@ impl Home {
                     this.screen = Screen::Widgets;
                 },
             ))
-            .child(self.menu_row(
-                "set-badges".into(),
-                format!(
-                    "Notification badges: {} (count only, on-device)",
-                    if self.settings.badges_enabled {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                ),
+            .child(self.switch_row(
+                "set-badges",
+                "Notification badges (count only, on-device)",
+                self.settings.badges_enabled,
                 cx,
                 |this, _cx| {
                     this.settings.badges_enabled = !this.settings.badges_enabled;
@@ -2247,33 +2920,73 @@ impl Home {
             .child(self.menu_row("set-home-settings".into(), "System home settings…".into(), cx, |_this, _cx| {
                 platform::open_home_settings();
             }))
-            .child(self.menu_row("set-reset".into(), "Reset layout to defaults".into(), cx, |this, _cx| {
-                for w in &this.layout.widgets {
-                    platform::delete_widget(w.app_widget_id);
-                }
-                this.layout = seed_layout(&this.apps);
-                this.page = 0;
-                this.after_layout_change();
-                this.set_status("Layout reset");
-            }))
+            .child(self.menu_row(
+                "set-reset".into(),
+                if self.reset_armed {
+                    "Tap again to confirm reset (layout and widgets are removed)".into()
+                } else {
+                    "Reset layout to defaults".into()
+                },
+                cx,
+                |this, _cx| {
+                    if !this.reset_armed {
+                        this.reset_armed = true;
+                        this.set_status("Tap reset again to confirm");
+                        return;
+                    }
+                    this.reset_armed = false;
+                    for w in &this.layout.widgets {
+                        platform::delete_widget(w.app_widget_id);
+                    }
+                    this.layout = seed_layout(&this.apps);
+                    this.page = 0;
+                    this.after_layout_change();
+                    this.set_status("Layout reset");
+                },
+            ))
             .child(
-                div()
-                    .pt_2()
-                    .text_xs()
-                    .text_color(rgb(0xaaaaaa))
-                    .child(format!("Diagnostics (local only): {diag}")),
+                self.label_node(
+                    "settings-diagnostics",
+                    format!("Diagnostics (local only): {diag}"),
+                )
+                .pt_2()
+                .text_xs()
+                .text_color(rgb(0xd0d0d0)),
             )
             .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0xaaaaaa))
-                    .child("Privacy: no tracking, no reporting, no ads, no internet permission, no log scraping. Badges are opt-in and count-only. Layout and icon cache stay on this device."),
+                self.label_node(
+                    "settings-privacy",
+                    "Privacy: no tracking, no reporting, no ads, no internet permission, no log scraping. Badges are opt-in and count-only. Layout and icon cache stay on this device."
+                        .into(),
+                )
+                .text_xs()
+                .text_color(rgb(0xd0d0d0)),
             )
+            ;
+        let managed = self.managed_profiles();
+        for (profile, paused) in managed.iter().copied() {
+            let label = if managed.len() > 1 {
+                format!("Work profile {}", profile.0)
+            } else {
+                "Work profile".to_string()
+            };
+            col = col.child(self.switch_row(
+                &format!("set-work-profile-{}", profile.0),
+                &label,
+                !paused,
+                cx,
+                move |this, _cx| {
+                    this.toggle_profile_paused(profile, paused);
+                },
+            ));
+        }
+        col = col
             .child(self.chip("settings-close", "Back".into(), cx, |this, _cx| {
                 this.screen = Screen::Home;
-            }));
-        col = col.child(div().h(px(8.0)));
-        col
+                this.reset_armed = false;
+            }))
+            .child(div().h(px(8.0)));
+        self.scrollable(col, "Settings".into(), self.settings_scroll.clone(), cx)
     }
 
     fn render_widgets(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
@@ -2287,24 +3000,23 @@ impl Home {
             .overflow_y_scroll()
             .flex_1()
             .child(
-                div()
-                    .text_lg()
-                    .text_color(rgb(0xffffff))
-                    .child("Add widget"),
+                self.heading("widgets-title", "Add widget".into(), 1)
+                    .text_lg(),
             )
             .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0xaaaaaa))
-                    .child("Widgets run in their own app; rustyhome only hosts them."),
+                self.label_node(
+                    "widgets-note",
+                    "Widgets run in their own app; rustyhome only hosts them.".into(),
+                )
+                .text_xs()
+                .text_color(rgb(0xd0d0d0)),
             );
         if self.widget_providers.is_empty() {
             col = col.child(
-                div()
+                self.label_node("widgets-empty", "No widget providers found".into())
                     .py_8()
                     .text_center()
-                    .text_color(rgb(0xcccccc))
-                    .child("No widget providers found"),
+                    .text_color(rgb(0xd8d8d8)),
             );
         }
         for provider in &self.widget_providers {
@@ -2323,6 +3035,7 @@ impl Home {
                 .flex_row()
                 .items_center()
                 .gap_3()
+                .min_h(px(48.0))
                 .w_full()
                 .px_4()
                 .py_3()
@@ -2348,9 +3061,10 @@ impl Home {
                 cx.notify();
             })));
         }
-        col.child(self.chip("widgets-close", "Back".into(), cx, |this, _cx| {
+        let col = col.child(self.chip("widgets-close", "Back".into(), cx, |this, _cx| {
             this.screen = Screen::Home;
-        }))
+        }));
+        self.scrollable(col, "Add widget".into(), self.widgets_scroll.clone(), cx)
     }
 
     fn render_override_picker(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
@@ -2370,16 +3084,19 @@ impl Home {
             .overflow_y_scroll()
             .flex_1()
             .child(
-                div()
-                    .text_lg()
-                    .text_color(rgb(0xffffff))
-                    .child(format!("Icon for {app_label}")),
+                self.heading("override-title", format!("Icon for {app_label}"), 1)
+                    .text_lg(),
             )
             .child(
                 div()
                     .id("override-search")
-                    .role(gpui::Role::TextInput)
+                    .role(gpui::Role::SearchInput)
                     .aria_label("Filter icons")
+                    .aria_value(self.query.clone())
+                    .aria_placeholder("Filter icons")
+                    .min_h(px(48.0))
+                    .flex()
+                    .items_center()
                     .px_4()
                     .py_3()
                     .rounded_full()
@@ -2437,11 +3154,22 @@ impl Home {
                 },
             ));
         }
-        col.child(self.chip("override-close", "Back".into(), cx, |this, _cx| {
+        if !self.query.is_empty() {
+            col = col.child(self.chip(
+                "override-clear-query",
+                "Clear filter".into(),
+                cx,
+                |this, _cx| {
+                    this.query.clear();
+                },
+            ));
+        }
+        let col = col.child(self.chip("override-close", "Back".into(), cx, |this, _cx| {
             this.screen = Screen::Home;
             this.query.clear();
             platform::hide_keyboard();
-        }))
+        }));
+        self.scrollable(col, "Icon picker".into(), self.override_scroll.clone(), cx)
     }
 
     fn render_widget_menu(&self, id: i32, cx: &mut Context<Self>) -> Div {
@@ -2451,157 +3179,204 @@ impl Home {
             .map(|w| format!("Widget · {}", w.provider_package))
             .unwrap_or_else(|| "Widget".into());
         let mut panel = div()
+            .id("widget-menu")
             .mx_4()
             .mb_4()
             .p_4()
+            .max_h(px((self.viewport.1 * 0.85).max(240.0)))
+            .overflow_y_scroll()
             .rounded_3xl()
             .bg(rgba(0x1c1c22f5))
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_lg().text_color(rgb(0xffffff)).child(title));
+            .child(self.heading("widget-menu-title", title, 1).text_lg());
         if let Some(w) = widget {
             let (sc, sr, page, col, row) = (w.span_cols, w.span_rows, w.page, w.col, w.row);
-            let actions: Vec<(String, String, Box<dyn Fn(&mut Self)>)> = vec![
-                (
-                    "w-wider".into(),
-                    format!("Wider ({sc} cols)"),
-                    Box::new(move |this: &mut Self| {
-                        if let Err(e) = this.layout.resize_widget(id, sc + 1, sr) {
-                            this.set_status(format!("Resize failed: {e}"));
-                        } else {
+            let grid = self.layout.grid;
+            panel = panel.child(
+                self.label_node(
+                    "widget-menu-summary",
+                    format!(
+                        "Size {sc} by {sr} cells · page {} · column {} · row {}",
+                        page + 1,
+                        col + 1,
+                        row + 1
+                    ),
+                )
+                .text_xs()
+                .text_color(rgb(0xd0d0d0)),
+            );
+            // Boundary actions stay visible but explain themselves
+            // instead of silently doing nothing; successes report
+            // the new size/position (also the TalkBack feedback,
+            // since the panel stays open while adjusting).
+            type WidgetAction = Box<dyn Fn(&mut Home)>;
+            let resize = |label: String, cols: u8, rows: u8, blocked: Option<&'static str>| {
+                let action: WidgetAction = Box::new(move |this: &mut Self| {
+                    if let Some(why) = blocked {
+                        this.set_status(why);
+                        return;
+                    }
+                    match this.layout.resize_widget(id, cols, rows) {
+                        Ok(()) => {
                             this.after_layout_change();
+                            this.set_status(format!("Widget size {cols} by {rows}"));
                         }
-                    }),
-                ),
-                (
-                    "w-narrower".into(),
-                    "Narrower".into(),
-                    Box::new(move |this: &mut Self| {
-                        if sc > 1 {
-                            if let Err(e) = this.layout.resize_widget(id, sc - 1, sr) {
-                                this.set_status(format!("Resize failed: {e}"));
-                            } else {
+                        Err(e) => this.set_status(format!("Resize failed: {e}")),
+                    }
+                });
+                (label, action)
+            };
+            let move_to =
+                |label: String, target: (usize, u8, u8), blocked: Option<&'static str>| {
+                    let action: WidgetAction = Box::new(move |this: &mut Self| {
+                        if let Some(why) = blocked {
+                            this.set_status(why);
+                            return;
+                        }
+                        match this.layout.move_widget(id, target.0, target.1, target.2) {
+                            Ok(()) => {
+                                this.page = target.0;
                                 this.after_layout_change();
+                                this.set_status(format!(
+                                    "Widget moved to page {}, column {}, row {}",
+                                    target.0 + 1,
+                                    target.1 + 1,
+                                    target.2 + 1
+                                ));
                             }
+                            Err(e) => this.set_status(format!("Move failed: {e}")),
                         }
-                    }),
+                    });
+                    (label, action)
+                };
+            panel = panel.child(self.heading("widget-menu-size", "Size".into(), 2));
+            let size_actions = vec![
+                resize(
+                    format!("Wider (now {sc} columns)"),
+                    sc + 1,
+                    sr,
+                    (col + sc >= grid.cols).then_some("Already at the right edge"),
                 ),
-                (
-                    "w-taller".into(),
-                    format!("Taller ({sr} rows)"),
-                    Box::new(move |this: &mut Self| {
-                        if let Err(e) = this.layout.resize_widget(id, sc, sr + 1) {
-                            this.set_status(format!("Resize failed: {e}"));
-                        } else {
-                            this.after_layout_change();
-                        }
-                    }),
+                resize(
+                    format!("Narrower (now {sc} columns)"),
+                    sc.saturating_sub(1).max(1),
+                    sr,
+                    (sc <= 1).then_some("Already 1 column wide"),
                 ),
-                (
-                    "w-shorter".into(),
-                    "Shorter".into(),
-                    Box::new(move |this: &mut Self| {
-                        if sr > 1 {
-                            if let Err(e) = this.layout.resize_widget(id, sc, sr - 1) {
-                                this.set_status(format!("Resize failed: {e}"));
-                            } else {
-                                this.after_layout_change();
-                            }
-                        }
-                    }),
+                resize(
+                    format!("Taller (now {sr} rows)"),
+                    sc,
+                    sr + 1,
+                    (row + sr >= grid.rows).then_some("Already at the bottom edge"),
                 ),
-                (
-                    "w-left".into(),
-                    "Move left".into(),
-                    Box::new(move |this: &mut Self| {
-                        if col > 0 {
-                            if let Err(e) = this.layout.move_widget(id, page, col - 1, row) {
-                                this.set_status(format!("Move failed: {e}"));
-                            } else {
-                                this.after_layout_change();
-                            }
-                        }
-                    }),
-                ),
-                (
-                    "w-right".into(),
-                    "Move right".into(),
-                    Box::new(move |this: &mut Self| {
-                        if let Err(e) = this.layout.move_widget(id, page, col + 1, row) {
-                            this.set_status(format!("Move failed: {e}"));
-                        } else {
-                            this.after_layout_change();
-                        }
-                    }),
-                ),
-                (
-                    "w-up".into(),
-                    "Move up".into(),
-                    Box::new(move |this: &mut Self| {
-                        if row > 0 {
-                            if let Err(e) = this.layout.move_widget(id, page, col, row - 1) {
-                                this.set_status(format!("Move failed: {e}"));
-                            } else {
-                                this.after_layout_change();
-                            }
-                        }
-                    }),
-                ),
-                (
-                    "w-down".into(),
-                    "Move down".into(),
-                    Box::new(move |this: &mut Self| {
-                        if let Err(e) = this.layout.move_widget(id, page, col, row + 1) {
-                            this.set_status(format!("Move failed: {e}"));
-                        } else {
-                            this.after_layout_change();
-                        }
-                    }),
-                ),
-                (
-                    "w-next-page".into(),
-                    "Move to next page".into(),
-                    Box::new(move |this: &mut Self| {
-                        let target = if page + 1 < this.layout.pages.len() {
-                            page + 1
-                        } else {
-                            this.layout.add_page()
-                        };
-                        match this.layout.first_free_rect(target, sc, sr) {
-                            Some((c, r)) => {
-                                if this.layout.move_widget(id, target, c, r).is_ok() {
-                                    this.page = target;
-                                    this.after_layout_change();
-                                }
-                            }
-                            None => this.set_status("Next page has no room"),
-                        }
-                    }),
-                ),
-                (
-                    "w-remove".into(),
-                    "Remove widget".into(),
-                    Box::new(move |this: &mut Self| {
-                        this.layout.remove_widget(id);
-                        platform::delete_widget(id);
-                        this.widget_menu = None;
-                        this.after_layout_change();
-                        this.set_status("Widget removed");
-                    }),
+                resize(
+                    format!("Shorter (now {sr} rows)"),
+                    sc,
+                    sr.saturating_sub(1).max(1),
+                    (sr <= 1).then_some("Already 1 row tall"),
                 ),
             ];
-            for (row_id, label, action) in actions {
-                panel = panel.child(self.menu_row(row_id, label, cx, move |this, _cx| {
-                    action(this);
-                }));
+            for (i, (label, action)) in size_actions.into_iter().enumerate() {
+                panel = panel.child(self.menu_row(
+                    format!("w-size-{i}"),
+                    label,
+                    cx,
+                    move |this, _cx| {
+                        action(this);
+                    },
+                ));
             }
+            panel = panel.child(self.heading("widget-menu-move", "Move".into(), 2));
+            let mut move_actions = vec![
+                move_to(
+                    "Move left".into(),
+                    (page, col.saturating_sub(1), row),
+                    (col == 0).then_some("Already at the left edge"),
+                ),
+                move_to(
+                    "Move right".into(),
+                    (page, col + 1, row),
+                    (col + sc >= grid.cols).then_some("Already at the right edge"),
+                ),
+                move_to(
+                    "Move up".into(),
+                    (page, col, row.saturating_sub(1)),
+                    (row == 0).then_some("Already at the top edge"),
+                ),
+                move_to(
+                    "Move down".into(),
+                    (page, col, row + 1),
+                    (row + sr >= grid.rows).then_some("Already at the bottom edge"),
+                ),
+            ];
+            if page > 0 {
+                if let Some((c, r)) = self.layout.first_free_rect(page - 1, sc, sr) {
+                    move_actions.push(move_to(
+                        "Move to previous page".into(),
+                        (page - 1, c, r),
+                        None,
+                    ));
+                } else {
+                    move_actions.push(move_to(
+                        "Move to previous page".into(),
+                        (page, col, row),
+                        Some("Previous page has no room"),
+                    ));
+                }
+            }
+            // Create a new page inside the action, not during render.
+            let next_action: WidgetAction = Box::new(move |this: &mut Self| {
+                let target = if page + 1 < this.layout.pages.len() {
+                    page + 1
+                } else {
+                    this.layout.add_page()
+                };
+                match this.layout.first_free_rect(target, sc, sr) {
+                    Some((c, r)) => match this.layout.move_widget(id, target, c, r) {
+                        Ok(()) => {
+                            this.page = target;
+                            this.after_layout_change();
+                            this.set_status(format!("Widget moved to page {}", target + 1));
+                        }
+                        Err(e) => this.set_status(format!("Move failed: {e}")),
+                    },
+                    None => this.set_status("Next page has no room"),
+                }
+            });
+            move_actions.push(("Move to next page".into(), next_action));
+            for (i, (label, action)) in move_actions.into_iter().enumerate() {
+                panel = panel.child(self.menu_row(
+                    format!("w-move-{i}"),
+                    label,
+                    cx,
+                    move |this, _cx| {
+                        action(this);
+                    },
+                ));
+            }
+            panel = panel.child(self.menu_row(
+                "w-remove".into(),
+                "Remove widget".into(),
+                cx,
+                move |this, _cx| {
+                    this.layout.remove_widget(id);
+                    platform::delete_widget(id);
+                    this.widget_menu = None;
+                    this.after_layout_change();
+                    this.set_status("Widget removed");
+                },
+            ));
         }
-        panel.child(
+        let panel = panel.child(
             self.chip("widget-menu-close", "Close".into(), cx, |this, _cx| {
                 this.widget_menu = None;
             }),
-        )
+        );
+        // Scrollable panel: many rows overflow small screens.
+        let panel = self.scrollable(panel, "Widget options".into(), self.menu_scroll.clone(), cx);
+        div().flex().flex_col().child(panel)
     }
 
     fn render_pin_prompt(&self, kind: &str, cx: &mut Context<Self>) -> Div {
@@ -2625,12 +3400,11 @@ impl Home {
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_lg().text_color(rgb(0xffffff)).child(title))
+            .child(self.heading("pin-title", title, 1).text_lg())
             .child(
-                div()
+                self.label_node("pin-detail", format!("{detail} · {first}"))
                     .text_sm()
-                    .text_color(rgb(0xbbbbbb))
-                    .child(format!("{detail} · {first}")),
+                    .text_color(rgb(0xd8d8d8)),
             )
             .child(
                 div()
@@ -2782,7 +3556,14 @@ impl Home {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(div().text_lg().text_color(rgb(0xffffff)).child(name))
+                    .child(
+                        self.heading(
+                            "folder-title",
+                            format!("Folder {name}, {} apps", items.len()),
+                            1,
+                        )
+                        .text_lg(),
+                    )
                     .child(
                         self.chip("folder-rename", "Rename".into(), cx, move |this, _cx| {
                             this.rename_folder = Some(id);
@@ -2802,6 +3583,11 @@ impl Home {
                     .id("rename-input")
                     .role(gpui::Role::TextInput)
                     .aria_label("Folder name")
+                    .aria_value(self.rename_text.clone())
+                    .aria_placeholder("Folder name")
+                    .min_h(px(48.0))
+                    .flex()
+                    .items_center()
                     .px_4()
                     .py_3()
                     .rounded_full()
@@ -2846,29 +3632,29 @@ impl Home {
 
     fn render_menu_overlay(&self, menu: &Menu, cx: &mut Context<Self>) -> Div {
         let mut panel = div()
+            .id("app-menu")
             .mx_4()
             .mb_4()
             .p_4()
+            .max_h(px((self.viewport.1 * 0.85).max(240.0)))
+            .overflow_y_scroll()
             .rounded_3xl()
             .bg(rgba(0x1c1c22f5))
             .flex()
             .flex_col()
             .gap_2()
-            .child(
-                div()
-                    .text_lg()
-                    .text_color(rgb(0xffffff))
-                    .child(menu.title.clone()),
-            );
+            .child(self.heading("menu-title", menu.title.clone(), 1).text_lg());
 
         if let Some(app) = &menu.app {
             let app = app.clone();
             for shortcut in &menu.shortcuts {
                 let sid = shortcut.id.clone();
                 let app2 = app.clone();
-                panel = panel.child(self.menu_row(
+                let aria = format!("{} shortcut for {}", shortcut.label, menu.title);
+                panel = panel.child(self.menu_row_aria(
                     format!("shortcut-{sid}"),
                     shortcut.label.clone(),
+                    aria,
                     cx,
                     move |this, _cx| {
                         if let Some(info) = this.apps.get(&app2) {
@@ -2978,7 +3764,10 @@ impl Home {
                     let a = app.clone();
                     panel = panel.child(self.menu_row(
                         "menu-move-page".into(),
-                        "Move to next page".into(),
+                        match loc {
+                            Loc::Dock { .. } => "Move to home screen".into(),
+                            Loc::Home { .. } => "Move to next page".into(),
+                        },
                         cx,
                         move |this, _cx| {
                             let _ = a;
@@ -3005,6 +3794,32 @@ impl Home {
                             this.menu = None;
                         },
                     ));
+                    if let Loc::Home { page, .. } = loc {
+                        if page > 0 {
+                            panel = panel.child(self.menu_row(
+                                "menu-move-prev-page".into(),
+                                "Move to previous page".into(),
+                                cx,
+                                move |this, _cx| {
+                                    let target = page - 1;
+                                    if let Some((col, row)) = this.layout.first_free_cell(target) {
+                                        let to = Loc::Home {
+                                            page: target,
+                                            col,
+                                            row,
+                                        };
+                                        if this.layout.move_placement(loc, to).is_ok() {
+                                            this.page = target;
+                                            this.after_layout_change();
+                                        }
+                                    } else {
+                                        this.set_status("Previous page is full");
+                                    }
+                                    this.menu = None;
+                                },
+                            ));
+                        }
+                    }
                 }
                 Source::Folder(fid) => {
                     let a = app.clone();
@@ -3040,6 +3855,25 @@ impl Home {
                             }
                             this.after_layout_change();
                             this.menu = None;
+                        },
+                    ));
+                }
+            }
+            if let Some(info) = self.apps.get(&app) {
+                if info.managed {
+                    let profile = app.profile;
+                    let paused = info.quiet;
+                    panel = panel.child(self.menu_row(
+                        "menu-work-profile".into(),
+                        if paused {
+                            "Resume work profile".into()
+                        } else {
+                            "Pause work profile".into()
+                        },
+                        cx,
+                        move |this, _cx| {
+                            this.menu = None;
+                            this.toggle_profile_paused(profile, paused);
                         },
                     ));
                 }
@@ -3143,9 +3977,16 @@ impl Home {
             }
         }
 
-        panel.child(self.chip("menu-close", "Close".into(), cx, |this, _cx| {
+        let panel = panel.child(self.chip("menu-close", "Close".into(), cx, |this, _cx| {
             this.menu = None;
-        }))
+        }));
+        let panel = self.scrollable(
+            panel,
+            format!("Options for {}", menu.title),
+            self.menu_scroll.clone(),
+            cx,
+        );
+        div().flex().flex_col().child(panel)
     }
 }
 
@@ -3216,12 +4057,10 @@ impl Render for Home {
                     .flex_row()
                     .gap_2()
                     .child(self.chip("hdr-search", "Search".into(), cx, |this, _cx| {
-                        this.screen = Screen::Drawer;
-                        this.search_focused = true;
-                        platform::show_keyboard();
+                        this.open_drawer(true);
                     }))
                     .child(self.chip("hdr-apps", "Apps".into(), cx, |this, _cx| {
-                        this.screen = Screen::Drawer;
+                        this.open_drawer(false);
                     }))
                     .child(
                         self.chip("hdr-settings", "Settings".into(), cx, |this, _cx| {
@@ -3230,12 +4069,24 @@ impl Render for Home {
                     ),
             );
 
-        let body: gpui::AnyElement = match self.screen {
-            Screen::Home => self.render_home(cx).into_any_element(),
-            Screen::Drawer => self.render_drawer(cx).into_any_element(),
-            Screen::Settings => self.render_settings(cx).into_any_element(),
-            Screen::Widgets => self.render_widgets(cx).into_any_element(),
-            Screen::OverridePicker => self.render_override_picker(cx).into_any_element(),
+        let overlay_open = self.menu.is_some()
+            || self.open_folder.is_some()
+            || self.widget_menu.is_some()
+            || self.pin_prompt.is_some();
+        let body: gpui::AnyElement = if overlay_open {
+            // Modal in the accessibility tree (audit G6): the covered
+            // screen is not rendered, so TalkBack cannot traverse
+            // behind the scrim. Visual cost: wallpaper + scrim only
+            // behind the panel.
+            div().flex_1().into_any_element()
+        } else {
+            match self.screen {
+                Screen::Home => self.render_home(cx).into_any_element(),
+                Screen::Drawer => self.render_drawer(cx).into_any_element(),
+                Screen::Settings => self.render_settings(cx).into_any_element(),
+                Screen::Widgets => self.render_widgets(cx).into_any_element(),
+                Screen::OverridePicker => self.render_override_picker(cx).into_any_element(),
+            }
         };
 
         let mut root = div()
@@ -3248,12 +4099,41 @@ impl Render for Home {
             .text_color(rgb(0xffffff))
             .pt(px(top_pad))
             .pb(px(bottom_pad))
-            .capture_any_mouse_down(cx.listener(|this, ev: &gpui::MouseDownEvent, _win, _cx| {
-                this.gesture_start = Some((
-                    f32::from(ev.position.x),
-                    f32::from(ev.position.y),
-                    Instant::now(),
-                ));
+            .capture_any_mouse_down(cx.listener(|this, ev: &gpui::MouseDownEvent, _win, cx| {
+                let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
+                this.gesture_id += 1;
+                let id = this.gesture_id;
+                this.gesture_start = Some((pos.0, pos.1, Instant::now()));
+                this.gesture_pos = pos;
+                this.gesture_consumed = false;
+                // Long-press on empty home space (only armed when
+                // configured, so default behaviour is untouched).
+                if this.gestures.long_press_empty != GestureAction::None
+                    && this.is_empty_home_pos(pos)
+                {
+                    cx.spawn(async move |weak, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(LONG_PRESS_MS as u64))
+                            .await;
+                        let _ = weak.update(cx, |this, cx| {
+                            let still = this.gesture_id == id
+                                && this.gesture_start.is_some()
+                                && this.press.is_none()
+                                && this.drag.is_none()
+                                && (this.gesture_pos.0 - pos.0).powi(2)
+                                    + (this.gesture_pos.1 - pos.1).powi(2)
+                                    < 24.0 * 24.0
+                                && this.is_empty_home_pos(pos);
+                            if still {
+                                this.gesture_consumed = true;
+                                let action = this.gestures.long_press_empty;
+                                this.run_gesture_action(action);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
             }))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _win, cx| {
                 if ev.pressed_button.is_some() {
@@ -3271,7 +4151,11 @@ impl Render for Home {
             .on_back_gesture(cx.listener(|this, _ev, _win, cx| {
                 this.back(cx);
             }))
-            .child(header)
+            .child(if overlay_open {
+                div().h(px(HEADER_H)).into_any_element()
+            } else {
+                header.into_any_element()
+            })
             .child(body);
 
         if let Some(fid) = self.open_folder {
@@ -3338,7 +4222,7 @@ impl Render for Home {
                         .items_center()
                         .justify_center()
                         .text_xs()
-                        .text_color(rgb(0xaaaaaa))
+                        .text_color(rgb(0xd0d0d0))
                         .child(w.provider_package.clone()),
                 );
             }
@@ -3389,7 +4273,7 @@ impl Render for Home {
                         .px_4()
                         .py_2()
                         .rounded_full()
-                        .bg(rgba(0xdc2626e6))
+                        .bg(rgba(0xb91c1cf2))
                         .text_color(rgb(0xffffff))
                         .child("Release to remove"),
                 );
@@ -3398,6 +4282,9 @@ impl Render for Home {
         if !self.status.is_empty() && self.status_at.elapsed() < Duration::from_secs(4) {
             root = root.child(
                 div()
+                    .id("status")
+                    .role(gpui::Role::Alert)
+                    .aria_label(self.status.clone())
                     .absolute()
                     .bottom(px(bottom_pad + DOCK_H + 36.0))
                     .left(px(24.0))
@@ -3436,4 +4323,78 @@ pub fn open_home(cx: &mut App) {
 #[no_mangle]
 fn android_main(app: android_activity::AndroidApp) {
     platform::run(app, open_home);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawer_window_at_top_renders_visible_plus_overscan() {
+        // 400 apps, 4 cols = 100 rows; 736px viewport = 8 rows.
+        let w = drawer_window(400, 4, 0.0, 736.0, DRAWER_ROW_H, 2);
+        assert_eq!(w.start, 0);
+        assert_eq!(w.top_spacer, 0.0);
+        // 8 visible + 1 partial + 2 overscan = 11 rows = 44 items.
+        assert_eq!(w.end, 44);
+        assert_eq!(w.bottom_spacer, 89.0 * DRAWER_ROW_H);
+    }
+
+    #[test]
+    fn drawer_window_mid_scroll_is_bounded_and_spacers_sum() {
+        let total = 400;
+        let w = drawer_window(total, 4, 50.0 * DRAWER_ROW_H, 736.0, DRAWER_ROW_H, 2);
+        assert_eq!(w.start, 48 * 4);
+        assert!(w.end - w.start <= 13 * 4, "window stays bounded");
+        let rendered_rows = (w.end - w.start).div_ceil(4) as f32;
+        let total_h = w.top_spacer + rendered_rows * DRAWER_ROW_H + w.bottom_spacer;
+        assert_eq!(total_h, 100.0 * DRAWER_ROW_H);
+    }
+
+    #[test]
+    fn drawer_window_clamps_stale_offset_and_empty() {
+        // Query narrowed to 8 apps while scrolled deep: last window,
+        // not blank space past the end.
+        let w = drawer_window(8, 4, 90.0 * DRAWER_ROW_H, 736.0, DRAWER_ROW_H, 2);
+        assert_eq!(w.end, 8);
+        assert_eq!(w.bottom_spacer, 0.0);
+        assert!(w.start < 8);
+        let empty = drawer_window(0, 4, 0.0, 736.0, DRAWER_ROW_H, 2);
+        assert_eq!((empty.start, empty.end), (0, 0));
+        // Partial last row.
+        let w = drawer_window(401, 4, 100.0 * DRAWER_ROW_H, 736.0, DRAWER_ROW_H, 2);
+        assert_eq!(w.end, 401);
+    }
+
+    #[test]
+    fn gesture_config_round_trip_and_defaults() {
+        let config = GestureConfig {
+            swipe_up: GestureAction::Search,
+            swipe_down: GestureAction::None,
+            double_tap_empty: GestureAction::OpenSettings,
+            long_press_empty: GestureAction::AddWidget,
+        };
+        assert_eq!(GestureConfig::decode(&config.encode()), config);
+        // Defaults preserve pre-M3 behaviour.
+        let default = GestureConfig::default();
+        assert_eq!(default.swipe_up, GestureAction::OpenDrawer);
+        assert_eq!(default.swipe_down, GestureAction::OpenSettings);
+        assert_eq!(default.double_tap_empty, GestureAction::None);
+        assert_eq!(default.long_press_empty, GestureAction::None);
+    }
+
+    #[test]
+    fn gesture_config_decode_ignores_unknown() {
+        let config = GestureConfig::decode(
+            "swipe_up=bogus\nfuture_key=drawer\nswipe_down=next-page\ngarbage line\n",
+        );
+        assert_eq!(config.swipe_up, GestureAction::OpenDrawer);
+        assert_eq!(config.swipe_down, GestureAction::NextPage);
+        assert_eq!(GestureAction::None.next(), GestureAction::OpenDrawer);
+        assert_eq!(
+            GestureAction::PreviousPage.next(),
+            GestureAction::None,
+            "cycle wraps"
+        );
+    }
 }
