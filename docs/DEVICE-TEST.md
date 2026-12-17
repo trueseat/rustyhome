@@ -39,18 +39,18 @@ wallpaper still black"). Items that pass need no comment.
 5. Put an app icon on the new page, swipe away and back: the icon
    is still there. Force-stop/reopen rustyhome (or reboot): page
    and icon survive.
-6. Remove a page (long-press home options): the page is gone, the
-   other pages and the dock are unchanged. Note what happened to
-   any icons/widgets that were on the removed page.
+6. Remove an empty page (long-press home options, or swipe left
+   past the last screen to add one first): the page is gone, the
+   other pages and the dock are unchanged. Removing a page that
+   still has icons/widgets is refused with a message.
 
 ## HOME always goes home
 
 7. Swipe up to open Apps, then press HOME (gesture or button):
-   you land on the home screen, Apps closed. Note which page you
-   land on.
+   you land on the first home screen, Apps closed.
 8. Open Apps, type a search query so results are filtered, press
-   HOME: home screen, Apps closed. Reopen Apps and note whether
-   the old query is still there.
+   HOME: first home screen, Apps closed. Reopen Apps: the old
+   query is gone, full list shown.
 9. Open a folder on the home screen, press HOME: home screen,
    folder closed.
 10. Open rustyhome Settings, press HOME: home screen, Settings
@@ -93,12 +93,12 @@ wallpaper still black"). Items that pass need no comment.
 21. Swipe down on the home screen expands the notification shade
     (not rustyhome Settings). Swipe down again / use the shade
     normally; swipe up or Back closes it and you are back home.
-22. Long-press empty home space opens home options with: add
-    page, widget, wallpaper, settings. Each entry works (the
+22. Long-press empty home space opens home options with: Apps, add
+    screen, remove screen, widget, wallpaper, rustyhome Settings. Each entry works (the
     widget entry opens the widget picker).
-23. Double-tap empty home space performs the action configured in
-    Settings. Change the double-tap action in Settings and
-    confirm the new action is what happens.
+23. Double-tap empty home space does nothing by default. Set a
+    double-tap action in rustyhome Settings → Gestures and confirm
+    that action is what happens.
 24. Long-press an app icon: menu opens (shortcuts, app info,
     remove, etc.). Drag the icon to a different position, into a
     folder, and into/out of the dock: it moves and stays where
