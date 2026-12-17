@@ -6,6 +6,62 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
+## [0.4.0] — unreleased (versionCode 400)
+
+Owner-feedback release: first on-device verdict on 0.3.0
+(2026-12-17) asked for home screens, HOME always returning home,
+Apps and Search as one surface, Settings as an app rather than a
+button, a visible wallpaper, and standard launcher gestures.
+Implemented in code; **not device-verified yet** — checklist in
+[DEVICE-TEST.md](DEVICE-TEST.md).
+
+### Added
+
+- Multiple home screens (pages): swipe left/right between pages,
+  page indicator, add/remove page from the long-press home
+  options.
+- Standard gestures: swipe up opens Apps, swipe down expands the
+  notification shade, swipe left/right changes page, long-press
+  on empty home space opens home options (add page, widget,
+  wallpaper, settings), double-tap action configurable in
+  Settings.
+
+### Changed
+
+- HOME always resets to the home screen, from Apps, search,
+  folders and Settings alike. Back likewise closes open layers
+  back to home.
+- Apps and Search are one surface: a search field on top of the
+  all-apps list. There is no separate Search screen.
+- rustyhome Settings is an app, not a button: it appears in the
+  Apps list and as a seeded icon on the home screen; the home
+  header buttons are gone. Opening Apps is the swipe-up gesture
+  (or an icon placed on the home screen).
+
+### Fixed
+
+- Wallpaper not showing: the GPUI surface was opaque and the
+  scrim over it too heavy. The surface is now transparent so the
+  system (including live) wallpaper shows through.
+
+### Privacy / permissions
+
+- One new declared permission, on explicit owner request
+  (2026-12-17, standard swipe-down gesture):
+  `EXPAND_STATUS_BAR`. It is a normal-protection permission,
+  auto-granted at install, and grants no data access — it only
+  lets the app expand the notification shade. Exactly three
+  declared permissions in total; still no `INTERNET`, no
+  `QUERY_ALL_PACKAGES`. See [PRIVACY.md](PRIVACY.md).
+
+### Known issues
+
+- Recents / quick-switch stays the system gesture. A third-party
+  launcher cannot own it without an AccessibilityService, which
+  rustyhome does not use; nothing here intercepts it.
+- Nothing in this release is device-verified yet; the numbered
+  checklist in [DEVICE-TEST.md](DEVICE-TEST.md) is the test.
+
 ## [0.3.0] — 2026-12-17 (versionCode 300)
 
 M3 increment in [M3-PLAN.md](M3-PLAN.md), cut on the owner's

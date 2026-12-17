@@ -1,9 +1,9 @@
 rustyhome is a super fast, efficient Android launcher written in Rust, built on GPUI (the GPU-accelerated UI framework from Zed).
 
-All the standard functionality you expect from a launcher like Google's — home screens, dock, folders, app drawer with fast incremental search, app shortcuts, adaptive/themed icons, work profile support — with none of the baggage:
+All the standard functionality you expect from a launcher like Google's — multiple home screens, dock, folders, Apps with fast incremental search, app shortcuts, adaptive/themed icons, work profile support — with none of the baggage:
 
 * No telemetry, no reporting, no ads
-* No internet connection: the app does not request the INTERNET permission at all; the only declarations are two signature-level HOME-role permissions (widget hosting, private space) that grant no data access
+* No internet connection: the app does not request the INTERNET permission at all; the only declarations are three permissions that grant no data access: two signature-level HOME-role permissions (widget hosting, private space) plus EXPAND_STATUS_BAR, which only expands the notification shade for the swipe-down gesture
 * No log scraping: nothing leaves the device, ever
 
 Privacy is not a setting; it is the absence of the code and permissions that could violate it. Layout and settings stay in app-private storage; there is no account and no cloud.
