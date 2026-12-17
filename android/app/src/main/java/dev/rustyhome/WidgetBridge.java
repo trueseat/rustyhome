@@ -12,7 +12,10 @@ import android.content.pm.LauncherApps;
 import android.content.pm.ShortcutInfo;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -39,6 +42,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 
 /**
  * Widget host + pin-request + layout backup (SAF) bridge, called from
@@ -77,7 +83,17 @@ import java.util.Set;
  *       longer knows; once per id until it leaves the spec),
  *       "widget_longpress &lt;id&gt;", "pin_widget", "pin_shortcut",
  *       "export_done", "export_failed", "import_ready",
- *       "import_failed".</li>
+ *       "import_failed", "import_zip_ready",
+ *       "widget_editor_move/done/cancel &lt;id&gt; &lt;xDp&gt; &lt;yDp&gt;
+ *       &lt;wDp&gt; &lt;hDp&gt;" (ints, dp; move is live during a drag,
+ *       done/cancel end it), "widget_editor_failed &lt;id&gt;",
+ *       "profile_quiet &lt;profileId&gt; &lt;0/1&gt; &lt;ok/pending&gt;".</li>
+ *   <li>Backup ZIP spec (exportBackupZip argument and
+ *       takeImportedBackupZip result): one entry per line,
+ *       name \t base64(content). Names are validated on both sides
+ *       (no absolute paths, "..", backslashes or duplicates; entry
+ *       and size caps below) before anything is written or handed
+ *       to Rust.</li>
  *   <li>startBind returns the allocated appWidgetId as a decimal
  *       string, or "error:..." (the id is only usable after the
  *       widget_ready event; widget_cancelled means it was deleted).
@@ -104,10 +120,18 @@ public final class WidgetBridge {
     private static final int RC_CONFIGURE = 7102;
     private static final int RC_EXPORT = 7103;
     private static final int RC_IMPORT = 7104;
+    private static final int RC_EXPORT_ZIP = 7105;
+    private static final int RC_IMPORT_ZIP = 7106;
 
     private static final int PREVIEW_MAX_PX = 96;
     private static final int PREVIEW_DENSITY_DPI = 320;
     private static final int MAX_IMPORT_BYTES = 4 * 1024 * 1024;
+
+    // Backup ZIP caps (hostile-file guard; a layout backup is small).
+    private static final int MAX_ZIP_ENTRIES = 64;
+    private static final int MAX_ZIP_ENTRY_BYTES = 4 * 1024 * 1024;
+    private static final int MAX_ZIP_TOTAL_BYTES = 8 * 1024 * 1024;
+    private static final int MAX_ZIP_FILE_BYTES = 8 * 1024 * 1024;
 
     private static AppWidgetHost host;
     private static FrameLayout layer;
@@ -119,6 +143,41 @@ public final class WidgetBridge {
     private static final Map<Integer, int[]> LAST_SIZES = new HashMap<>();
     /** Ids already reported via widget_gone. UI thread only. */
     private static final Set<Integer> GONE_NOTIFIED = new HashSet<>();
+    /** Last synced rect per id: {x, y, w, h, visible} in dp. UI thread only. */
+    private static final Map<Integer, float[]> RECTS = new HashMap<>();
+
+    // ---- widget editor (native move/resize frame) state, UI thread only ----
+    private static final int DIR_MOVE = 0;
+    private static final int DIR_N = 1;
+    private static final int DIR_S = 2;
+    private static final int DIR_E = 3;
+    private static final int DIR_W = 4;
+    private static final int DIR_NE = 5;
+    private static final int DIR_NW = 6;
+    private static final int DIR_SE = 7;
+    private static final int DIR_SW = 8;
+    /** Space around the widget rect inside the editor container, dp. */
+    private static final float EDITOR_PAD_DP = 24f;
+    /** Handle touch target, dp (drawn circle is smaller). */
+    private static final float HANDLE_DP = 40f;
+    private static final int EDITOR_ACCENT = Color.rgb(0x8A, 0xB4, 0xF8);
+
+    private static FrameLayout editor;
+    private static View editorFrame;
+    private static final List<View> editorHandles = new ArrayList<>();
+    private static int editorId = -1;
+    private static float editorMinW;
+    private static float editorMinH;
+    private static float editorMaxW; // <= 0: unbounded
+    private static float editorMaxH; // <= 0: unbounded
+    /** Current editor rect {x, y, w, h} in dp while editing. */
+    private static float[] editorRect;
+    private static boolean editorDragging;
+    private static int dragDir;
+    private static float dragStartRawX;
+    private static float dragStartRawY;
+    private static float[] dragStartRect;
+    private static int[] lastMoveEmitted;
 
     // Pending bind/configure flow (guarded by WidgetBridge.class).
     private static int pendingBindId = -1;
@@ -132,6 +191,8 @@ public final class WidgetBridge {
     // Pending SAF backup state (guarded by WidgetBridge.class).
     private static String pendingExportText;
     private static String importedLayout;
+    private static List<String[]> pendingExportZipEntries;
+    private static String importedBackupZip;
 
     // Long-press de-duplication: gesture detector and the view's own
     // long-click (accessibility) can both fire for one press.
@@ -221,12 +282,22 @@ public final class WidgetBridge {
         newLayer.setClickable(false);
         newLayer.setFocusable(false);
         newLayer.setFocusableInTouchMode(false);
+        // Editor handles may extend past the widget (and screen) edge.
+        newLayer.setClipChildren(false);
+        newLayer.setClipToPadding(false);
         // Re-parent surviving host views (activity recreation).
         for (AppWidgetHostView view : VIEWS.values()) {
             if (view.getParent() instanceof FrameLayout) {
                 ((FrameLayout) view.getParent()).removeView(view);
             }
             newLayer.addView(view);
+        }
+        // Editor frame stays above every host view.
+        if (editor != null) {
+            if (editor.getParent() instanceof FrameLayout) {
+                ((FrameLayout) editor.getParent()).removeView(editor);
+            }
+            newLayer.addView(editor);
         }
         layer = newLayer;
         layerActivity = new WeakReference<>(activity);
@@ -689,6 +760,12 @@ public final class WidgetBridge {
             case RC_IMPORT:
                 handleImportResult(activity, resultCode, data);
                 return true;
+            case RC_EXPORT_ZIP:
+                handleExportZipResult(activity, resultCode, data);
+                return true;
+            case RC_IMPORT_ZIP:
+                handleImportZipResult(activity, resultCode, data);
+                return true;
             default:
                 return false;
         }
@@ -748,6 +825,10 @@ public final class WidgetBridge {
             AppWidgetHostView view = VIEWS.remove(id);
             if (view != null && layer != null) layer.removeView(view);
             LAST_SIZES.remove(id);
+            RECTS.remove(id);
+            // Rust removed the widget: editor goes away silently
+            // (no cancel event; Rust initiated this).
+            if (id == editorId) hideEditorOnUi();
         }
         GONE_NOTIFIED.retainAll(desired.keySet());
 
@@ -786,42 +867,70 @@ public final class WidgetBridge {
                 });
                 VIEWS.put(id, view);
                 if (layer != null) layer.addView(view);
+                if (editor != null) editor.bringToFront();
                 LAST_SIZES.remove(id); // force a size report below
             }
+            RECTS.put(id, rect.clone());
 
-            int widthDp = Math.max(1, Math.round(rect[2]));
-            int heightDp = Math.max(1, Math.round(rect[3]));
-            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
-                    Math.max(1, Math.round(rect[2] * density)),
-                    Math.max(1, Math.round(rect[3] * density)));
-            params.gravity = Gravity.TOP | Gravity.START;
-            params.leftMargin = Math.round(rect[0] * density);
-            params.topMargin = Math.round(rect[1] * density);
-            view.setLayoutParams(params);
-            view.setVisibility(rect[4] == 0f ? View.GONE : View.VISIBLE);
-
-            int[] last = LAST_SIZES.get(id);
-            if (last == null || last[0] != widthDp || last[1] != heightDp) {
-                LAST_SIZES.put(id, new int[]{widthDp, heightDp});
-                try {
-                    Bundle options = new Bundle();
-                    options.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, widthDp);
-                    options.putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, widthDp);
-                    options.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, heightDp);
-                    options.putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, heightDp);
-                    options.putInt(AppWidgetManager.OPTION_APPWIDGET_HOST_CATEGORY,
-                            AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN);
-                    if (Build.VERSION.SDK_INT >= 31) {
-                        view.updateAppWidgetSize(options, Collections.singletonList(
-                                new android.util.SizeF(widthDp, heightDp)));
-                    } else {
-                        view.updateAppWidgetSize(
-                                options, widthDp, heightDp, widthDp, heightDp);
-                    }
-                } catch (Exception e) {
-                    // Provider will still get its default size.
-                }
+            if (id == editorId && rect[4] == 0f) {
+                // Hidden under drawer/menu/etc.: editor must not float.
+                hideEditorOnUi();
             }
+            if (id == editorId && editorDragging) {
+                // The drag owns this rect until done/cancel; a sync
+                // (e.g. Rust snapping in reply to widget_editor_move)
+                // is recorded in RECTS above but must not fight the
+                // finger. Rust commits its snapped rect on done.
+                continue;
+            }
+            positionView(view, rect[0], rect[1], rect[2], rect[3], density);
+            view.setVisibility(rect[4] == 0f ? View.GONE : View.VISIBLE);
+            reportSize(id, view, Math.round(rect[2]), Math.round(rect[3]));
+            if (id == editorId && editor != null) {
+                // Not dragging: frame follows Rust's (snapped) rect.
+                editorRect = new float[]{rect[0], rect[1], rect[2], rect[3]};
+                layoutEditor(activity);
+            }
+        }
+    }
+
+    /** Place a host view at a dp rect in the overlay layer. UI thread. */
+    private static void positionView(View view, float xDp, float yDp,
+                                     float wDp, float hDp, float density) {
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                Math.max(1, Math.round(wDp * density)),
+                Math.max(1, Math.round(hDp * density)));
+        params.gravity = Gravity.TOP | Gravity.START;
+        params.leftMargin = Math.round(xDp * density);
+        params.topMargin = Math.round(yDp * density);
+        view.setLayoutParams(params);
+    }
+
+    /** Report a dp size to the provider when it changed. UI thread. */
+    private static void reportSize(int id, AppWidgetHostView view,
+                                   int widthDpIn, int heightDpIn) {
+        int widthDp = Math.max(1, widthDpIn);
+        int heightDp = Math.max(1, heightDpIn);
+        int[] last = LAST_SIZES.get(id);
+        if (last != null && last[0] == widthDp && last[1] == heightDp) return;
+        LAST_SIZES.put(id, new int[]{widthDp, heightDp});
+        try {
+            Bundle options = new Bundle();
+            options.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, widthDp);
+            options.putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, widthDp);
+            options.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, heightDp);
+            options.putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, heightDp);
+            options.putInt(AppWidgetManager.OPTION_APPWIDGET_HOST_CATEGORY,
+                    AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN);
+            if (Build.VERSION.SDK_INT >= 31) {
+                view.updateAppWidgetSize(options, Collections.singletonList(
+                        new android.util.SizeF(widthDp, heightDp)));
+            } else {
+                view.updateAppWidgetSize(
+                        options, widthDp, heightDp, widthDp, heightDp);
+            }
+        } catch (Exception e) {
+            // Provider will still get its default size.
         }
     }
 
@@ -834,6 +943,8 @@ public final class WidgetBridge {
                 if (view != null && layer != null) layer.removeView(view);
                 LAST_SIZES.remove(appWidgetId);
                 GONE_NOTIFIED.remove(appWidgetId);
+                RECTS.remove(appWidgetId);
+                if (appWidgetId == editorId) hideEditorOnUi();
             }
         });
         try {
@@ -842,6 +953,382 @@ public final class WidgetBridge {
         } catch (Exception e) {
             return errorString(e);
         }
+    }
+
+    // ---- widget editor: native move/resize frame + handles -----------------
+    //
+    // GPUI cannot draw over a widget, so move/resize chrome is native:
+    // a frame over the widget (drag inside = move) plus edge/corner
+    // handles per the provider resizeMode (1 = horizontal, 2 =
+    // vertical, 3 = both, 0 = move only). Dragging is free-form in dp;
+    // Rust owns grid snapping and the layout model. Events (existing
+    // LauncherBridge.queueEvent pattern, drained by pollEvents):
+    //   widget_editor_move   <id> <x> <y> <w> <h>  live, int dp,
+    //                        emitted when the rounded rect changes
+    //   widget_editor_done   <id> <x> <y> <w> <h>  finger up: commit
+    //   widget_editor_cancel <id> <x> <y> <w> <h>  gesture cancelled;
+    //                        rect is the restored pre-drag rect
+    //   widget_editor_failed <id>                  show refused (widget
+    //                        not placed/visible in the last sync)
+    // During a drag the editor owns the host view rect: syncWidgets
+    // for that id is recorded but not applied until done/cancel, so
+    // Rust may reply to move events with a snapped rect and it takes
+    // effect (frame included) once the finger lifts and Rust syncs
+    // the committed rect. Hiding via hideWidgetEditor, removing the
+    // widget from the sync spec, hiding it (visible=0) or deleting it
+    // dismisses the editor silently (Rust initiated all of those).
+
+    /**
+     * Show the move/resize frame for a placed, visible widget.
+     * min/max are dp clamps (max &lt;= 0 means unbounded; min &lt;= 0
+     * means a 40dp floor). Returns "ok" once queued on the UI thread
+     * (failure arrives as widget_editor_failed) or "error:..." for
+     * bad arguments. Showing for another widget replaces the editor.
+     */
+    public static String showWidgetEditor(final Activity activity, final int appWidgetId,
+                                          final int resizeMode,
+                                          final int minWidthDp, final int minHeightDp,
+                                          final int maxWidthDp, final int maxHeightDp) {
+        if (appWidgetId < 0) return "error: bad appWidgetId";
+        if (maxWidthDp > 0 && minWidthDp > maxWidthDp) return "error: minWidth > maxWidth";
+        if (maxHeightDp > 0 && minHeightDp > maxHeightDp) return "error: minHeight > maxHeight";
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                showEditorOnUi(activity, appWidgetId, resizeMode,
+                        minWidthDp, minHeightDp, maxWidthDp, maxHeightDp);
+            }
+        });
+        return "ok";
+    }
+
+    /** Dismiss the editor frame if shown. No event (Rust initiated). */
+    public static String hideWidgetEditor(final Activity activity) {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                hideEditorOnUi();
+            }
+        });
+        return "ok";
+    }
+
+    private static void showEditorOnUi(Activity activity, int appWidgetId, int resizeMode,
+                                       int minWidthDp, int minHeightDp,
+                                       int maxWidthDp, int maxHeightDp) {
+        attach(activity);
+        float[] rect = RECTS.get(appWidgetId);
+        if (rect == null || rect[4] == 0f || !VIEWS.containsKey(appWidgetId)
+                || layer == null) {
+            LauncherBridge.queueEvent("widget_editor_failed " + appWidgetId);
+            return;
+        }
+        hideEditorOnUi();
+        editorId = appWidgetId;
+        editorMinW = minWidthDp > 0 ? minWidthDp : 40f;
+        editorMinH = minHeightDp > 0 ? minHeightDp : 40f;
+        editorMaxW = maxWidthDp;
+        editorMaxH = maxHeightDp;
+        editorRect = new float[]{rect[0], rect[1], rect[2], rect[3]};
+        editorDragging = false;
+        lastMoveEmitted = null;
+
+        float density = activity.getResources().getDisplayMetrics().density;
+        FrameLayout container = new FrameLayout(activity);
+        container.setClipChildren(false);
+        container.setClipToPadding(false);
+        container.setClickable(false);
+        container.setFocusable(false);
+
+        // Frame: covers the widget, drag = move. It also blocks the
+        // widget's own clicks/long-press while editing, by design.
+        View frame = new View(activity);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.argb(0x1A, 0x8A, 0xB4, 0xF8));
+        bg.setStroke(Math.max(1, Math.round(2f * density)), EDITOR_ACCENT);
+        bg.setCornerRadius(12f * density);
+        frame.setBackground(bg);
+        frame.setContentDescription("Move widget. Drag to move.");
+        frame.setClickable(true);
+        frame.setFocusable(true);
+        frame.setOnTouchListener(editorTouchListener(activity, DIR_MOVE));
+        container.addView(frame);
+        editorFrame = frame;
+
+        boolean horizontal = (resizeMode & AppWidgetProviderInfo.RESIZE_HORIZONTAL) != 0;
+        boolean vertical = (resizeMode & AppWidgetProviderInfo.RESIZE_VERTICAL) != 0;
+        if (horizontal) {
+            addHandle(activity, container, DIR_W, "Resize widget, left edge");
+            addHandle(activity, container, DIR_E, "Resize widget, right edge");
+        }
+        if (vertical) {
+            addHandle(activity, container, DIR_N, "Resize widget, top edge");
+            addHandle(activity, container, DIR_S, "Resize widget, bottom edge");
+        }
+        if (horizontal && vertical) {
+            addHandle(activity, container, DIR_NW, "Resize widget, top left corner");
+            addHandle(activity, container, DIR_NE, "Resize widget, top right corner");
+            addHandle(activity, container, DIR_SW, "Resize widget, bottom left corner");
+            addHandle(activity, container, DIR_SE, "Resize widget, bottom right corner");
+        }
+        editor = container;
+        layer.addView(container);
+        layoutEditor(activity);
+    }
+
+    private static void addHandle(Activity activity, FrameLayout container,
+                                  int dir, String description) {
+        HandleView handle = new HandleView(activity);
+        handle.setTag(Integer.valueOf(dir));
+        handle.setContentDescription(description);
+        handle.setClickable(true);
+        handle.setFocusable(true);
+        handle.setOnTouchListener(editorTouchListener(activity, dir));
+        container.addView(handle);
+        editorHandles.add(handle);
+    }
+
+    /** Drawn resize handle: white disc, accent ring, centred in its touch target. */
+    private static final class HandleView extends View {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        HandleView(Context context) {
+            super(context);
+            fill.setColor(Color.WHITE);
+            fill.setStyle(Paint.Style.FILL);
+            ring.setColor(EDITOR_ACCENT);
+            ring.setStyle(Paint.Style.STROKE);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float density = getResources().getDisplayMetrics().density;
+            float cx = getWidth() / 2f;
+            float cy = getHeight() / 2f;
+            float radius = 11f * density;
+            ring.setStrokeWidth(Math.max(1f, 2f * density));
+            canvas.drawCircle(cx, cy, radius, fill);
+            canvas.drawCircle(cx, cy, radius, ring);
+        }
+    }
+
+    private static void hideEditorOnUi() {
+        if (editor != null && layer != null) layer.removeView(editor);
+        editor = null;
+        editorFrame = null;
+        editorHandles.clear();
+        editorId = -1;
+        editorRect = null;
+        editorDragging = false;
+        dragStartRect = null;
+        lastMoveEmitted = null;
+    }
+
+    /** Position container, frame and handles from editorRect. UI thread. */
+    private static void layoutEditor(Activity activity) {
+        if (editor == null || editorRect == null) return;
+        float density = activity.getResources().getDisplayMetrics().density;
+        float x = editorRect[0];
+        float y = editorRect[1];
+        float w = editorRect[2];
+        float h = editorRect[3];
+
+        FrameLayout.LayoutParams containerParams = new FrameLayout.LayoutParams(
+                Math.max(1, Math.round((w + 2f * EDITOR_PAD_DP) * density)),
+                Math.max(1, Math.round((h + 2f * EDITOR_PAD_DP) * density)));
+        containerParams.gravity = Gravity.TOP | Gravity.START;
+        containerParams.leftMargin = Math.round((x - EDITOR_PAD_DP) * density);
+        containerParams.topMargin = Math.round((y - EDITOR_PAD_DP) * density);
+        editor.setLayoutParams(containerParams);
+
+        if (editorFrame != null) {
+            FrameLayout.LayoutParams frameParams = new FrameLayout.LayoutParams(
+                    Math.max(1, Math.round(w * density)),
+                    Math.max(1, Math.round(h * density)));
+            frameParams.gravity = Gravity.TOP | Gravity.START;
+            frameParams.leftMargin = Math.round(EDITOR_PAD_DP * density);
+            frameParams.topMargin = Math.round(EDITOR_PAD_DP * density);
+            editorFrame.setLayoutParams(frameParams);
+        }
+        for (View handle : editorHandles) {
+            int dir = ((Integer) handle.getTag()).intValue();
+            float fx = dir == DIR_W || dir == DIR_NW || dir == DIR_SW ? 0f
+                    : dir == DIR_E || dir == DIR_NE || dir == DIR_SE ? 1f : 0.5f;
+            float fy = dir == DIR_N || dir == DIR_NW || dir == DIR_NE ? 0f
+                    : dir == DIR_S || dir == DIR_SW || dir == DIR_SE ? 1f : 0.5f;
+            FrameLayout.LayoutParams handleParams = new FrameLayout.LayoutParams(
+                    Math.round(HANDLE_DP * density), Math.round(HANDLE_DP * density));
+            handleParams.gravity = Gravity.TOP | Gravity.START;
+            handleParams.leftMargin = Math.round(
+                    (EDITOR_PAD_DP + fx * w - HANDLE_DP / 2f) * density);
+            handleParams.topMargin = Math.round(
+                    (EDITOR_PAD_DP + fy * h - HANDLE_DP / 2f) * density);
+            handle.setLayoutParams(handleParams);
+        }
+    }
+
+    /** Clamp to [min, max]; max &lt;= 0 is unbounded, screen room wins over min. */
+    private static float clamp(float value, float min, float max) {
+        if (max > 0 && value > max) value = max;
+        if (value < min && (max <= 0 || min <= max)) value = min;
+        return value;
+    }
+
+    /**
+     * Rect for a drag delta (dp) from dragStartRect in direction dir,
+     * clamped to editor min/max and to the layer bounds when known.
+     */
+    private static float[] draggedRect(Activity activity, int dir, float dxDp, float dyDp) {
+        float x = dragStartRect[0];
+        float y = dragStartRect[1];
+        float w = dragStartRect[2];
+        float h = dragStartRect[3];
+        float right = x + w;
+        float bottom = y + h;
+        float layerWDp = 0f;
+        float layerHDp = 0f;
+        if (layer != null && layer.getWidth() > 0) {
+            float density = activity.getResources().getDisplayMetrics().density;
+            layerWDp = layer.getWidth() / density;
+            layerHDp = layer.getHeight() / density;
+        }
+        if (dir == DIR_MOVE) {
+            x = Math.max(0f, x + dxDp);
+            y = Math.max(0f, y + dyDp);
+            if (layerWDp > 0) x = Math.min(x, Math.max(0f, layerWDp - w));
+            if (layerHDp > 0) y = Math.min(y, Math.max(0f, layerHDp - h));
+            return new float[]{x, y, w, h};
+        }
+        boolean west = dir == DIR_W || dir == DIR_NW || dir == DIR_SW;
+        boolean east = dir == DIR_E || dir == DIR_NE || dir == DIR_SE;
+        boolean north = dir == DIR_N || dir == DIR_NW || dir == DIR_NE;
+        boolean south = dir == DIR_S || dir == DIR_SW || dir == DIR_SE;
+        if (east) {
+            float maxW = editorMaxW;
+            if (layerWDp > 0) {
+                float room = layerWDp - x;
+                maxW = maxW > 0 ? Math.min(maxW, room) : room;
+            }
+            w = clamp(w + dxDp, editorMinW, maxW);
+        }
+        if (west) {
+            float maxW = editorMaxW > 0 ? Math.min(editorMaxW, right) : right;
+            w = clamp(w - dxDp, editorMinW, maxW);
+            x = right - w;
+        }
+        if (south) {
+            float maxH = editorMaxH;
+            if (layerHDp > 0) {
+                float room = layerHDp - y;
+                maxH = maxH > 0 ? Math.min(maxH, room) : room;
+            }
+            h = clamp(h + dyDp, editorMinH, maxH);
+        }
+        if (north) {
+            float maxH = editorMaxH > 0 ? Math.min(editorMaxH, bottom) : bottom;
+            h = clamp(h - dyDp, editorMinH, maxH);
+            y = bottom - h;
+        }
+        return new float[]{x, y, w, h};
+    }
+
+    private static String editorEvent(String kind, int id, float[] rect) {
+        return kind + " " + id + " " + Math.round(rect[0]) + " " + Math.round(rect[1])
+                + " " + Math.round(rect[2]) + " " + Math.round(rect[3]);
+    }
+
+    /** Apply editorRect to frame + host view (no provider size report). */
+    private static void applyEditorRect(Activity activity) {
+        layoutEditor(activity);
+        AppWidgetHostView view = VIEWS.get(editorId);
+        if (view != null && editorRect != null) {
+            float density = activity.getResources().getDisplayMetrics().density;
+            positionView(view, editorRect[0], editorRect[1],
+                    editorRect[2], editorRect[3], density);
+        }
+    }
+
+    private static View.OnTouchListener editorTouchListener(
+            final Activity activity, final int dir) {
+        return new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                if (editorId < 0 || editorRect == null) return false;
+                float density = activity.getResources().getDisplayMetrics().density;
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        if (editorDragging) return true; // one drag at a time
+                        editorDragging = true;
+                        dragDir = dir;
+                        dragStartRawX = event.getRawX();
+                        dragStartRawY = event.getRawY();
+                        dragStartRect = editorRect.clone();
+                        lastMoveEmitted = null;
+                        if (v.getParent() != null) {
+                            v.getParent().requestDisallowInterceptTouchEvent(true);
+                        }
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        if (!editorDragging || dragDir != dir || dragStartRect == null) {
+                            return true;
+                        }
+                        editorRect = draggedRect(activity, dir,
+                                (event.getRawX() - dragStartRawX) / density,
+                                (event.getRawY() - dragStartRawY) / density);
+                        applyEditorRect(activity);
+                        int[] rounded = new int[]{
+                                Math.round(editorRect[0]), Math.round(editorRect[1]),
+                                Math.round(editorRect[2]), Math.round(editorRect[3])};
+                        if (lastMoveEmitted == null
+                                || rounded[0] != lastMoveEmitted[0]
+                                || rounded[1] != lastMoveEmitted[1]
+                                || rounded[2] != lastMoveEmitted[2]
+                                || rounded[3] != lastMoveEmitted[3]) {
+                            lastMoveEmitted = rounded;
+                            LauncherBridge.queueEvent(
+                                    editorEvent("widget_editor_move", editorId, editorRect));
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP: {
+                        if (!editorDragging || dragDir != dir) return true;
+                        editorDragging = false;
+                        dragStartRect = null;
+                        float[] done = editorRect.clone();
+                        // Keep RECTS truthful until Rust syncs its snap.
+                        float[] synced = RECTS.get(editorId);
+                        RECTS.put(editorId, new float[]{done[0], done[1], done[2], done[3],
+                                synced != null ? synced[4] : 1f});
+                        AppWidgetHostView view = VIEWS.get(editorId);
+                        if (view != null) {
+                            reportSize(editorId, view,
+                                    Math.round(done[2]), Math.round(done[3]));
+                        }
+                        LauncherBridge.queueEvent(
+                                editorEvent("widget_editor_done", editorId, done));
+                        return true;
+                    }
+                    case MotionEvent.ACTION_CANCEL: {
+                        if (!editorDragging || dragDir != dir) return true;
+                        editorDragging = false;
+                        if (dragStartRect != null) editorRect = dragStartRect.clone();
+                        dragStartRect = null;
+                        applyEditorRect(activity);
+                        AppWidgetHostView view = VIEWS.get(editorId);
+                        if (view != null) {
+                            reportSize(editorId, view,
+                                    Math.round(editorRect[2]), Math.round(editorRect[3]));
+                        }
+                        LauncherBridge.queueEvent(
+                                editorEvent("widget_editor_cancel", editorId, editorRect));
+                        return true;
+                    }
+                    default:
+                        return true;
+                }
+            }
+        };
     }
 
     // ---- pin requests -------------------------------------------------------
@@ -1103,14 +1590,319 @@ public final class WidgetBridge {
         }
     }
 
+
+    // ---- layout backup ZIP via SAF ------------------------------------------
+    //
+    // Versioned-archive form of the backup above (WP9): Rust owns the
+    // entry set (manifest.json, layout.json, settings, ...); this
+    // bridge only moves bytes through the document picker and refuses
+    // hostile archives before Rust ever sees them. Spec format both
+    // ways: one entry per line, "name \t base64(content)".
+    // Validation, applied on export (before the picker opens) and on
+    // import (before import_zip_ready): 1..64 entries, names are
+    // relative paths of [A-Za-z0-9._/-] with no empty, "." or ".."
+    // segment, no leading "/" or backslash (zip-slip), no duplicates;
+    // each entry <= 4 MiB uncompressed, total <= 8 MiB, and the picked
+    // file itself <= 8 MiB. Nothing is extracted to disk here, so a
+    // rejected archive changes nothing. Schema/version checks stay in
+    // Rust, which parses the entries.
+
+    /** True when name is a safe relative backup entry path. */
+    static boolean isSafeZipEntryName(String name) {
+        if (name == null || name.isEmpty() || name.length() > 256) return false;
+        if (name.startsWith("/") || name.endsWith("/") || name.contains("\\")
+                || name.contains(":")) {
+            return false;
+        }
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '_'
+                    || c == '-' || c == '/';
+            if (!ok) return false;
+        }
+        for (String segment : name.split("/", -1)) {
+            if (segment.isEmpty() || segment.equals(".") || segment.equals("..")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Parse + validate an export spec into {name, base64} pairs.
+     * Returns null and sets errorOut[0] on any violation.
+     */
+    private static List<String[]> parseZipSpec(String spec, String[] errorOut) {
+        List<String[]> entries = new ArrayList<>();
+        Set<String> names = new HashSet<>();
+        long total = 0;
+        if (spec != null) {
+            for (String line : spec.split("\n")) {
+                if (line.trim().isEmpty()) continue;
+                String[] parts = line.split("\t", -1);
+                if (parts.length != 2) {
+                    errorOut[0] = "error: malformed backup entry line";
+                    return null;
+                }
+                String name = parts[0].trim();
+                if (!isSafeZipEntryName(name)) {
+                    errorOut[0] = "error: unsafe backup entry name " + sanitize(name);
+                    return null;
+                }
+                if (!names.add(name)) {
+                    errorOut[0] = "error: duplicate backup entry " + sanitize(name);
+                    return null;
+                }
+                byte[] content;
+                try {
+                    content = Base64.decode(parts[1].trim(), Base64.DEFAULT);
+                } catch (IllegalArgumentException e) {
+                    errorOut[0] = "error: bad base64 for " + sanitize(name);
+                    return null;
+                }
+                if (content.length > MAX_ZIP_ENTRY_BYTES) {
+                    errorOut[0] = "error: backup entry too large " + sanitize(name);
+                    return null;
+                }
+                total += content.length;
+                if (total > MAX_ZIP_TOTAL_BYTES) {
+                    errorOut[0] = "error: backup too large";
+                    return null;
+                }
+                entries.add(new String[]{name, parts[1].trim()});
+                if (entries.size() > MAX_ZIP_ENTRIES) {
+                    errorOut[0] = "error: too many backup entries";
+                    return null;
+                }
+            }
+        }
+        if (entries.isEmpty()) {
+            errorOut[0] = "error: empty backup";
+            return null;
+        }
+        return entries;
+    }
+
+    /**
+     * Export a backup ZIP through the document picker. Spec format
+     * and validation above; invalid specs return "error:..."
+     * synchronously and no picker opens. Otherwise "ok" once the
+     * picker is launched; completion is export_done/export_failed.
+     */
+    public static String exportBackupZip(Activity activity, String spec) {
+        String[] error = new String[1];
+        List<String[]> entries = parseZipSpec(spec, error);
+        if (entries == null) return error[0];
+        synchronized (WidgetBridge.class) {
+            pendingExportZipEntries = entries;
+        }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/zip");
+        intent.putExtra(Intent.EXTRA_TITLE, "rustyhome-backup.zip");
+        try {
+            activity.startActivityForResult(intent, RC_EXPORT_ZIP);
+            return "ok";
+        } catch (Exception e) {
+            synchronized (WidgetBridge.class) {
+                pendingExportZipEntries = null;
+            }
+            return errorString(e);
+        }
+    }
+
+    private static void handleExportZipResult(final Activity activity, int resultCode,
+                                              Intent data) {
+        final List<String[]> entries;
+        synchronized (WidgetBridge.class) {
+            entries = pendingExportZipEntries;
+            pendingExportZipEntries = null;
+        }
+        final Uri uri = data != null ? data.getData() : null;
+        if (resultCode != Activity.RESULT_OK || uri == null || entries == null) {
+            LauncherBridge.queueEvent("export_failed");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                boolean ok = false;
+                OutputStream raw = null;
+                ZipOutputStream zip = null;
+                try {
+                    raw = activity.getContentResolver().openOutputStream(uri, "wt");
+                    if (raw != null) {
+                        zip = new ZipOutputStream(raw);
+                        for (String[] entry : entries) {
+                            ZipEntry zipEntry = new ZipEntry(entry[0]);
+                            // Fixed timestamp: same backup, same bytes.
+                            zipEntry.setTime(0L);
+                            zip.putNextEntry(zipEntry);
+                            zip.write(Base64.decode(entry[1], Base64.DEFAULT));
+                            zip.closeEntry();
+                        }
+                        zip.finish();
+                        zip.flush();
+                        ok = true;
+                    }
+                } catch (Exception e) {
+                    ok = false;
+                } finally {
+                    if (zip != null) {
+                        try {
+                            zip.close();
+                        } catch (Exception ignored) {
+                            // outcome already decided
+                        }
+                    } else if (raw != null) {
+                        try {
+                            raw.close();
+                        } catch (Exception ignored) {
+                            // outcome already decided
+                        }
+                    }
+                }
+                LauncherBridge.queueEvent(ok ? "export_done" : "export_failed");
+            }
+        }, "rustyhome-export-zip").start();
+    }
+
+    /**
+     * Import a backup ZIP through the document picker. Returns "ok"
+     * once launched; completion is import_zip_ready (then call
+     * takeImportedBackupZip) or import_failed. Hostile archives
+     * (zip-slip names, duplicates, oversize) are refused wholesale.
+     */
+    public static String importBackupZip(Activity activity) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "application/zip", "application/x-zip-compressed",
+                "application/octet-stream"});
+        try {
+            activity.startActivityForResult(intent, RC_IMPORT_ZIP);
+            return "ok";
+        } catch (Exception e) {
+            return errorString(e);
+        }
+    }
+
+    private static void handleImportZipResult(final Activity activity, int resultCode,
+                                              Intent data) {
+        final Uri uri = data != null ? data.getData() : null;
+        if (resultCode != Activity.RESULT_OK || uri == null) {
+            LauncherBridge.queueEvent("import_failed");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String spec = null;
+                InputStream in = null;
+                try {
+                    in = activity.getContentResolver().openInputStream(uri);
+                    if (in != null) spec = readBackupZip(in);
+                } catch (Exception e) {
+                    spec = null;
+                } finally {
+                    if (in != null) {
+                        try {
+                            in.close();
+                        } catch (Exception ignored) {
+                            // outcome already decided
+                        }
+                    }
+                }
+                if (spec == null) {
+                    LauncherBridge.queueEvent("import_failed");
+                } else {
+                    synchronized (WidgetBridge.class) {
+                        importedBackupZip = spec;
+                    }
+                    LauncherBridge.queueEvent("import_zip_ready");
+                }
+            }
+        }, "rustyhome-import-zip").start();
+    }
+
+    /**
+     * Read and validate a backup ZIP into spec form, or null when
+     * anything is off. Counts actual inflated bytes (declared entry
+     * sizes in a hostile archive lie), so zip bombs hit the caps.
+     */
+    private static String readBackupZip(InputStream in) throws Exception {
+        // Cap the compressed file first, then inflate from memory.
+        ByteArrayOutputStream fileBuffer = new ByteArrayOutputStream();
+        byte[] chunk = new byte[8192];
+        int totalFile = 0;
+        int read;
+        while ((read = in.read(chunk)) != -1) {
+            totalFile += read;
+            if (totalFile > MAX_ZIP_FILE_BYTES) return null;
+            fileBuffer.write(chunk, 0, read);
+        }
+        ZipInputStream zip = new ZipInputStream(
+                new java.io.ByteArrayInputStream(fileBuffer.toByteArray()));
+        try {
+            StringBuilder spec = new StringBuilder();
+            Set<String> names = new HashSet<>();
+            long total = 0;
+            int count = 0;
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                count++;
+                if (count > MAX_ZIP_ENTRIES) return null;
+                String name = entry.getName();
+                if (entry.isDirectory() || !isSafeZipEntryName(name)
+                        || !names.add(name)) {
+                    return null;
+                }
+                ByteArrayOutputStream content = new ByteArrayOutputStream();
+                int entryTotal = 0;
+                while ((read = zip.read(chunk)) != -1) {
+                    entryTotal += read;
+                    total += read;
+                    if (entryTotal > MAX_ZIP_ENTRY_BYTES
+                            || total > MAX_ZIP_TOTAL_BYTES) {
+                        return null;
+                    }
+                    content.write(chunk, 0, read);
+                }
+                spec.append(name).append('\t')
+                        .append(Base64.encodeToString(
+                                content.toByteArray(), Base64.NO_WRAP))
+                        .append('\n');
+                zip.closeEntry();
+            }
+            return count == 0 ? null : spec.toString();
+        } finally {
+            zip.close();
+        }
+    }
+
+    /** Imported backup ZIP spec, returned once and cleared. "" if none. */
+    public static String takeImportedBackupZip(Activity activity) {
+        synchronized (WidgetBridge.class) {
+            String spec = importedBackupZip;
+            importedBackupZip = null;
+            return spec != null ? spec : "";
+        }
+    }
+
     // ---- profile quiet mode ---------------------------------------------------
 
     /**
      * Pause/resume a profile (work profile quiet mode, private space
-     * lock). profileId is the user id from listApps/listProviders.
-     * Returns "ok" when applied immediately, "pending" when the
-     * system needs user confirmation first (re-list apps on resume
-     * to observe the result), or "error:...".
+     * lock). profileId is the user id from listApps/listProviders /
+     * LauncherBridge.listProfiles. The primary profile cannot be
+     * paused and is refused. Returns "ok" when applied immediately,
+     * "pending" when the system needs user confirmation first
+     * (re-list apps/profiles on resume to observe the result), or
+     * "error:...". Either outcome also queues
+     * "profile_quiet &lt;profileId&gt; &lt;0/1&gt; &lt;ok/pending&gt;"
+     * so Rust can refresh without polling.
      */
     public static String setProfileQuiet(Activity activity, int profileId, boolean quiet) {
         LauncherApps launcherApps =
@@ -1125,8 +1917,13 @@ public final class WidgetBridge {
             }
         }
         if (target == null) return "error: unknown profile " + profileId;
+        if (target.equals(Process.myUserHandle())) {
+            return "error: primary profile cannot be paused";
+        }
         try {
             boolean applied = um.requestQuietModeEnabled(quiet, target);
+            LauncherBridge.queueEvent("profile_quiet " + profileId + " "
+                    + (quiet ? "1" : "0") + " " + (applied ? "ok" : "pending"));
             return applied ? "ok" : "pending";
         } catch (Exception e) {
             return errorString(e);

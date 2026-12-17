@@ -30,6 +30,8 @@ import android.os.UserHandle;
 import android.os.UserManager;
 import android.provider.Settings;
 import android.util.Base64;
+import android.view.View;
+import android.view.accessibility.AccessibilityManager;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -57,6 +59,14 @@ import java.util.Map;
  *       "removed/changed/available/unavailable/shortcuts ...", "resume", "trim"</li>
  *   <li>launch/appInfo/uninstall/launchShortcut return "ok" on success,
  *       otherwise a one-line error message.</li>
+ *   <li>configInfo: fontScale \t uiMode \t night(0 undefined, 1 no,
+ *       2 yes) \t densityDpi. MainActivity also queues a
+ *       "config_changed &lt;fontScale&gt; &lt;uiMode&gt; &lt;night&gt;"
+ *       event on configuration change; poll configInfo at startup and
+ *       on resume too (font-scale changes recreate the activity).</li>
+ *   <li>listProfiles, one profile per line: profileId \t profileSerial
+ *       \t isManaged(0/1) \t isQuiet(0/1) \t isPrimary(0/1). Feeds
+ *       the pause/resume UI (WidgetBridge.setProfileQuiet).</li>
  * </ul>
  */
 public final class LauncherBridge {
@@ -641,6 +651,87 @@ public final class LauncherBridge {
                 // nothing sensible left to try
             }
         }
+    }
+
+
+    // ---- accessibility announcements / display config / profiles -----------
+
+    /**
+     * Speak text through the accessibility service (TalkBack) via
+     * announceForAccessibility on the decor view: the bridge for
+     * status toasts, page changes and search result counts, which
+     * have no GPUI live region. No-op when no accessibility service
+     * is running. Text is flattened to one line and capped; callers
+     * pass user-facing strings only, never app content. Returns
+     * "ok" / "error:...".
+     */
+    public static String announce(final Activity activity, String text) {
+        if (text == null) return "error: null text";
+        String flat = text.replace('\n', ' ').replace('\r', ' ').trim();
+        if (flat.isEmpty()) return "error: empty text";
+        if (flat.length() > 500) flat = flat.substring(0, 500);
+        final String message = flat;
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    View decor = activity.getWindow().getDecorView();
+                    if (decor != null) decor.announceForAccessibility(message);
+                } catch (Exception e) {
+                    // Announcement is best-effort; never fail the caller.
+                }
+            }
+        });
+        return "ok";
+    }
+
+    /** True when an accessibility service (e.g. TalkBack) is enabled. */
+    public static boolean accessibilityEnabled(Activity activity) {
+        try {
+            AccessibilityManager manager = (AccessibilityManager)
+                    activity.getSystemService(Context.ACCESSIBILITY_SERVICE);
+            return manager != null && manager.isEnabled();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * System font scale and night mode for Rust text sizing/theming.
+     * Format: fontScale \t uiMode \t night \t densityDpi; night is
+     * 0 (undefined), 1 (no) or 2 (yes), matching
+     * Configuration.UI_MODE_NIGHT_*. See class doc.
+     */
+    public static String configInfo(Activity activity) {
+        Configuration config = activity.getResources().getConfiguration();
+        int night = config.uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        int nightCode = night == Configuration.UI_MODE_NIGHT_YES ? 2
+                : night == Configuration.UI_MODE_NIGHT_NO ? 1 : 0;
+        return config.fontScale + "\t" + config.uiMode + "\t" + nightCode
+                + "\t" + activity.getResources().getDisplayMetrics().densityDpi;
+    }
+
+    /**
+     * Every LauncherApps profile (personal, work, private space as
+     * exposed), including profiles with no launchable apps, so the
+     * pause/resume UI does not depend on listApps rows. Format in
+     * class doc. Pause/resume itself is WidgetBridge.setProfileQuiet.
+     */
+    public static String listProfiles(Activity activity) {
+        LauncherApps launcherApps = launcherApps(activity);
+        if (launcherApps == null) return "";
+        UserManager um = (UserManager) activity.getSystemService(Context.USER_SERVICE);
+        StringBuilder sb = new StringBuilder();
+        for (UserHandle profile : launcherApps.getProfiles()) {
+            sb.append(profileId(profile)).append('\t')
+              .append(serialFor(um, profile)).append('\t')
+              .append(isManagedProfile(activity, launcherApps, profile) ? '1' : '0')
+              .append('\t')
+              .append(isQuiet(um, profile) ? '1' : '0').append('\t')
+              .append(profile.equals(Process.myUserHandle()) ? '1' : '0')
+              .append('\n');
+        }
+        return sb.toString();
     }
 
     // ---- home role / diagnostics (M0) -----------------------------------
