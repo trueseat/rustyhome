@@ -3152,6 +3152,7 @@ impl Home {
     /// pin prompt) — the documented M2 overlay rule.
     fn sync_widget_overlay(&mut self) {
         let visible_screen = self.screen == Screen::Home
+            && !self.home_options
             && self.menu.is_none()
             && self.open_folder.is_none()
             && self.widget_menu.is_none()
