@@ -55,6 +55,12 @@ const LONG_PRESS_MS: u128 = 450;
 const DRAWER_ROW_H: f32 = 92.0;
 /// Rows rendered above/below the visible drawer window.
 const DRAWER_OVERSCAN_ROWS: usize = 2;
+/// Dragging within this distance of a screen edge and releasing
+/// moves the placement to the previous/next page (`finish_drop`).
+const DRAG_EDGE_DROP: f32 = 24.0;
+/// Dragging within this (wider) distance shows the edge page-turn
+/// affordance, so the drop zone is discoverable before it arms.
+const DRAG_EDGE_HINT: f32 = 56.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -213,6 +219,200 @@ impl GestureConfig {
             }
         }
         config
+    }
+}
+
+/// Shell-local preferences with no core `Settings` field (same
+/// precedent as `GestureConfig`): persisted in `shell-prefs.txt`
+/// next to the layout file, so they are not part of layout
+/// export/import yet.
+///
+/// `reduce_motion` (audit G15): the platform bridge does not expose
+/// the system remove-animations / animator-duration-scale value to
+/// the shell, so this is an explicit in-app setting, default off
+/// (current behaviour). There are no timed animations in the shell
+/// today — screen switches and overlays are instant — so the flag
+/// gates the only non-essential motion that exists: finger-tracked
+/// page-swipe offset and wallpaper parallax between pages. Direct
+/// manipulation (drag ghost, scrolling) is never gated. Any future
+/// animation/transition must check this flag before animating.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct ShellPrefs {
+    reduce_motion: bool,
+}
+
+impl ShellPrefs {
+    fn encode(&self) -> String {
+        format!(
+            "reduce_motion={}\n",
+            if self.reduce_motion { "1" } else { "0" }
+        )
+    }
+
+    /// Unknown keys/values are ignored (defaults kept), like
+    /// `GestureConfig::decode`.
+    fn decode(text: &str) -> ShellPrefs {
+        let mut prefs = ShellPrefs::default();
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if key.trim() == "reduce_motion" {
+                match value.trim() {
+                    "1" | "true" => prefs.reduce_motion = true,
+                    "0" | "false" => prefs.reduce_motion = false,
+                    _ => {}
+                }
+            }
+        }
+        prefs
+    }
+}
+
+/// One modal overlay layer. Several can be open in state at once
+/// (e.g. a long-press menu over an open folder, or the alias editor
+/// opened from that menu), but only the topmost may render: anything
+/// underneath — body screen or a lower overlay — must not be
+/// traversable by TalkBack or painted over the scrim (audit G6).
+/// Priority matches `Home::back` dismissal order, so Back always
+/// closes the layer the user can actually see/hear. Closing the
+/// topmost layer reveals the one beneath (menu -> folder), which is
+/// the existing state behaviour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ModalLayer {
+    HomeOptions,
+    AliasEditor,
+    RebindPrompt,
+    PinPrompt,
+    WidgetMenu,
+    Menu,
+    Folder,
+}
+
+/// Which overlays are open in state. `folder` must already exclude
+/// a stale folder id (deleted while open) — see `Render::render`.
+#[derive(Clone, Copy, Default)]
+struct ModalFlags {
+    home_options: bool,
+    alias_editor: bool,
+    rebind_prompt: bool,
+    pin_prompt: bool,
+    widget_menu: bool,
+    menu: bool,
+    folder: bool,
+}
+
+fn topmost_modal(flags: ModalFlags) -> Option<ModalLayer> {
+    if flags.home_options {
+        Some(ModalLayer::HomeOptions)
+    } else if flags.alias_editor {
+        Some(ModalLayer::AliasEditor)
+    } else if flags.rebind_prompt {
+        Some(ModalLayer::RebindPrompt)
+    } else if flags.pin_prompt {
+        Some(ModalLayer::PinPrompt)
+    } else if flags.widget_menu {
+        Some(ModalLayer::WidgetMenu)
+    } else if flags.menu {
+        Some(ModalLayer::Menu)
+    } else if flags.folder {
+        Some(ModalLayer::Folder)
+    } else {
+        None
+    }
+}
+
+/// Apps/Search section summary heading: result count plus, while
+/// searching, the per-section breakdown (apps / shortcuts /
+/// folders) so the mixed ranked list has a spoken structure
+/// without reordering hits into sections. Zero sections are
+/// omitted; an empty result set says so plainly.
+fn drawer_section_summary(
+    searching: bool,
+    apps: usize,
+    shortcuts: usize,
+    folders: usize,
+    paused_note: &str,
+) -> String {
+    let total = apps + shortcuts + folders;
+    if !searching {
+        return format!("{total} apps · long-press for options{paused_note}");
+    }
+    if total == 0 {
+        return format!("No results{paused_note}");
+    }
+    let mut sections = Vec::new();
+    for (count, singular, plural) in [
+        (apps, "app", "apps"),
+        (shortcuts, "shortcut", "shortcuts"),
+        (folders, "folder", "folders"),
+    ] {
+        if count > 0 {
+            sections.push(format!(
+                "{count} {}",
+                if count == 1 { singular } else { plural }
+            ));
+        }
+    }
+    format!(
+        "{total} result{} · {}{paused_note}",
+        if total == 1 { "" } else { "s" },
+        sections.join(", ")
+    )
+}
+
+/// Drag edge page-turn affordance state for a drag position.
+/// `armed` means releasing now performs the edge drop
+/// (`DRAG_EDGE_DROP`, matching `finish_drop`); inside the wider
+/// hint zone the label tells the user to keep dragging. `None`
+/// outside the hint zone (or with a degenerate viewport).
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct DragEdge {
+    /// True for the left (previous page) edge.
+    left: bool,
+    armed: bool,
+    label: String,
+}
+
+fn drag_edge(x: f32, viewport_w: f32, page: usize, pages: usize) -> Option<DragEdge> {
+    if !x.is_finite() || viewport_w <= 2.0 * DRAG_EDGE_HINT || pages == 0 {
+        return None;
+    }
+    let page = page.min(pages - 1);
+    if x < DRAG_EDGE_HINT {
+        let armed = x < DRAG_EDGE_DROP;
+        let label = if page == 0 {
+            "Already on the first page".to_string()
+        } else if armed {
+            format!("Release for page {} of {pages}", page)
+        } else {
+            format!("Keep dragging to the edge for page {} of {pages}", page)
+        };
+        Some(DragEdge {
+            left: true,
+            armed,
+            label,
+        })
+    } else if x > viewport_w - DRAG_EDGE_HINT {
+        let armed = x > viewport_w - DRAG_EDGE_DROP;
+        let label = if page + 1 < pages {
+            if armed {
+                format!("Release for page {} of {pages}", page + 2)
+            } else {
+                format!("Keep dragging to the edge for page {} of {pages}", page + 2)
+            }
+        } else if armed {
+            "Release to add a new page".to_string()
+        } else {
+            "Keep dragging to the edge to add a new page".to_string()
+        };
+        Some(DragEdge {
+            left: false,
+            armed,
+            label,
+        })
+    } else {
+        None
     }
 }
 
@@ -567,6 +767,8 @@ pub struct Home {
     last_empty_tap: Option<((f32, f32), Instant)>,
     gestures: GestureConfig,
     gestures_path: Option<PathBuf>,
+    shell_prefs: ShellPrefs,
+    shell_prefs_path: Option<PathBuf>,
     page_offset: f32,
     status: String,
     status_at: Instant,
@@ -771,6 +973,12 @@ impl Home {
             .and_then(|path| std::fs::read_to_string(path).ok())
             .map(|text| GestureConfig::decode(&text))
             .unwrap_or_default();
+        let shell_prefs_path = files_dir.as_ref().map(|d| d.join("shell-prefs.txt"));
+        let shell_prefs = shell_prefs_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| ShellPrefs::decode(&text))
+            .unwrap_or_default();
         // M3 local files, next to the layout: aliases (live copy;
         // also carried by export), opt-in frequency counts (absent
         // file = opted out; a corrupt file is deleted and ranking
@@ -860,6 +1068,8 @@ impl Home {
             last_empty_tap: None,
             gestures,
             gestures_path,
+            shell_prefs,
+            shell_prefs_path,
             page_offset: 0.0,
             status: String::new(),
             status_at: Instant::now(),
@@ -1073,6 +1283,26 @@ impl Home {
         }
     }
 
+    fn save_shell_prefs(&mut self) {
+        if let Some(path) = &self.shell_prefs_path {
+            if let Err(e) = std::fs::write(path, self.shell_prefs.encode()) {
+                log::error!("rustyhome: save shell prefs failed: {e}");
+                self.set_status("Could not save accessibility settings");
+            }
+        }
+    }
+
+    /// Wallpaper parallax between pages, gated on reduced motion
+    /// (G15): while reduced, the wallpaper stays centred instead
+    /// of sliding on every page change.
+    fn sync_wallpaper_offset(&self) {
+        if self.shell_prefs.reduce_motion {
+            platform::set_wallpaper_offset(0.5);
+        } else {
+            platform::set_wallpaper_offset(self.wallpaper_x());
+        }
+    }
+
     /// Open Apps: one surface, search field on top, all apps
     /// below; typing filters. Fresh open starts unfiltered at the
     /// top, keyboard down until the field is tapped.
@@ -1100,7 +1330,7 @@ impl Home {
         self.home_options = false;
         self.close_widget_editor();
         platform::hide_keyboard();
-        platform::set_wallpaper_offset(self.wallpaper_x());
+        self.sync_wallpaper_offset();
     }
 
     fn run_gesture_action(&mut self, action: GestureAction) {
@@ -1201,8 +1431,24 @@ impl Home {
     /// True when `pos` is on an empty home/dock cell (no placement,
     /// no widget) — the target area for double-tap / long-press
     /// empty-space gestures.
+    /// Any modal overlay open in state (render shows only the
+    /// topmost). Touch gestures for the covered screen must not
+    /// fire through a modal either, not just TalkBack traversal.
+    fn modal_open(&self) -> bool {
+        topmost_modal(ModalFlags {
+            home_options: self.home_options,
+            alias_editor: self.alias_edit.is_some(),
+            rebind_prompt: self.rebind_prompt_open && !self.pending_rebind.is_empty(),
+            pin_prompt: self.pin_prompt.is_some(),
+            widget_menu: self.widget_menu.is_some(),
+            menu: self.menu.is_some(),
+            folder: self.open_folder.is_some(),
+        })
+        .is_some()
+    }
+
     fn is_empty_home_pos(&self, pos: (f32, f32)) -> bool {
-        if self.screen != Screen::Home || self.menu.is_some() || self.open_folder.is_some() {
+        if self.screen != Screen::Home || self.modal_open() {
             return false;
         }
         // The onboarding card overlays the top of the grid area
@@ -1631,8 +1877,8 @@ impl Home {
             return;
         }
         // Screen edges = move to previous/next page (creating one).
-        if pos.0 < 24.0 || pos.0 > self.viewport.0 - 24.0 {
-            let target_page = if pos.0 < 24.0 {
+        if pos.0 < DRAG_EDGE_DROP || pos.0 > self.viewport.0 - DRAG_EDGE_DROP {
+            let target_page = if pos.0 < DRAG_EDGE_DROP {
                 if self.page == 0 {
                     self.set_status("Already on the first page");
                     return;
@@ -1696,7 +1942,7 @@ impl Home {
         self.pin_home_icons();
         self.save();
         self.rebuild_index();
-        platform::set_wallpaper_offset(self.wallpaper_x());
+        self.sync_wallpaper_offset();
     }
 
     fn wallpaper_x(&self) -> f32 {
@@ -1712,7 +1958,7 @@ impl Home {
         if page < self.layout.pages.len() && page != self.page {
             self.close_widget_editor();
             self.page = page;
-            platform::set_wallpaper_offset(self.wallpaper_x());
+            self.sync_wallpaper_offset();
             // Audit G4: page changes are otherwise silent.
             let _ =
                 platform::announce(&format!("Page {} of {}", page + 1, self.layout.pages.len()));
@@ -1729,7 +1975,7 @@ impl Home {
             let page = self.layout.add_page();
             self.page = page;
             self.save();
-            platform::set_wallpaper_offset(self.wallpaper_x());
+            self.sync_wallpaper_offset();
             self.set_status(format!(
                 "Screen {} added — long-press empty space to remove it",
                 page + 1
@@ -1741,7 +1987,7 @@ impl Home {
         let page = self.layout.add_page();
         self.page = page;
         self.save();
-        platform::set_wallpaper_offset(self.wallpaper_x());
+        self.sync_wallpaper_offset();
         self.set_status(format!(
             "Screen {} of {}",
             page + 1,
@@ -2168,7 +2414,7 @@ impl Home {
             if let Some((sx, sy, at)) = self.gesture_start {
                 // Apps: swipe down from the top closes to home.
                 if self.screen == Screen::Drawer
-                    && self.menu.is_none()
+                    && !self.modal_open()
                     && pos.1 - sy > 110.0
                     && (pos.1 - sy) > (pos.0 - sx).abs() * 1.5
                     && at.elapsed().as_millis() < 700
@@ -2181,11 +2427,7 @@ impl Home {
                 }
                 let dx = pos.0 - sx;
                 let dy = pos.1 - sy;
-                if self.screen == Screen::Home
-                    && self.menu.is_none()
-                    && self.open_folder.is_none()
-                    && !self.gesture_consumed
-                {
+                if self.screen == Screen::Home && !self.modal_open() && !self.gesture_consumed {
                     if dy.abs() > 72.0
                         && dy.abs() > dx.abs() * 1.5
                         && at.elapsed().as_millis() < 700
@@ -2202,7 +2444,14 @@ impl Home {
                             return;
                         }
                     }
-                    self.page_offset = dx.clamp(-120.0, 120.0);
+                    // Reduced motion (G15): no finger-tracked page
+                    // slide; the page still turns on the swipe
+                    // threshold/release, instantly.
+                    self.page_offset = if self.shell_prefs.reduce_motion {
+                        0.0
+                    } else {
+                        dx.clamp(-120.0, 120.0)
+                    };
                     cx.notify();
                 }
             }
@@ -3430,7 +3679,14 @@ impl Home {
                 format!("shortcut-{}-{}", sc.app.component(), sc.shortcut_id).into(),
             ))
             .role(gpui::Role::Button)
-            .aria_label(sc.label.clone())
+            // Spoken label carries the owning app + kind (G9):
+            // visible shortcut labels alone ("New tab") are
+            // ambiguous in a mixed search list.
+            .aria_label(format!(
+                "{}, shortcut for {}",
+                sc.label,
+                self.label_of(&sc.app)
+            ))
             .relative()
             .flex()
             .flex_col()
@@ -3690,10 +3946,24 @@ impl Home {
         cx: &mut Context<Self>,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> gpui::Stateful<Div> {
+        self.chip_aria(id, label.clone(), label, cx, action)
+    }
+
+    /// Chip whose spoken label carries more context than the
+    /// visible text (e.g. visible "Clear", spoken "Clear search
+    /// query" — audit G9).
+    fn chip_aria(
+        &self,
+        id: &str,
+        label: String,
+        aria: String,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<Div> {
         div()
             .id(ElementId::Name(id.to_string().into()))
             .role(gpui::Role::Button)
-            .aria_label(label.clone())
+            .aria_label(aria)
             // 48dp minimum touch target (audit G7).
             .min_h(px(48.0))
             .min_w(px(48.0))
@@ -3851,6 +4121,13 @@ impl Home {
         }
 
         let mut dots = div()
+            .id("page-dots")
+            .role(gpui::Role::Group)
+            .aria_label(format!(
+                "Screens, page {} of {}",
+                page + 1,
+                self.layout.pages.len()
+            ))
             .flex()
             .flex_row()
             .items_center()
@@ -3862,7 +4139,13 @@ impl Home {
                 div()
                     .id(ElementId::Name(format!("dot-{i}").into()))
                     .role(gpui::Role::Button)
-                    .aria_label(format!("Page {} of {}", i + 1, self.layout.pages.len()))
+                    .aria_label(if active {
+                        // aria_selected alone may not be spoken by
+                        // every screen reader (G8).
+                        format!("Page {} of {}, current", i + 1, self.layout.pages.len())
+                    } else {
+                        format!("Page {} of {}", i + 1, self.layout.pages.len())
+                    })
                     .aria_selected(active)
                     .aria_position_in_set(i + 1)
                     .aria_size_of_set(self.layout.pages.len())
@@ -4096,20 +4379,64 @@ impl Home {
             grid = grid.child(div().w_full().h(px(window.bottom_spacer)));
         }
         if hits.is_empty() {
-            grid = grid.child(
-                self.label_node(
-                    "drawer-empty",
-                    format!("No results match \u{201c}{}\u{201d}", self.query),
+            // Empty state: heading + next step + (while searching)
+            // a clear action right here, not only in the search
+            // row. An empty query with no apps is a different
+            // state from a search with no matches.
+            let (title, hint) = if self.query.is_empty() {
+                (
+                    "No apps found".to_string(),
+                    "Apps installed on this device will appear here.".to_string(),
                 )
+            } else {
+                (
+                    format!("No results for \u{201c}{}\u{201d}", self.query),
+                    "Check the spelling, try a shorter search, or clear the search to see all apps."
+                        .to_string(),
+                )
+            };
+            let mut empty = div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
                 .w_full()
                 .py_8()
-                .text_center()
-                .text_color(rgb(0xd8d8d8)),
-            );
+                .px_4()
+                .child(
+                    self.heading("drawer-empty-title", title, 2)
+                        .text_center()
+                        .text_color(rgb(0xffffff)),
+                )
+                .child(
+                    self.label_node("drawer-empty-hint", hint)
+                        .text_center()
+                        .text_xs()
+                        .text_color(rgb(0xd8d8d8)),
+                );
+            if !self.query.is_empty() {
+                empty = empty.child(self.chip_aria(
+                    "drawer-empty-clear",
+                    "Clear search".into(),
+                    "Clear search query".into(),
+                    cx,
+                    |this, _cx| {
+                        this.query.clear();
+                        this.drawer_scroll.set_offset(point(px(0.0), px(0.0)));
+                        this.drawer_window_row = usize::MAX;
+                        let _ = platform::announce("Search cleared");
+                    },
+                ));
+            }
+            grid = grid.child(empty);
         }
         let grid = self.scrollable(
             grid,
-            format!("App drawer, {} apps", hits.len()),
+            if self.query.is_empty() {
+                format!("All apps, {} apps", hits.len())
+            } else {
+                format!("Search results, {} results", hits.len())
+            },
             self.drawer_scroll.clone(),
             cx,
         );
@@ -4125,6 +4452,7 @@ impl Home {
                     .id("search")
                     .role(gpui::Role::SearchInput)
                     .aria_label("Search apps")
+                    .aria_description("Filters apps, shortcuts and folders as you type")
                     .aria_value(self.query.clone())
                     .aria_placeholder("Search apps")
                     .flex_1()
@@ -4144,34 +4472,59 @@ impl Home {
                     })),
             );
         if !self.query.is_empty() {
-            // Clear-query control (audit G13).
-            search_row =
-                search_row.child(self.chip("search-clear", "Clear".into(), cx, |this, _cx| {
+            // Clear-query control (audit G13). Spoken label says
+            // what is being cleared; clearing announces itself and
+            // leaves the keyboard/search focus as it was, so the
+            // user can immediately type a new query.
+            search_row = search_row.child(self.chip_aria(
+                "search-clear",
+                "Clear".into(),
+                "Clear search query".into(),
+                cx,
+                |this, _cx| {
                     this.query.clear();
                     this.drawer_scroll.set_offset(point(px(0.0), px(0.0)));
                     this.drawer_window_row = usize::MAX;
-                }));
+                    let _ = platform::announce("Search cleared");
+                },
+            ));
         }
-        search_row =
-            search_row.child(self.chip("drawer-close", "Close".into(), cx, |this, _cx| {
+        search_row = search_row.child(self.chip_aria(
+            "drawer-close",
+            "Close".into(),
+            "Close apps".into(),
+            cx,
+            |this, _cx| {
                 this.screen = Screen::Home;
                 this.query.clear();
                 this.search_focused = false;
                 platform::hide_keyboard();
-            }));
+            },
+        ));
         let paused_note = if self.managed_profiles().iter().any(|(_, paused, _)| *paused) {
             " · a profile is paused"
         } else {
             ""
         };
-        let count_label = if self.query.is_empty() {
-            format!("{} apps · long-press for options{paused_note}", hits.len())
-        } else {
-            format!(
-                "{} result(s) · apps, shortcuts, folders{paused_note}",
-                hits.len()
-            )
-        };
+        // Section summary as a level-2 heading (G9): while
+        // searching it breaks the mixed ranked list down by
+        // section (apps / shortcuts / folders) without reordering
+        // hits out of relevance order.
+        let (mut n_apps, mut n_shortcuts, mut n_folders) = (0usize, 0usize, 0usize);
+        for hit in &hits {
+            match hit.target {
+                SearchTarget::App(_) => n_apps += 1,
+                SearchTarget::Shortcut { .. } => n_shortcuts += 1,
+                SearchTarget::Folder { .. } => n_folders += 1,
+            }
+        }
+        let count_label = drawer_section_summary(
+            !self.query.is_empty(),
+            n_apps,
+            n_shortcuts,
+            n_folders,
+            paused_note,
+        );
         div()
             .flex()
             .flex_col()
@@ -4185,7 +4538,7 @@ impl Home {
             )
             .child(search_row)
             .child(
-                self.label_node("drawer-count", count_label)
+                self.heading("drawer-count", count_label, 2)
                     .px_4()
                     .pb_1()
                     .text_xs()
@@ -4333,6 +4686,29 @@ impl Home {
                     this.save();
                 },
             ))
+            .child(self.heading("settings-accessibility", "Accessibility".into(), 2))
+            .child(self.switch_row(
+                "set-reduce-motion",
+                "Reduce motion",
+                self.shell_prefs.reduce_motion,
+                cx,
+                |this, _cx| {
+                    this.shell_prefs.reduce_motion = !this.shell_prefs.reduce_motion;
+                    this.page_offset = 0.0;
+                    this.save_shell_prefs();
+                    // Centre the wallpaper now when turning on;
+                    // restore per-page parallax when turning off.
+                    this.sync_wallpaper_offset();
+                },
+            ))
+            .child(
+                self.label_node(
+                    "settings-reduce-motion-note",
+                    "Stops the page-swipe slide and wallpaper parallax. Screen switches are already instant; dragging and scrolling still follow your finger. The system remove-animations setting is not exposed to rustyhome yet, so this switch is separate.".into(),
+                )
+                .text_xs()
+                .text_color(rgb(0xd0d0d0)),
+            )
             .child(self.heading("settings-gestures", "Gestures".into(), 2))
             .child(
                 self.label_node(
@@ -5086,11 +5462,15 @@ impl Home {
                 },
             ));
         }
-        let panel = panel.child(
-            self.chip("widget-menu-close", "Close".into(), cx, |this, _cx| {
+        let panel = panel.child(self.chip_aria(
+            "widget-menu-close",
+            "Close".into(),
+            "Close widget options".into(),
+            cx,
+            |this, _cx| {
                 this.widget_menu = None;
-            }),
-        );
+            },
+        ));
         // Scrollable panel: many rows overflow small screens.
         let panel = self.scrollable(panel, "Widget options".into(), self.menu_scroll.clone(), cx);
         div().flex().flex_col().child(panel)
@@ -5098,7 +5478,10 @@ impl Home {
 
     fn render_alias_editor(&self, app: &AppId, cx: &mut Context<Self>) -> Div {
         let label = self.label_of(app);
-        div()
+        let panel = div()
+            .id("alias-panel")
+            .role(gpui::Role::Dialog)
+            .aria_label(format!("Search aliases for {label}"))
             .mx_4()
             .mb_4()
             .p_4()
@@ -5166,7 +5549,8 @@ impl Home {
                         this.alias_text.clear();
                         platform::hide_keyboard();
                     })),
-            )
+            );
+        div().flex().flex_col().child(panel)
     }
 
     fn render_rebind_prompt(&self, cx: &mut Context<Self>) -> Div {
@@ -5174,7 +5558,10 @@ impl Home {
             return div();
         };
         let remaining = self.pending_rebind.len();
-        div()
+        let panel = div()
+            .id("rebind-panel")
+            .role(gpui::Role::Dialog)
+            .aria_label("Restore widget?")
             .mx_4()
             .mb_4()
             .p_4()
@@ -5238,7 +5625,8 @@ impl Home {
             ))
             .child(self.chip("rebind-later", "Later".into(), cx, |this, _cx| {
                 this.rebind_prompt_open = false;
-            }))
+            }));
+        div().flex().flex_col().child(panel)
     }
 
     fn render_pin_prompt(&self, kind: &str, cx: &mut Context<Self>) -> Div {
@@ -5253,7 +5641,10 @@ impl Home {
             ("Add shortcut to home?".to_string(), third.clone())
         };
         let kind_owned = kind.to_string();
-        div()
+        let panel = div()
+            .id("pin-panel")
+            .role(gpui::Role::Dialog)
+            .aria_label(title.clone())
             .mx_4()
             .mb_4()
             .p_4()
@@ -5344,7 +5735,8 @@ impl Home {
                         platform::decline_pin();
                         this.pin_prompt = None;
                     })),
-            )
+            );
+        div().flex().flex_col().child(panel)
     }
 
     fn refresh_icons(&mut self) {
@@ -5403,11 +5795,26 @@ impl Home {
         let cols = self.layout.grid.cols.max(4);
         let cw = (self.viewport.0 - 64.0) / cols as f32;
         let renaming = self.rename_folder == Some(id);
-        let mut grid = div().flex().flex_wrap().w_full();
-        for app in &items {
-            grid = grid.child(self.app_cell(app, Source::Folder(id), cw, 92.0, true, cx));
+        let mut grid = div()
+            .id("folder-grid")
+            .role(gpui::Role::Group)
+            .aria_label(format!("Folder {name} contents, {} apps", items.len()))
+            .flex()
+            .flex_wrap()
+            .w_full();
+        for (index, app) in items.iter().enumerate() {
+            grid = grid.child(
+                self.app_cell(app, Source::Folder(id), cw, 92.0, true, cx)
+                    .aria_position_in_set(index + 1)
+                    .aria_size_of_set(items.len())
+                    .aria_row_index(index / cols as usize)
+                    .aria_column_index(index % cols as usize),
+            );
         }
         let mut panel = div()
+            .id("folder-panel")
+            .role(gpui::Role::Dialog)
+            .aria_label(format!("Folder {name}, {} apps", items.len()))
             .mx_4()
             .p_4()
             .rounded_3xl()
@@ -5486,13 +5893,18 @@ impl Home {
                     ),
             );
         }
-        panel
-            .child(grid)
-            .child(self.chip("folder-close", "Close".into(), cx, |this, _cx| {
+        let panel = panel.child(grid).child(self.chip_aria(
+            "folder-close",
+            "Close".into(),
+            format!("Close folder {name}"),
+            cx,
+            |this, _cx| {
                 this.open_folder = None;
                 this.rename_folder = None;
                 platform::hide_keyboard();
-            }))
+            },
+        ));
+        div().flex().flex_col().child(panel)
     }
 
     /// Long-press empty home space: screens, widgets, wallpaper,
@@ -5502,6 +5914,8 @@ impl Home {
         let pages = self.layout.pages.len();
         let panel = div()
             .id("home-options")
+            .role(gpui::Role::Dialog)
+            .aria_label(format!("Home options, screen {page} of {pages}"))
             .mx_4()
             .mb_4()
             .p_4()
@@ -5570,11 +5984,15 @@ impl Home {
                     this.screen = Screen::Settings;
                 },
             ))
-            .child(
-                self.chip("home-opt-close", "Close".into(), cx, |this, _cx| {
+            .child(self.chip_aria(
+                "home-opt-close",
+                "Close".into(),
+                "Close home options".into(),
+                cx,
+                |this, _cx| {
                     this.home_options = false;
-                }),
-            );
+                },
+            ));
         div().flex().flex_col().child(panel)
     }
 
@@ -5950,9 +6368,15 @@ impl Home {
             }
         }
 
-        let panel = panel.child(self.chip("menu-close", "Close".into(), cx, |this, _cx| {
-            this.menu = None;
-        }));
+        let panel = panel.child(self.chip_aria(
+            "menu-close",
+            "Close".into(),
+            format!("Close options for {}", menu.title),
+            cx,
+            |this, _cx| {
+                this.menu = None;
+            },
+        ));
         let panel = self.scrollable(
             panel,
             format!("Options for {}", menu.title),
@@ -6031,18 +6455,33 @@ impl Render for Home {
         let top_pad = self.insets.top.max(20.0);
         let bottom_pad = self.insets.bottom.max(8.0);
 
-        let overlay_open = self.home_options
-            || self.menu.is_some()
-            || self.open_folder.is_some()
-            || self.widget_menu.is_some()
-            || self.pin_prompt.is_some()
-            || self.alias_edit.is_some()
-            || self.rebind_prompt_open;
+        // A folder deleted while open (import/prune) must not
+        // leave a modal with no panel: clear the stale state
+        // instead of rendering a blank, untraversable screen.
+        if let Some(fid) = self.open_folder {
+            if !self.layout.folders.contains_key(&fid) {
+                self.open_folder = None;
+                self.rename_folder = None;
+            }
+        }
+        // Modal in the accessibility tree (audit G6): while any
+        // overlay is open the covered body is not rendered, and of
+        // the overlays themselves only the topmost renders (see
+        // `ModalLayer`) — a menu over a folder, or the alias
+        // editor over both, leaves nothing traversable or painted
+        // behind its scrim. Visual cost: wallpaper + scrim only
+        // behind the panel.
+        let modal = topmost_modal(ModalFlags {
+            home_options: self.home_options,
+            alias_editor: self.alias_edit.is_some(),
+            rebind_prompt: self.rebind_prompt_open && !self.pending_rebind.is_empty(),
+            pin_prompt: self.pin_prompt.is_some(),
+            widget_menu: self.widget_menu.is_some(),
+            menu: self.menu.is_some(),
+            folder: self.open_folder.is_some(),
+        });
+        let overlay_open = modal.is_some();
         let body: gpui::AnyElement = if overlay_open {
-            // Modal in the accessibility tree (audit G6): the covered
-            // screen is not rendered, so TalkBack cannot traverse
-            // behind the scrim. Visual cost: wallpaper + scrim only
-            // behind the panel.
             div().flex_1().into_any_element()
         } else {
             match self.screen {
@@ -6125,61 +6564,69 @@ impl Render for Home {
             }))
             .child(body);
 
-        if let Some(fid) = self.open_folder {
-            if self.layout.folders.contains_key(&fid) {
-                root = root.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .bg(rgba(0x00000066))
-                        .child(self.render_folder_overlay(fid, cx)),
-                );
-            }
-        }
-        if self.home_options {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .justify_end()
-                    .bg(rgba(0x00000055))
-                    .child(self.render_home_options(cx)),
-            );
-        }
-        if let Some(menu) = &self.menu {
-            // Rebuild panel from a snapshot to avoid borrow issues.
-            let snapshot = Menu {
-                title: menu.title.clone(),
-                app: menu.app.clone(),
-                folder: menu.folder,
-                shortcut: menu.shortcut.clone(),
-                source: menu.source,
-                shortcuts: menu
-                    .shortcuts
-                    .iter()
-                    .map(|s| platform::Shortcut {
-                        id: s.id.clone(),
-                        label: s.label.clone(),
-                    })
-                    .collect(),
+        if let Some(layer) = modal {
+            // Exactly one overlay renders: the topmost. Lower
+            // layers stay in state and reappear when it closes.
+            let panel: gpui::AnyElement = match layer {
+                ModalLayer::Folder => {
+                    let fid = self.open_folder.expect("folder layer implies open folder");
+                    self.render_folder_overlay(fid, cx).into_any_element()
+                }
+                ModalLayer::HomeOptions => self.render_home_options(cx).into_any_element(),
+                ModalLayer::Menu => {
+                    // Rebuild panel from a snapshot to avoid borrow issues.
+                    let menu = self.menu.as_ref().expect("menu layer implies menu");
+                    let snapshot = Menu {
+                        title: menu.title.clone(),
+                        app: menu.app.clone(),
+                        folder: menu.folder,
+                        shortcut: menu.shortcut.clone(),
+                        source: menu.source,
+                        shortcuts: menu
+                            .shortcuts
+                            .iter()
+                            .map(|s| platform::Shortcut {
+                                id: s.id.clone(),
+                                label: s.label.clone(),
+                            })
+                            .collect(),
+                    };
+                    self.render_menu_overlay(&snapshot, cx).into_any_element()
+                }
+                ModalLayer::AliasEditor => {
+                    let app = self
+                        .alias_edit
+                        .clone()
+                        .expect("alias layer implies alias edit");
+                    self.render_alias_editor(&app, cx).into_any_element()
+                }
+                ModalLayer::RebindPrompt => self.render_rebind_prompt(cx).into_any_element(),
+                ModalLayer::WidgetMenu => {
+                    let id = self.widget_menu.expect("widget layer implies widget menu");
+                    self.render_widget_menu(id, cx).into_any_element()
+                }
+                ModalLayer::PinPrompt => {
+                    let kind = self
+                        .pin_prompt
+                        .clone()
+                        .expect("pin layer implies pin prompt");
+                    self.render_pin_prompt(&kind, cx).into_any_element()
+                }
             };
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .justify_end()
-                    .bg(rgba(0x00000055))
-                    .child(self.render_menu_overlay(&snapshot, cx)),
-            );
+            let scrim = div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_col()
+                .bg(rgba(0x00000055))
+                .child(panel);
+            root = root.child(if layer == ModalLayer::Folder {
+                scrim.justify_center()
+            } else {
+                scrim.justify_end()
+            });
         }
-        if self.screen == Screen::Home {
+        if self.screen == Screen::Home && !overlay_open {
             // Placeholder under each native widget view: visible if
             // the provider view fails, and marks the occupied rect.
             let cw = self.cell_w();
@@ -6302,54 +6749,6 @@ impl Render for Home {
                     )),
             );
         }
-        if let Some(app) = self.alias_edit.clone() {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .justify_end()
-                    .bg(rgba(0x00000055))
-                    .child(self.render_alias_editor(&app, cx)),
-            );
-        }
-        if self.rebind_prompt_open && !self.pending_rebind.is_empty() {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .justify_end()
-                    .bg(rgba(0x00000055))
-                    .child(self.render_rebind_prompt(cx)),
-            );
-        }
-        if let Some(id) = self.widget_menu {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .justify_end()
-                    .bg(rgba(0x00000055))
-                    .child(self.render_widget_menu(id, cx)),
-            );
-        }
-        if let Some(kind) = self.pin_prompt.clone() {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .justify_end()
-                    .bg(rgba(0x00000055))
-                    .child(self.render_pin_prompt(&kind, cx)),
-            );
-        }
         if let Some(drag) = &self.drag {
             let ghost = match &drag.placement {
                 Placement::App(app) => self.icon_el(app, 56.0),
@@ -6377,7 +6776,63 @@ impl Render for Home {
                         .child("Release to remove"),
                 );
             }
+            // Edge page-turn affordance: the edge drop existed
+            // with no feedback until release. Inside the hint
+            // zone a strip + label show where the placement will
+            // go; the strip strengthens once releasing would
+            // actually turn the page (`armed`). Plain divs, no
+            // a11y nodes: drag is touch-only and the menu
+            // move-to-page rows are the TalkBack path.
+            if let Some(edge) = drag_edge(
+                drag.pos.0,
+                self.viewport.0,
+                self.page,
+                self.layout.pages.len(),
+            ) {
+                let strip = div()
+                    .absolute()
+                    .top(px(self.grid_top()))
+                    .w(px(DRAG_EDGE_HINT))
+                    .h(px(self.grid_h()))
+                    .bg(if edge.armed {
+                        rgba(0x8ab4f866)
+                    } else {
+                        rgba(0x8ab4f82e)
+                    });
+                root = root.child(if edge.left {
+                    strip.left(px(0.0))
+                } else {
+                    strip.right(px(0.0))
+                });
+                root = root.child(
+                    div()
+                        .absolute()
+                        .top(px(top_pad + 52.0))
+                        .left(px(24.0))
+                        .right(px(24.0))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .rounded_full()
+                                .bg(if edge.armed {
+                                    rgba(0x1d4ed8f2)
+                                } else {
+                                    rgba(0x1c1c22e6)
+                                })
+                                .text_sm()
+                                .text_color(rgb(0xffffff))
+                                .child(edge.label),
+                        ),
+                );
+            }
         }
+        // The status alert stays reachable over a modal on
+        // purpose: it is transient feedback about the topmost
+        // layer's own action (also announced via the bridge in
+        // `set_status`), not underlying-body content.
         if !self.status.is_empty() && self.status_at.elapsed() < Duration::from_secs(4) {
             root = root.child(
                 div()
@@ -6628,5 +7083,111 @@ mod tests {
         );
         assert_eq!(zero, 0);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn topmost_modal_picks_one_layer_in_back_order() {
+        assert_eq!(topmost_modal(ModalFlags::default()), None);
+        // Menu over an open folder: only the menu renders, the
+        // folder beneath is not traversable (G6).
+        let flags = ModalFlags {
+            menu: true,
+            folder: true,
+            ..Default::default()
+        };
+        assert_eq!(topmost_modal(flags), Some(ModalLayer::Menu));
+        // Alias editor opened from that menu outranks both.
+        let flags = ModalFlags {
+            alias_editor: true,
+            ..flags
+        };
+        assert_eq!(topmost_modal(flags), Some(ModalLayer::AliasEditor));
+        // Folder alone, and home options over everything.
+        let flags = ModalFlags {
+            folder: true,
+            ..Default::default()
+        };
+        assert_eq!(topmost_modal(flags), Some(ModalLayer::Folder));
+        let flags = ModalFlags {
+            home_options: true,
+            alias_editor: true,
+            rebind_prompt: true,
+            pin_prompt: true,
+            widget_menu: true,
+            menu: true,
+            folder: true,
+        };
+        assert_eq!(topmost_modal(flags), Some(ModalLayer::HomeOptions));
+        let flags = ModalFlags {
+            home_options: false,
+            alias_editor: false,
+            ..flags
+        };
+        assert_eq!(topmost_modal(flags), Some(ModalLayer::RebindPrompt));
+    }
+
+    #[test]
+    fn shell_prefs_round_trip_and_defaults() {
+        // Default is motion as before (G15 setting, opt-in).
+        assert!(!ShellPrefs::default().reduce_motion);
+        let prefs = ShellPrefs {
+            reduce_motion: true,
+        };
+        assert_eq!(ShellPrefs::decode(&prefs.encode()), prefs);
+        assert!(ShellPrefs::decode("reduce_motion=true\n").reduce_motion);
+        // Unknown keys/values keep defaults, never guess.
+        assert!(!ShellPrefs::decode("future=1\nreduce_motion=bogus\n").reduce_motion);
+        assert!(!ShellPrefs::decode("").reduce_motion);
+    }
+
+    #[test]
+    fn drawer_section_summary_breaks_down_sections() {
+        assert_eq!(
+            drawer_section_summary(false, 42, 0, 0, ""),
+            "42 apps · long-press for options"
+        );
+        assert_eq!(
+            drawer_section_summary(true, 5, 2, 1, ""),
+            "8 results · 5 apps, 2 shortcuts, 1 folder"
+        );
+        // Zero sections omitted; singulars handled.
+        assert_eq!(
+            drawer_section_summary(true, 1, 0, 0, " · a profile is paused"),
+            "1 result · 1 app · a profile is paused"
+        );
+        assert_eq!(drawer_section_summary(true, 0, 0, 0, ""), "No results");
+    }
+
+    #[test]
+    fn drag_edge_hint_and_armed_zones() {
+        // Middle of the screen: no affordance.
+        assert_eq!(drag_edge(200.0, 400.0, 1, 3), None);
+        // Hint zone (24..56): visible but not armed.
+        let edge = drag_edge(40.0, 400.0, 1, 3).unwrap();
+        assert!(edge.left && !edge.armed);
+        assert_eq!(edge.label, "Keep dragging to the edge for page 1 of 3");
+        // Drop zone (<24, matching finish_drop): armed.
+        let edge = drag_edge(10.0, 400.0, 1, 3).unwrap();
+        assert!(edge.left && edge.armed);
+        assert_eq!(edge.label, "Release for page 1 of 3");
+        // First page has nowhere to go.
+        let edge = drag_edge(10.0, 400.0, 0, 3).unwrap();
+        assert_eq!(edge.label, "Already on the first page");
+        // Right edge: next page, then new page past the last.
+        let edge = drag_edge(390.0, 400.0, 0, 3).unwrap();
+        assert!(!edge.left && edge.armed);
+        assert_eq!(edge.label, "Release for page 2 of 3");
+        let edge = drag_edge(390.0, 400.0, 2, 3).unwrap();
+        assert_eq!(edge.label, "Release to add a new page");
+        let edge = drag_edge(360.0, 400.0, 2, 3).unwrap();
+        assert!(!edge.armed);
+        assert_eq!(edge.label, "Keep dragging to the edge to add a new page");
+        // Degenerate inputs never panic or arm.
+        assert_eq!(drag_edge(f32::NAN, 400.0, 0, 3), None);
+        assert_eq!(drag_edge(10.0, 80.0, 0, 3), None);
+        assert_eq!(drag_edge(10.0, 400.0, 0, 0), None);
+        // Stale page index clamps instead of mislabelling.
+        let edge = drag_edge(390.0, 400.0, 9, 3).unwrap();
+        assert_eq!(edge.label, "Release to add a new page");
     }
 }
