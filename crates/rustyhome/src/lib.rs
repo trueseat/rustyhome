@@ -19,6 +19,19 @@
 //! missing-app report). See docs/M3-PLAN.md and
 //! docs/BACKUP-FORMAT.md.
 //!
+//! Touch delivery (0.5.0 device feedback: "gestures, widgets and
+//! wallpaper are not working"): GPUI 0.3's touch recognizer does
+//! NOT stream mouse down/move/up for a finger. A tap synthesizes
+//! down+up at release, a pan arrives as `ScrollEvent`s, and a
+//! stationary hold is offered as a claimable `LongPressEvent`.
+//! The shell's original gesture/drag/long-press logic waited for
+//! mouse-move streaming, so on device only taps and list
+//! scrolling worked. Pans are now accumulated in `on_pan_scroll`
+//! and long presses claimed via `long_press_canvas`; the mouse
+//! paths remain for host/mouse input and synthesized taps. A
+//! local-only diagnostics ring (Settings) records what arrived
+//! and why it did or did not fire.
+//!
 //! Post-0.4.0 integration increment: core-owned gesture settings
 //! travel in backup export/import (and undo), the widget-rebind
 //! queue persists in `widget-rebind.json` across restarts, the
@@ -27,8 +40,10 @@
 //! immediately on profile events.
 
 use gpui::{
-    div, img, point, prelude::*, px, rgb, rgba, AccessibleAction, App, Context, Div, ElementId,
-    RenderImage, ScrollHandle, Toggled, Window, WindowBackgroundAppearance, WindowOptions,
+    canvas, div, img, point, prelude::*, px, rgb, rgba, AccessibleAction, App, Context,
+    DispatchPhase, Div, ElementId, LongPressEvent, RenderImage, ScrollDelta, ScrollEvent,
+    ScrollHandle, ScrollSource, Toggled, TouchPhase, Window, WindowBackgroundAppearance,
+    WindowOptions,
 };
 use rustyhome_core::badges::BadgeCounts;
 use rustyhome_core::icon_cache::{
@@ -48,7 +63,7 @@ use rustyhome_core::{
 };
 use rustyhome_platform as platform;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -244,6 +259,130 @@ fn drawer_section_summary(
         if total == 1 { "" } else { "s" },
         sections.join(", ")
     )
+}
+
+/// What a touch pan (GPUI `ScrollEvent` stream) should do once it
+/// crosses a threshold. Pure so the thresholds are unit-tested;
+/// `on_pan_scroll` supplies screen/modal gating around this.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PanAction {
+    Gesture(GestureAction),
+    NextPage,
+    PreviousPage,
+    CloseDrawer,
+}
+
+const PAN_VERTICAL_PX: f32 = 64.0;
+const PAN_PAGE_PX: f32 = 48.0;
+const PAN_DRAWER_CLOSE_PX: f32 = 96.0;
+
+/// Decide a pan's action from its accumulated delta. The GPUI
+/// recognizer axis-locks pans, so one component is ~0; dominance
+/// checks keep diagonal mouse-wheel-ish input honest anyway. No
+/// duration gate: a slow deliberate swipe is still a swipe (icon
+/// drag requires a claimed long press first, which suppresses the
+/// pan entirely), and the old 700ms gate is part of why swipes
+/// felt dead even where delivery worked.
+fn pan_decision(
+    on_home: bool,
+    on_drawer: bool,
+    drawer_at_top: bool,
+    dx: f32,
+    dy: f32,
+    swipe_up: GestureAction,
+    swipe_down: GestureAction,
+) -> Option<PanAction> {
+    if on_drawer {
+        if drawer_at_top && dy > PAN_DRAWER_CLOSE_PX && dy > dx.abs() {
+            return Some(PanAction::CloseDrawer);
+        }
+        return None;
+    }
+    if !on_home {
+        return None;
+    }
+    if dy.abs() > PAN_VERTICAL_PX && dy.abs() > dx.abs() {
+        let action = if dy < 0.0 { swipe_up } else { swipe_down };
+        if action != GestureAction::None {
+            return Some(PanAction::Gesture(action));
+        }
+        return None;
+    }
+    if dx.abs() > PAN_PAGE_PX && dx.abs() > dy.abs() {
+        return Some(if dx < 0.0 {
+            PanAction::NextPage
+        } else {
+            PanAction::PreviousPage
+        });
+    }
+    None
+}
+
+/// Why a finished pan fired nothing, for the diagnostics ring.
+fn pan_no_fire_reason(
+    on_home: bool,
+    on_drawer: bool,
+    drawer_at_top: bool,
+    dx: f32,
+    dy: f32,
+    swipe_up: GestureAction,
+    swipe_down: GestureAction,
+) -> &'static str {
+    if on_drawer {
+        return if !drawer_at_top {
+            "drawer list not at top (list scroll)"
+        } else if dy <= 0.0 {
+            "drawer pan not downward"
+        } else {
+            "below drawer-close threshold"
+        };
+    }
+    if !on_home {
+        return "not on home screen (list scroll)";
+    }
+    if dy.abs() > PAN_VERTICAL_PX && dy.abs() > dx.abs() {
+        let action = if dy < 0.0 { swipe_up } else { swipe_down };
+        if action == GestureAction::None {
+            return "gesture action set to Nothing in Settings";
+        }
+    }
+    "below swipe threshold"
+}
+
+/// Stable identity for a press target, so the many per-cell
+/// long-press listeners can tell whether a Moved/Ended phase is
+/// theirs. Also used in diagnostics lines.
+fn press_kind_key(kind: &PressKind) -> String {
+    let source = match kind {
+        PressKind::App(_, source)
+        | PressKind::Folder(_, source)
+        | PressKind::Shortcut(_, source) => match source {
+            Source::Home(Loc::Home { page, col, row }) => format!("home p{page} c{col} r{row}"),
+            Source::Home(Loc::Dock { slot }) => format!("dock {slot}"),
+            Source::Drawer => "drawer".to_string(),
+            Source::Folder(id) => format!("folder {}", id.0),
+        },
+    };
+    match kind {
+        PressKind::App(app, _) => format!("app {} ({source})", app.component()),
+        PressKind::Folder(id, _) => format!("folder {} ({source})", id.0),
+        PressKind::Shortcut(sc, _) => {
+            format!(
+                "shortcut {}:{} ({source})",
+                sc.app.component(),
+                sc.shortcut_id
+            )
+        }
+    }
+}
+
+/// Append to the diagnostics ring, dropping the oldest entries.
+/// Local display only: never logged, exported, or persisted.
+fn push_diag_ring(ring: &mut VecDeque<String>, line: String, cap: usize) {
+    ring.push_back(line);
+    while ring.len() > cap {
+        ring.pop_front();
+    }
 }
 
 /// Drag edge page-turn affordance state for a drag position.
@@ -566,6 +705,30 @@ struct Drag {
     pos: (f32, f32),
 }
 
+/// One in-flight touch pan being accumulated from ScrollEvents.
+struct PanState {
+    start: (f32, f32),
+    dx: f32,
+    dy: f32,
+    at: Instant,
+    fired: bool,
+    blocked: Option<&'static str>,
+    drawer_at_top: bool,
+    /// List-scroll pans (Settings/Apps list) are not recorded:
+    /// scrolling to the diagnostics section must not evict the
+    /// gesture evidence from the ring.
+    silent: bool,
+}
+
+/// A claimed GPUI long press: menu already open; movement turns
+/// it into a drag, release drops (or leaves the menu up).
+struct LongPressState {
+    key: String,
+    kind: Option<PressKind>,
+    start: (f32, f32),
+    dragging: bool,
+}
+
 struct Menu {
     title: String,
     app: Option<AppId>,
@@ -801,6 +964,17 @@ pub struct Home {
     reset_armed: bool,
     home_options: bool,
     last_drop_at: Option<Instant>,
+    // Touch-delivery diagnostics (local display only).
+    diag: VecDeque<String>,
+    diag_seq: u64,
+    pan: Option<PanState>,
+    long_press: Option<LongPressState>,
+    tap_downs: u64,
+    momentum_ignored: u64,
+    last_wallpaper_offset: Option<f32>,
+    wallpaper_syncs: u64,
+    widget_syncs: u64,
+    last_overlay_sync: Option<Instant>,
 }
 
 fn decode_icon(png: &[u8]) -> Option<Arc<RenderImage>> {
@@ -1131,6 +1305,16 @@ impl Home {
             reset_armed: false,
             home_options: false,
             last_drop_at: None,
+            diag: VecDeque::new(),
+            diag_seq: 0,
+            pan: None,
+            long_press: None,
+            tap_downs: 0,
+            momentum_ignored: 0,
+            last_wallpaper_offset: None,
+            wallpaper_syncs: 0,
+            widget_syncs: 0,
+            last_overlay_sync: None,
         };
 
         // Layout first (seeded after apps load if no file), then apps.
@@ -1446,11 +1630,23 @@ impl Home {
     /// Wallpaper parallax between pages, gated on reduced motion
     /// (G15): while reduced, the wallpaper stays centred instead
     /// of sliding on every page change.
-    fn sync_wallpaper_offset(&self) {
-        if self.shell_prefs.reduce_motion {
-            platform::set_wallpaper_offset(0.5);
+    fn sync_wallpaper_offset(&mut self) {
+        let x = if self.shell_prefs.reduce_motion {
+            0.5
         } else {
-            platform::set_wallpaper_offset(self.wallpaper_x());
+            self.wallpaper_x()
+        };
+        // Dedupe so render/poll can call this freely; the
+        // periodic force-resync in `poll_platform` clears the
+        // cache, covering activity recreation / wallpaper-picker
+        // returns where the system side may have reset the
+        // offset while our last-sent value looks unchanged.
+        // (Previously nothing synced at startup or on return to
+        // Home at all.)
+        if self.last_wallpaper_offset != Some(x) {
+            self.last_wallpaper_offset = Some(x);
+            self.wallpaper_syncs += 1;
+            platform::set_wallpaper_offset(x);
         }
     }
 
@@ -2337,6 +2533,24 @@ impl Home {
     }
 
     fn poll_platform(&mut self) -> bool {
+        // Periodic force-resync (10s): if the Activity/surface
+        // was recreated or the wallpaper picker reset system
+        // state while this entity survived, deduped specs would
+        // otherwise never be re-sent and widgets/wallpaper
+        // would stay stale until the next layout change.
+        let stale = self
+            .last_overlay_sync
+            .map(|at| at.elapsed() > Duration::from_secs(10))
+            .unwrap_or(true);
+        if stale && (!self.layout.widgets.is_empty() || self.screen == Screen::Home) {
+            self.last_widget_spec.clear();
+            self.last_wallpaper_offset = None;
+            self.last_overlay_sync = Some(Instant::now());
+            self.sync_widget_overlay();
+            if self.screen == Screen::Home {
+                self.sync_wallpaper_offset();
+            }
+        }
         let mut changed = self.drain_text();
         // Audit G5: announce the search result count, debounced so
         // TalkBack is not spammed per keystroke.
@@ -2633,6 +2847,364 @@ impl Home {
         }
         self.flush_pending_reload(&mut pending_reload, &mut pending_sweep);
         changed
+    }
+
+    /// Record one diagnostics line (Settings display only; never
+    /// logged or persisted — privacy hard rule).
+    fn diag(&mut self, line: String) {
+        self.diag_seq += 1;
+        let seq = self.diag_seq;
+        push_diag_ring(&mut self.diag, format!("#{seq} {line}"), 24);
+    }
+
+    fn screen_name(&self) -> &'static str {
+        match self.screen {
+            Screen::Home => "home",
+            Screen::Drawer => "apps",
+            Screen::Settings => "settings",
+            Screen::Widgets => "widgets",
+            Screen::OverridePicker => "icon-picker",
+        }
+    }
+
+    /// Touch pan delivery. GPUI's recognizer turns a finger pan
+    /// into ScrollEvents (axis-locked, position = pan start,
+    /// delta = movement since the last event, Started delta =
+    /// full travel from touch-down); post-release momentum keeps
+    /// arriving as Moved/Ended with no Started. Accumulate the
+    /// delta and fire the configured gesture / page turn /
+    /// drawer-close at the same thresholds the old mouse-move
+    /// logic used. List screens keep their scrolling: pans there
+    /// are recorded as blocked, never hijacked.
+    fn on_pan_scroll(&mut self, ev: &ScrollEvent, _cx: &mut Context<Self>) {
+        if ev.source != ScrollSource::Touch {
+            return; // mouse wheel / trackpad: list scrolling only
+        }
+        let (ddx, ddy) = match ev.delta {
+            ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y)),
+            ScrollDelta::Lines(delta) => (delta.x * 20.0, delta.y * 20.0),
+        };
+        match ev.touch_phase {
+            TouchPhase::Started => {
+                let drawer_at_top = f32::from(self.drawer_scroll.offset().y) >= -1.0;
+                let blocked = if self.modal_open() {
+                    Some("modal overlay open")
+                } else if self.widget_editor.is_some() {
+                    Some("widget editor open")
+                } else if self.screen == Screen::Drawer && !drawer_at_top {
+                    Some("drawer list not at top (list scroll)")
+                } else if self.screen != Screen::Home && self.screen != Screen::Drawer {
+                    Some("not on home screen (list scroll)")
+                } else {
+                    None
+                };
+                let silent = matches!(
+                    blocked,
+                    Some("drawer list not at top (list scroll)")
+                        | Some("not on home screen (list scroll)")
+                );
+                self.pan = Some(PanState {
+                    start: (f32::from(ev.position.x), f32::from(ev.position.y)),
+                    dx: ddx,
+                    dy: ddy,
+                    at: Instant::now(),
+                    fired: false,
+                    blocked,
+                    drawer_at_top,
+                    silent,
+                });
+                if !silent {
+                    self.diag(format!(
+                        "pan start {} at ({:.0},{:.0}){}",
+                        self.screen_name(),
+                        ev.position.x,
+                        ev.position.y,
+                        blocked
+                            .map(|b| format!(" blocked: {b}"))
+                            .unwrap_or_default()
+                    ));
+                }
+                self.evaluate_pan();
+            }
+            TouchPhase::Moved => {
+                let Some(pan) = &mut self.pan else {
+                    // Post-release momentum (or a pan whose Started
+                    // we never saw): never a new gesture.
+                    self.momentum_ignored += 1;
+                    return;
+                };
+                pan.dx += ddx;
+                pan.dy += ddy;
+                self.evaluate_pan();
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                let Some(mut pan) = self.pan.take() else {
+                    self.momentum_ignored += 1;
+                    return;
+                };
+                pan.dx += ddx;
+                pan.dy += ddy;
+                let ms = pan.at.elapsed().as_millis();
+                if ev.touch_phase == TouchPhase::Cancelled {
+                    if !pan.silent {
+                        self.diag(format!(
+                            "pan cancelled dx={:.0} dy={:.0} {ms}ms",
+                            pan.dx, pan.dy
+                        ));
+                    }
+                } else if !pan.fired {
+                    // Last chance on the release delta, then report.
+                    self.pan = Some(pan);
+                    self.evaluate_pan();
+                    let pan = self.pan.take().expect("pan restored");
+                    // Upward Apps pans are list scrolling.
+                    let silent = pan.silent || (self.screen == Screen::Drawer && pan.dy <= 0.0);
+                    if !pan.fired && !silent {
+                        let reason = pan.blocked.unwrap_or_else(|| {
+                            pan_no_fire_reason(
+                                self.screen == Screen::Home,
+                                self.screen == Screen::Drawer,
+                                pan.drawer_at_top,
+                                pan.dx,
+                                pan.dy,
+                                self.gestures.swipe_up,
+                                self.gestures.swipe_down,
+                            )
+                        });
+                        self.diag(format!(
+                            "pan end no-fire from ({:.0},{:.0}) dx={:.0} dy={:.0} {ms}ms: {reason}",
+                            pan.start.0, pan.start.1, pan.dx, pan.dy
+                        ));
+                    }
+                }
+                self.page_offset = 0.0;
+            }
+        }
+    }
+
+    /// Fire the current pan's action if it crossed a threshold;
+    /// otherwise track the page-slide offset for horizontal pans.
+    fn evaluate_pan(&mut self) {
+        let Some(pan) = &self.pan else { return };
+        if pan.fired || pan.blocked.is_some() {
+            return;
+        }
+        let (dx, dy, drawer_at_top) = (pan.dx, pan.dy, pan.drawer_at_top);
+        let ms = pan.at.elapsed().as_millis();
+        let decision = pan_decision(
+            self.screen == Screen::Home,
+            self.screen == Screen::Drawer,
+            drawer_at_top,
+            dx,
+            dy,
+            self.gestures.swipe_up,
+            self.gestures.swipe_down,
+        );
+        match decision {
+            Some(action) => {
+                if let Some(pan) = &mut self.pan {
+                    pan.fired = true;
+                }
+                self.page_offset = 0.0;
+                match action {
+                    PanAction::Gesture(gesture) => {
+                        self.diag(format!(
+                            "pan fired {} dx={dx:.0} dy={dy:.0} {ms}ms",
+                            gesture.label()
+                        ));
+                        self.run_gesture_action(gesture);
+                    }
+                    PanAction::NextPage => {
+                        self.diag(format!("pan fired next-page dx={dx:.0} dy={dy:.0} {ms}ms"));
+                        self.next_page_or_add();
+                    }
+                    PanAction::PreviousPage => {
+                        if self.page > 0 {
+                            self.diag(format!(
+                                "pan fired previous-page dx={dx:.0} dy={dy:.0} {ms}ms"
+                            ));
+                            let prev = self.page - 1;
+                            self.set_page(prev);
+                        } else {
+                            self.diag(format!(
+                                "pan blocked previous-page dx={dx:.0}: already first page"
+                            ));
+                        }
+                    }
+                    PanAction::CloseDrawer => {
+                        self.diag(format!("pan fired close-apps dx={dx:.0} dy={dy:.0} {ms}ms"));
+                        self.reset_to_home();
+                    }
+                }
+            }
+            None => {
+                // Finger-tracked page slide (horizontal home pans).
+                if self.screen == Screen::Home && dx.abs() > dy.abs() {
+                    self.page_offset = if self.shell_prefs.reduce_motion {
+                        0.0
+                    } else {
+                        dx.clamp(-120.0, 120.0)
+                    };
+                }
+            }
+        }
+    }
+
+    /// Claimed GPUI long press (stationary hold ~500ms). `kind`
+    /// is the cell under the finger, or None for the root
+    /// empty-space listener. Returns true when claimed: the
+    /// caller then prevent-defaults, which suppresses the tap
+    /// and routes Moved/Ended here for drag-and-drop. Unclaimed
+    /// holds fall through to the synthesized tap on release.
+    fn on_long_press(
+        &mut self,
+        kind: Option<PressKind>,
+        phase: TouchPhase,
+        start: (f32, f32),
+        pos: (f32, f32),
+        inside: bool,
+    ) -> bool {
+        match phase {
+            TouchPhase::Started => {
+                if !inside || self.long_press.is_some() || self.drag.is_some() {
+                    return false;
+                }
+                match kind {
+                    Some(kind) => {
+                        if self.modal_open() && self.open_folder.is_none() {
+                            self.diag(format!(
+                                "long-press unclaimed {}: modal overlay open",
+                                press_kind_key(&kind)
+                            ));
+                            return false;
+                        }
+                        let key = press_kind_key(&kind);
+                        self.diag(format!("long-press claimed {key}: menu opened"));
+                        self.open_menu(&kind);
+                        self.long_press = Some(LongPressState {
+                            key,
+                            kind: Some(kind),
+                            start,
+                            dragging: false,
+                        });
+                        true
+                    }
+                    None => {
+                        // Root listener: empty home space only.
+                        // Cell listeners run first (bubble,
+                        // front-to-back) and stop propagation when
+                        // they claim, so reaching here with a
+                        // placement under the finger means that
+                        // cell declined (modal) — do not fire.
+                        if !self.is_empty_home_pos(start) {
+                            return false;
+                        }
+                        let action = self.gestures.long_press_empty;
+                        if action == GestureAction::None {
+                            self.diag("long-press empty unclaimed: action set to Nothing".into());
+                            return false;
+                        }
+                        self.diag(format!("long-press empty claimed: {}", action.label()));
+                        self.long_press = Some(LongPressState {
+                            key: "empty".into(),
+                            kind: None,
+                            start,
+                            dragging: false,
+                        });
+                        self.run_gesture_action(action);
+                        true
+                    }
+                }
+            }
+            TouchPhase::Moved => {
+                let key = kind
+                    .as_ref()
+                    .map(press_kind_key)
+                    .unwrap_or_else(|| "empty".into());
+                let Some(state) = &mut self.long_press else {
+                    return false;
+                };
+                if state.key != key {
+                    return false;
+                }
+                if let Some(drag) = &mut self.drag {
+                    drag.pos = pos;
+                    return true;
+                }
+                let dx = pos.0 - state.start.0;
+                let dy = pos.1 - state.start.1;
+                if dx * dx + dy * dy <= 18.0 * 18.0 {
+                    return true;
+                }
+                // Movement after long-press = drag (menu closes),
+                // same transitions as the old mouse path.
+                let Some(kind) = state.kind.clone() else {
+                    return true;
+                };
+                state.dragging = true;
+                match &kind {
+                    PressKind::App(_, Source::Home(loc))
+                    | PressKind::Folder(_, Source::Home(loc))
+                    | PressKind::Shortcut(_, Source::Home(loc)) => {
+                        let from = *loc;
+                        if let Some(placement) = self.placement_at(from) {
+                            self.menu = None;
+                            self.drag = Some(Drag {
+                                placement,
+                                from: Some(from),
+                                pos,
+                            });
+                            self.diag(format!("long-press drag started {key}"));
+                        }
+                    }
+                    PressKind::App(app, Source::Drawer) => {
+                        let app = app.clone();
+                        self.menu = None;
+                        self.screen = Screen::Home;
+                        self.query.clear();
+                        self.search_focused = false;
+                        platform::hide_keyboard();
+                        self.drag = Some(Drag {
+                            placement: Placement::App(app),
+                            from: None,
+                            pos,
+                        });
+                        self.diag(format!("long-press drag-in started {key}"));
+                    }
+                    _ => {}
+                }
+                true
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                let key = kind
+                    .as_ref()
+                    .map(press_kind_key)
+                    .unwrap_or_else(|| "empty".into());
+                let Some(state) = self.long_press.take() else {
+                    return false;
+                };
+                if state.key != key {
+                    self.long_press = Some(state);
+                    return false;
+                }
+                if phase == TouchPhase::Cancelled {
+                    self.drag = None;
+                    self.diag(format!("long-press cancelled {key}"));
+                    return true;
+                }
+                if let Some(drag) = self.drag.take() {
+                    self.last_drop_at = Some(Instant::now());
+                    self.diag(format!(
+                        "long-press drop {key} at ({:.0},{:.0})",
+                        pos.0, pos.1
+                    ));
+                    self.finish_drop(drag, pos);
+                } else {
+                    self.diag(format!("long-press released {key}"));
+                }
+                true
+            }
+        }
     }
 
     fn on_press_down(&mut self, kind: PressKind, pos: (f32, f32), cx: &mut Context<Self>) {
@@ -3757,6 +4329,8 @@ impl Home {
         }
         if spec != self.last_widget_spec {
             self.last_widget_spec = spec.clone();
+            self.widget_syncs += 1;
+            self.last_overlay_sync = Some(Instant::now());
             platform::sync_widgets(&spec);
         }
     }
@@ -3833,6 +4407,55 @@ impl Home {
             mini = mini.child(self.icon_el(app, size / 2.0 - 6.0));
         }
         mini.into_any_element()
+    }
+
+    /// Invisible full-cell canvas claiming GPUI long presses for
+    /// this cell (or, with `kind: None`, empty home space at the
+    /// root). GPUI has no div-level long-press listener; the
+    /// claim path is `window.on_mouse_event::<LongPressEvent>`
+    /// during paint plus `prevent_default` on Started. The
+    /// canvas paints nothing and registers no hitbox of its own,
+    /// so taps/scrolls pass through untouched; bounds captured
+    /// at paint decide whether the hold started on this cell.
+    fn long_press_canvas(
+        &self,
+        kind: Option<PressKind>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let weak = cx.weak_entity();
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _cx| {
+                let weak = weak.clone();
+                let kind = kind.clone();
+                window.on_mouse_event(move |ev: &LongPressEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let start = (
+                        f32::from(ev.start_position.x),
+                        f32::from(ev.start_position.y),
+                    );
+                    let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
+                    let inside = bounds.contains(&ev.start_position);
+                    let claimed = weak
+                        .update(cx, |this, cx| {
+                            let claimed =
+                                this.on_long_press(kind.clone(), ev.phase, start, pos, inside);
+                            cx.notify();
+                            claimed
+                        })
+                        .unwrap_or(false);
+                    if ev.phase == TouchPhase::Started && claimed {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
     }
 
     /// Visible options button (audit G2): TalkBack/accesskit has no
@@ -3932,6 +4555,7 @@ impl Home {
                     cx.notify();
                 });
             });
+        cell = cell.child(self.long_press_canvas(Some(PressKind::App(app.clone(), source)), cx));
         if self.settings.show_options_buttons {
             cell = cell.child(self.options_button(PressKind::App(app.clone(), source), &label, cx));
         }
@@ -4050,6 +4674,8 @@ impl Home {
                     cx.notify();
                 });
             });
+        cell =
+            cell.child(self.long_press_canvas(Some(PressKind::Shortcut(sc.clone(), source)), cx));
         if self.settings.show_options_buttons {
             cell = cell.child(self.options_button(
                 PressKind::Shortcut(sc.clone(), source),
@@ -4147,6 +4773,7 @@ impl Home {
                     cx.notify();
                 });
             });
+        cell = cell.child(self.long_press_canvas(Some(PressKind::Folder(id, source)), cx));
         if self.settings.show_options_buttons {
             cell = cell.child(self.options_button(PressKind::Folder(id, source), &name, cx));
         }
@@ -4895,6 +5522,113 @@ impl Home {
             .child(grid)
     }
 
+    /// Local-only diagnostics for the 0.5.0 device report
+    /// (gestures / widgets / wallpaper not working): what touch
+    /// input actually arrived, why pans did or did not fire, and
+    /// the wallpaper/widget overlay state as known to the shell.
+    /// Display only — never logged, persisted, or exported.
+    fn diagnostics_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "Gestures: swipe up = {}, swipe down = {}, double-tap empty = {}, long-press empty = {}",
+            self.gestures.swipe_up.label(),
+            self.gestures.swipe_down.label(),
+            self.gestures.double_tap_empty.label(),
+            self.gestures.long_press_empty.label(),
+        ));
+        lines.push(format!(
+            "Touch: {} tap-down(s), {} momentum event(s) ignored, pan {}, long-press {}",
+            self.tap_downs,
+            self.momentum_ignored,
+            if self.pan.is_some() { "active" } else { "idle" },
+            if self.long_press.is_some() {
+                "claimed"
+            } else {
+                "idle"
+            },
+        ));
+        lines.push(
+            "Note: pans/long-presses starting on a native widget view go to the widget, \
+             not the shell, so they record nothing here."
+                .to_string(),
+        );
+        lines.push(
+            "How to read: swipe up/down/left/right or long-press an icon, then return here.              A pan with no 'pan start' line means touch never reached the shell;              'pan end no-fire' says why it did not fire."
+                .to_string(),
+        );
+        lines.push(format!(
+            "Wallpaper: screen {}, scrim {} (home 10% dark, other screens 85%), transparent window requested, page {} of {}, offset last sent {}, {} sync(s), reduce motion {}",
+            self.screen_name(),
+            if self.screen == Screen::Home {
+                "10%"
+            } else {
+                "85%"
+            },
+            self.page + 1,
+            self.layout.pages.len(),
+            self.last_wallpaper_offset
+                .map(|x| format!("{x:.2}"))
+                .unwrap_or_else(|| "never".into()),
+            self.wallpaper_syncs,
+            if self.shell_prefs.reduce_motion {
+                "on (offset pinned 0.50)"
+            } else {
+                "off"
+            },
+        ));
+        let visible_widgets = self
+            .layout
+            .widgets
+            .iter()
+            .filter(|w| w.page == self.page && !self.profile_is_locked(w.profile))
+            .count();
+        lines.push(format!(
+            "Widgets: {} placed, {} on this page, {} provider(s) loaded, pending bind {}, menu {}, editor {}, {} overlay sync(s), last sync {}",
+            self.layout.widgets.len(),
+            visible_widgets,
+            self.widget_providers.len(),
+            self.pending_widget
+                .as_ref()
+                .map(|(id, _)| id.to_string())
+                .unwrap_or_else(|| "none".into()),
+            self.widget_menu
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "none".into()),
+            self.widget_editor
+                .as_ref()
+                .map(|e| e.id.to_string())
+                .unwrap_or_else(|| "none".into()),
+            self.widget_syncs,
+            self.last_overlay_sync
+                .map(|at| format!("{}s ago", at.elapsed().as_secs()))
+                .unwrap_or_else(|| "never".into()),
+        ));
+        if self.last_widget_spec.is_empty() {
+            lines.push("Widget overlay spec last sent: (empty — no widgets)".into());
+        } else {
+            for spec_line in self.last_widget_spec.lines() {
+                lines.push(format!(
+                    "Widget overlay spec (id,x,y,w,h,visible): {spec_line}"
+                ));
+            }
+        }
+        lines.push(format!(
+            "Viewport {:.0}x{:.0}, insets top {:.0} bottom {:.0}, home role {}",
+            self.viewport.0,
+            self.viewport.1,
+            self.insets.top,
+            self.insets.bottom,
+            if self.home_held { "held" } else { "not held" },
+        ));
+        if self.diag.is_empty() {
+            lines.push("Touch events: none recorded yet this session".into());
+        } else {
+            lines.push(format!("Touch events (last {}):", self.diag.len()));
+            lines.extend(self.diag.iter().cloned());
+        }
+        lines
+    }
+
     fn render_settings(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let g = self.layout.grid;
         let sort_label = match self.settings.drawer_sort {
@@ -4923,6 +5657,7 @@ impl Home {
                 "off"
             },
         );
+        let diag_lines = self.diagnostics_lines();
         let mut col = div()
             .id("settings-scroll")
             .flex()
@@ -5105,6 +5840,30 @@ impl Home {
                 |this, _cx| {
                     this.gestures.long_press_empty = this.gestures.long_press_empty.next();
                     this.save_gestures();
+                },
+            ))
+            .child(self.heading(
+                "settings-touch-diagnostics",
+                "Touch, wallpaper & widget diagnostics".into(),
+                2,
+            ));
+        for (i, line) in diag_lines.iter().enumerate() {
+            col = col.child(
+                self.label_node(&format!("settings-diag-{i}"), line.clone())
+                    .text_xs()
+                    .text_color(rgb(0xd8d8d8)),
+            );
+        }
+        col = col
+            .child(self.chip_aria(
+                "settings-diag-clear",
+                "Clear diagnostics".into(),
+                "Clear touch diagnostics".into(),
+                cx,
+                |this, _cx| {
+                    this.diag.clear();
+                    this.tap_downs = 0;
+                    this.momentum_ignored = 0;
                 },
             ))
             .child(self.menu_row(
@@ -6795,6 +7554,9 @@ impl Render for Home {
             self.close_widget_editor();
         }
         self.sync_widget_overlay();
+        if self.screen == Screen::Home {
+            self.sync_wallpaper_offset();
+        }
 
         if !self.poll_started {
             self.poll_started = true;
@@ -6867,15 +7629,33 @@ impl Render for Home {
             // itself is transparent (vendored patch, 0.4.0) — before
             // that it was opaque and the wallpaper never showed.
             .bg(if self.screen == Screen::Home && !overlay_open {
-                rgba(0x10101426)
+                rgba(0x1010141a)
             } else {
                 rgba(0x101014d9)
             })
             .text_color(rgb(0xffffff))
             .pt(px(top_pad))
             .pb(px(bottom_pad))
+            // Touch pans arrive as ScrollEvents, not mouse moves
+            // (see module docs): accumulate them at the root.
+            // Scroll containers do not stop propagation, so this
+            // sees every pan; `on_pan_scroll` gates by screen.
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _win, cx| {
+                this.on_pan_scroll(ev, cx);
+                cx.notify();
+            }))
             .capture_any_mouse_down(cx.listener(|this, ev: &gpui::MouseDownEvent, _win, cx| {
                 let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
+                this.tap_downs += 1;
+                if matches!(this.screen, Screen::Home | Screen::Drawer) {
+                    this.diag(format!(
+                        "tap-down {} at ({:.0},{:.0}) clicks={}",
+                        this.screen_name(),
+                        pos.0,
+                        pos.1,
+                        ev.click_count
+                    ));
+                }
                 this.gesture_id += 1;
                 let id = this.gesture_id;
                 this.gesture_start = Some((pos.0, pos.1, Instant::now()));
@@ -6926,6 +7706,9 @@ impl Render for Home {
             .on_back_gesture(cx.listener(|this, _ev, _win, cx| {
                 this.back(cx);
             }))
+            // Empty-space long-press claim, behind everything so
+            // cell canvases (bubble, front-to-back) claim first.
+            .child(self.long_press_canvas(None, cx))
             .child(body);
 
         if let Some(layer) = modal {
@@ -6999,8 +7782,14 @@ impl Render for Home {
                 if w.page != self.page || self.profile_is_locked(w.profile) {
                     continue;
                 }
+                let widget_id = w.app_widget_id;
                 root = root.child(
                     div()
+                        .id(ElementId::Name(
+                            format!("widget-placeholder-{widget_id}").into(),
+                        ))
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("Widget options, {}", w.provider_package))
                         .absolute()
                         .left(px(16.0 + w.col as f32 * cw + self.page_offset + 4.0))
                         .top(px(self.grid_top() + w.row as f32 * ch + 4.0))
@@ -7013,7 +7802,20 @@ impl Render for Home {
                         .justify_center()
                         .text_xs()
                         .text_color(rgb(0xd0d0d0))
-                        .child(w.provider_package.clone()),
+                        .child(w.provider_package.clone())
+                        // Reachable only when the native host view
+                        // is absent/hidden (it composites above
+                        // and takes the touch otherwise, reporting
+                        // widget_longpress itself): a visible
+                        // placeholder is then a working menu
+                        // target instead of a dead label.
+                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                            this.diag(format!(
+                                "widget placeholder tapped id={widget_id} (native view absent?)"
+                            ));
+                            this.widget_menu = Some(widget_id);
+                            cx.notify();
+                        })),
                 );
             }
         }
@@ -7657,5 +8459,115 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].app, mail);
         assert_eq!(entries[0].shortcut_id, "compose");
+    }
+
+    #[test]
+    fn pan_decision_home_gestures_and_pages() {
+        let up = GestureAction::OpenDrawer;
+        let down = GestureAction::Notifications;
+        // Swipe up / down fire the configured actions.
+        assert_eq!(
+            pan_decision(true, false, false, 0.0, -80.0, up, down),
+            Some(PanAction::Gesture(GestureAction::OpenDrawer))
+        );
+        assert_eq!(
+            pan_decision(true, false, false, 0.0, 80.0, up, down),
+            Some(PanAction::Gesture(GestureAction::Notifications))
+        );
+        // Horizontal pans turn pages.
+        assert_eq!(
+            pan_decision(true, false, false, -60.0, 0.0, up, down),
+            Some(PanAction::NextPage)
+        );
+        assert_eq!(
+            pan_decision(true, false, false, 60.0, 0.0, up, down),
+            Some(PanAction::PreviousPage)
+        );
+        // Below threshold / diagonal-ambiguous: nothing.
+        assert_eq!(pan_decision(true, false, false, 0.0, -40.0, up, down), None);
+        assert_eq!(pan_decision(true, false, false, -40.0, 0.0, up, down), None);
+        // Action set to Nothing: vertical pan does not fall
+        // through to a page turn.
+        assert_eq!(
+            pan_decision(true, false, false, 0.0, -80.0, GestureAction::None, down),
+            None
+        );
+        // List screens never hijack pans.
+        assert_eq!(
+            pan_decision(false, false, false, 0.0, -200.0, up, down),
+            None
+        );
+    }
+
+    #[test]
+    fn pan_decision_drawer_close_only_at_top() {
+        let up = GestureAction::OpenDrawer;
+        let down = GestureAction::Notifications;
+        assert_eq!(
+            pan_decision(false, true, true, 0.0, 120.0, up, down),
+            Some(PanAction::CloseDrawer)
+        );
+        // Scrolled list: pull-down is list scrolling, not close.
+        assert_eq!(pan_decision(false, true, false, 0.0, 120.0, up, down), None);
+        // Upward / short pans in Apps do nothing.
+        assert_eq!(pan_decision(false, true, true, 0.0, -120.0, up, down), None);
+        assert_eq!(pan_decision(false, true, true, 0.0, 60.0, up, down), None);
+    }
+
+    #[test]
+    fn pan_no_fire_reasons_are_specific() {
+        let up = GestureAction::OpenDrawer;
+        let down = GestureAction::Notifications;
+        assert_eq!(
+            pan_no_fire_reason(true, false, false, 0.0, -10.0, up, down),
+            "below swipe threshold"
+        );
+        assert_eq!(
+            pan_no_fire_reason(true, false, false, 0.0, -80.0, GestureAction::None, down),
+            "gesture action set to Nothing in Settings"
+        );
+        assert_eq!(
+            pan_no_fire_reason(false, true, false, 0.0, 120.0, up, down),
+            "drawer list not at top (list scroll)"
+        );
+        assert_eq!(
+            pan_no_fire_reason(false, false, false, 0.0, -120.0, up, down),
+            "not on home screen (list scroll)"
+        );
+    }
+
+    #[test]
+    fn diag_ring_is_bounded_and_ordered() {
+        let mut ring = VecDeque::new();
+        for i in 0..30 {
+            push_diag_ring(&mut ring, format!("event {i}"), 24);
+        }
+        assert_eq!(ring.len(), 24);
+        assert_eq!(ring.front().unwrap(), "event 6");
+        assert_eq!(ring.back().unwrap(), "event 29");
+    }
+
+    #[test]
+    fn press_kind_key_distinguishes_targets() {
+        let app = AppId::new("a.mail", "a.mail.Main", ProfileId::PERSONAL).unwrap();
+        let home = press_kind_key(&PressKind::App(
+            app.clone(),
+            Source::Home(Loc::Home {
+                page: 1,
+                col: 2,
+                row: 3,
+            }),
+        ));
+        let drawer = press_kind_key(&PressKind::App(app, Source::Drawer));
+        assert_ne!(home, drawer);
+        assert!(home.contains("a.mail/a.mail.Main"));
+        assert!(home.contains("p1 c2 r3"));
+        assert_eq!(
+            press_kind_key(&PressKind::Folder(
+                FolderId(7),
+                Source::Home(Loc::Dock { slot: 0 })
+            )),
+            "folder 7 (dock 0)"
+        );
     }
 }
