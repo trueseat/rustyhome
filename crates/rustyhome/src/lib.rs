@@ -32,6 +32,14 @@
 //! local-only diagnostics ring (Settings) records what arrived
 //! and why it did or did not fire.
 //!
+//! Agent-native increment: local apps/agents can request home
+//! changes through the core agent contract (capability grants,
+//! approval prompt, audit log, agent cards, one-step undo). The
+//! shell side lives behind the marked contract-adapter section
+//! below; nothing here reaches the network (there is no internet
+//! permission) and every non-describe request needs a grant or a
+//! one-time approval.
+//!
 //! Post-0.4.0 integration increment: core-owned gesture settings
 //! travel in backup export/import (and undo), the widget-rebind
 //! queue persists in `widget-rebind.json` across restarts, the
@@ -72,11 +80,501 @@ thread_local! {
     static PENDING_TEXT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
+// =====================================================================
+// AGENT-NATIVE SHELL — CONTRACT ADAPTER (integrator: adapt ONLY here)
+// =====================================================================
+// The core `agent` module and the platform agent functions are built
+// in parallel tracks. Every use of their names/signatures is funnelled
+// through this section (type aliases + small wrappers + view structs),
+// so if a name or signature differs slightly at merge time, this is
+// the only place to fix. Assumed contract:
+//
+//   core::agent::{
+//     Capability (Copy + Debug enum),
+//     AgentRequest::parse_request(text: &str, caller: &str)
+//         -> Result<AgentRequest, String>, fields { id: String,
+//         method: String, .. },
+//     required_capability(method: &str) -> Option<Capability>,
+//     is_known_method(method: &str) -> bool,
+//     apply_agent_request(req: &AgentRequest, &mut Layout,
+//         &mut Settings, &mut GestureConfig, &mut CardStore,
+//         apps: &[AppEntry], now: i64, current_page: usize,
+//         screen: &str, locked_profiles: &[i32])
+//         -> Result<AgentOutcome, String>,
+//     AgentOutcome { result: String (JSON text),
+//         effect: Option<AgentEffect>, mutated: bool,
+//         undo: Option<AgentUndo> },
+//     AgentEffect::{Launch(AppId), OpenDrawer, GoHome, OpenSettings,
+//         DeleteWidget(i32)},
+//     AgentUndo { layout, settings, gestures, cards: CardStore,
+//         description: String },
+//     GrantStore { grants: map caller -> iterable of Capability,
+//         has(caller, cap), grant(caller, cap, now),
+//         revoke(caller, cap), touch(caller, cap, now),
+//         encode() -> String, decode(&str) -> Result<Self, String>,
+//         Default },
+//     AuditLog { entries: Vec<entry { caller, method, ok, detail,
+//         .. }>, push(now, caller, method, ok, detail),
+//         encode/decode as above, Default },
+//     CardStore { cards: Vec<Card>, upsert(card), remove(id),
+//         encode/decode as above, Default },
+//     Card { id, title, body, owner: String,
+//         components: Vec<CardComponent> },
+//     CardComponent::{Heading(String), Text(String), Divider,
+//         KeyValue { key, value }, Progress { label, value: f32 },
+//         Checklist { items: Vec<(String, bool)> },
+//         Button { label, action }},
+//     CardAction::{Launch { package, class, profile: i32 },
+//         OpenDrawer, GoHome, OpenSettings, Dismiss},
+//     success_response(id: &str, result_json: &str) -> String,
+//     error_response(id: &str, code: &str, message: &str) -> String,
+//     describe_json() -> String, tool_schema_json() -> String,
+//   }
+//   platform::{agent_respond(req_id: &str, json: &str),
+//              widget_diagnostics() -> String}
+use rustyhome_core::agent as agent_core;
+
+type AgentCapability = agent_core::Capability;
+type AgentRequest = agent_core::AgentRequest;
+type AgentGrants = agent_core::GrantStore;
+type AgentAudit = agent_core::AuditLog;
+type AgentCards = agent_core::CardStore;
+type AgentUndo = agent_core::AgentUndo;
+
+/// One agent request waiting for the user's decision. Exactly one
+/// may be pending; further capability requests get a busy error.
+struct PendingAgent {
+    req_id: String,
+    caller: String,
+    request: AgentRequest,
+    capability: AgentCapability,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentDecision {
+    AllowOnce,
+    AlwaysAllow,
+    Deny,
+}
+
+/// Shell-owned view of a core `AgentEffect`, so effect handling
+/// outside this section never names core agent types.
+enum AgentEffectView {
+    Launch(AppId),
+    OpenDrawer,
+    GoHome,
+    OpenSettings,
+    DeleteWidget(i32),
+}
+
+struct AgentApplied {
+    result_json: String,
+    effect: Option<AgentEffectView>,
+    mutated: bool,
+    undo: Option<AgentUndo>,
+}
+
+/// Shell-owned view of a core agent card (see `AgentEffectView`).
+#[derive(Clone)]
+struct AgentCardView {
+    id: String,
+    title: String,
+    body: String,
+    owner: String,
+    components: Vec<AgentComponentView>,
+}
+
+#[derive(Clone)]
+enum AgentComponentView {
+    Heading(String),
+    Text(String),
+    Divider,
+    KeyValue {
+        key: String,
+        value: String,
+    },
+    Progress {
+        label: String,
+        value: f32,
+    },
+    Checklist {
+        items: Vec<(String, bool)>,
+    },
+    Button {
+        label: String,
+        action: AgentCardActionView,
+    },
+}
+
+#[derive(Clone)]
+enum AgentCardActionView {
+    Launch {
+        package: String,
+        class: String,
+        profile: i32,
+    },
+    OpenDrawer,
+    GoHome,
+    OpenSettings,
+    Dismiss,
+}
+
+fn agent_parse_request(text: &str, caller: &str) -> Result<AgentRequest, String> {
+    agent_core::AgentRequest::parse_request(text, caller)
+}
+
+fn agent_request_id(request: &AgentRequest) -> String {
+    request.id.clone()
+}
+
+fn agent_request_method(request: &AgentRequest) -> String {
+    request.method.clone()
+}
+
+fn agent_is_known_method(method: &str) -> bool {
+    agent_core::is_known_method(method)
+}
+
+fn agent_required_capability(method: &str) -> Option<AgentCapability> {
+    agent_core::required_capability(method)
+}
+
+/// Human label for a capability, from its `Debug` name
+/// (`LayoutWrite` -> "Layout write"). If core grows a real
+/// `label()`/`as_str()`, use it here instead.
+fn agent_capability_label(capability: &AgentCapability) -> String {
+    let raw = format!("{capability:?}");
+    let mut label = String::new();
+    for (i, ch) in raw.chars().enumerate() {
+        if ch == '_' {
+            label.push(' ');
+        } else if ch.is_ascii_uppercase() && i > 0 {
+            label.push(' ');
+            label.extend(ch.to_lowercase());
+        } else {
+            label.push(ch);
+        }
+    }
+    label
+}
+
+/// `agent.describe` result: the core description plus the tool
+/// schema, so an agent can discover the whole surface in one
+/// grant-free call.
+fn agent_describe_result_json() -> String {
+    format!(
+        "{{\"describe\":{},\"tools\":{},\"note\":\"Local-only rustyhome agent interface. Every method except agent.describe needs a capability grant or one-time user approval.\"}}",
+        agent_core::describe_json(),
+        agent_core::tool_schema_json(),
+    )
+}
+
+fn agent_success_json(id: &str, result_json: &str) -> String {
+    agent_core::success_response(id, result_json)
+}
+
+fn agent_error_json(id: &str, code: &str, message: &str) -> String {
+    agent_core::error_response(id, code, message)
+}
+
+fn agent_platform_respond(req_id: &str, json: &str) {
+    platform::agent_respond(req_id, json);
+}
+
+fn agent_platform_widget_diagnostics() -> String {
+    platform::widget_diagnostics()
+}
+
+fn agent_grants_has(grants: &AgentGrants, caller: &str, capability: &AgentCapability) -> bool {
+    grants.has(caller, *capability)
+}
+
+fn agent_grants_grant(
+    grants: &mut AgentGrants,
+    caller: &str,
+    capability: &AgentCapability,
+    now: i64,
+) {
+    grants.grant(caller, *capability, now);
+}
+
+fn agent_grants_revoke(grants: &mut AgentGrants, caller: &str, capability: &AgentCapability) {
+    grants.revoke(caller, *capability);
+}
+
+fn agent_grants_touch(
+    grants: &mut AgentGrants,
+    caller: &str,
+    capability: &AgentCapability,
+    now: i64,
+) {
+    grants.touch(caller, *capability, now);
+}
+
+/// Grants as `(caller, capabilities)` rows, sorted by caller for a
+/// stable Settings list.
+fn agent_grant_rows(grants: &AgentGrants) -> Vec<(String, Vec<AgentCapability>)> {
+    let mut rows: Vec<(String, Vec<AgentCapability>)> = grants
+        .grants
+        .iter()
+        .map(|(caller, capabilities)| {
+            (
+                caller.clone(),
+                capabilities.iter().copied().collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    rows.retain(|(_, capabilities)| !capabilities.is_empty());
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+fn agent_encode_grants(grants: &AgentGrants) -> String {
+    grants.encode()
+}
+
+/// A corrupt/hostile grants file fails closed: no standing grants,
+/// every request prompts again. Never partially applied.
+fn agent_decode_grants(text: &str) -> AgentGrants {
+    match AgentGrants::decode(text) {
+        Ok(grants) => grants,
+        Err(e) => {
+            log::error!("rustyhome: agent grants file unreadable ({e}); starting with none");
+            AgentGrants::default()
+        }
+    }
+}
+
+fn agent_encode_audit(audit: &AgentAudit) -> String {
+    audit.encode()
+}
+
+fn agent_decode_audit(text: &str) -> AgentAudit {
+    match AgentAudit::decode(text) {
+        Ok(audit) => audit,
+        Err(e) => {
+            log::error!("rustyhome: agent audit file unreadable ({e}); starting empty");
+            AgentAudit::default()
+        }
+    }
+}
+
+fn agent_audit_push(
+    audit: &mut AgentAudit,
+    now: i64,
+    caller: &str,
+    method: &str,
+    ok: bool,
+    detail: &str,
+) {
+    audit.push(now, caller, method, ok, detail);
+}
+
+/// Newest-first audit lines for Settings/diagnostics.
+fn agent_audit_lines(audit: &AgentAudit, limit: usize) -> Vec<String> {
+    audit
+        .entries
+        .iter()
+        .rev()
+        .take(limit)
+        .map(|entry| {
+            let outcome = if entry.ok { "ok" } else { "failed" };
+            if entry.detail.is_empty() {
+                format!("{} · {} · {outcome}", entry.caller, entry.method)
+            } else {
+                format!(
+                    "{} · {} · {outcome} · {}",
+                    entry.caller, entry.method, entry.detail
+                )
+            }
+        })
+        .collect()
+}
+
+fn agent_encode_cards(cards: &AgentCards) -> String {
+    cards.encode()
+}
+
+fn agent_decode_cards(text: &str) -> AgentCards {
+    match AgentCards::decode(text) {
+        Ok(cards) => cards,
+        Err(e) => {
+            log::error!("rustyhome: agent cards file unreadable ({e}); starting empty");
+            AgentCards::default()
+        }
+    }
+}
+
+fn agent_cards_len(cards: &AgentCards) -> usize {
+    cards.cards.len()
+}
+
+fn agent_cards_remove(cards: &mut AgentCards, id: &str) {
+    let _ = cards.remove(id);
+}
+
+fn agent_card_views(cards: &AgentCards) -> Vec<AgentCardView> {
+    cards
+        .cards
+        .iter()
+        .map(|card| AgentCardView {
+            id: card.id.clone(),
+            title: card.title.clone(),
+            body: card.body.clone(),
+            owner: card.owner.clone(),
+            components: card
+                .components
+                .iter()
+                .map(|component| match component {
+                    agent_core::CardComponent::Heading(text) => {
+                        AgentComponentView::Heading(text.clone())
+                    }
+                    agent_core::CardComponent::Text(text) => AgentComponentView::Text(text.clone()),
+                    agent_core::CardComponent::Divider => AgentComponentView::Divider,
+                    agent_core::CardComponent::KeyValue { key, value } => {
+                        AgentComponentView::KeyValue {
+                            key: key.clone(),
+                            value: value.clone(),
+                        }
+                    }
+                    agent_core::CardComponent::Progress { label, value } => {
+                        AgentComponentView::Progress {
+                            label: label.clone(),
+                            value: *value,
+                        }
+                    }
+                    agent_core::CardComponent::Checklist { items } => {
+                        AgentComponentView::Checklist {
+                            items: items.clone(),
+                        }
+                    }
+                    agent_core::CardComponent::Button { label, action } => {
+                        AgentComponentView::Button {
+                            label: label.clone(),
+                            action: match action {
+                                agent_core::CardAction::Launch {
+                                    package,
+                                    class,
+                                    profile,
+                                } => AgentCardActionView::Launch {
+                                    package: package.clone(),
+                                    class: class.clone(),
+                                    profile: *profile,
+                                },
+                                agent_core::CardAction::OpenDrawer => {
+                                    AgentCardActionView::OpenDrawer
+                                }
+                                agent_core::CardAction::GoHome => AgentCardActionView::GoHome,
+                                agent_core::CardAction::OpenSettings => {
+                                    AgentCardActionView::OpenSettings
+                                }
+                                agent_core::CardAction::Dismiss => AgentCardActionView::Dismiss,
+                            },
+                        }
+                    }
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn agent_apply(
+    request: &AgentRequest,
+    layout: &mut Layout,
+    settings: &mut Settings,
+    gestures: &mut GestureConfig,
+    cards: &mut AgentCards,
+    apps: &[rustyhome_core::model::AppEntry],
+    now: i64,
+    current_page: usize,
+    screen: &str,
+    locked_profiles: &[i32],
+) -> Result<AgentApplied, String> {
+    let outcome = agent_core::apply_agent_request(
+        request,
+        layout,
+        settings,
+        gestures,
+        cards,
+        apps,
+        now,
+        current_page,
+        screen,
+        locked_profiles,
+    )?;
+    Ok(AgentApplied {
+        result_json: outcome.result,
+        effect: outcome.effect.map(|effect| match effect {
+            agent_core::AgentEffect::Launch(app) => AgentEffectView::Launch(app),
+            agent_core::AgentEffect::OpenDrawer => AgentEffectView::OpenDrawer,
+            agent_core::AgentEffect::GoHome => AgentEffectView::GoHome,
+            agent_core::AgentEffect::OpenSettings => AgentEffectView::OpenSettings,
+            agent_core::AgentEffect::DeleteWidget(id) => AgentEffectView::DeleteWidget(id),
+        }),
+        mutated: outcome.mutated,
+        undo: outcome.undo,
+    })
+}
+
+/// Minimal base64 decoder for the `agent_request` platform event
+/// (standard and URL-safe alphabets, padding optional). The shell
+/// has no base64 dependency and the payload is one JSON request.
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    fn value(byte: u8) -> Result<Option<u32>, String> {
+        match byte {
+            b'A'..=b'Z' => Ok(Some((byte - b'A') as u32)),
+            b'a'..=b'z' => Ok(Some((byte - b'a' + 26) as u32)),
+            b'0'..=b'9' => Ok(Some((byte - b'0' + 52) as u32)),
+            b'+' | b'-' => Ok(Some(62)),
+            b'/' | b'_' => Ok(Some(63)),
+            b'=' => Ok(None),
+            _ => Err(format!("invalid base64 byte 0x{byte:02x}")),
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() / 4 * 3 + 3);
+    let mut acc: u32 = 0;
+    let mut acc_bits: u32 = 0;
+    let mut padding = 0usize;
+    for &byte in input.as_bytes() {
+        match value(byte)? {
+            Some(v) => {
+                if padding > 0 {
+                    return Err("base64 data after padding".into());
+                }
+                acc = (acc << 6) | v;
+                acc_bits += 6;
+                if acc_bits >= 8 {
+                    acc_bits -= 8;
+                    out.push((acc >> acc_bits) as u8);
+                }
+            }
+            None => {
+                padding += 1;
+                if padding > 2 {
+                    return Err("too much base64 padding".into());
+                }
+            }
+        }
+    }
+    // A lone trailing 6-bit group cannot encode a byte.
+    if acc_bits >= 6 {
+        return Err("truncated base64".into());
+    }
+    Ok(out)
+}
+// ===================== end contract adapter =====================
+
 // No header chrome: Apps/Settings are app icons + gestures (0.4.0
 // device feedback). Kept as a named zero so geometry stays explicit.
 const HEADER_H: f32 = 0.0;
 const DOTS_H: f32 = 48.0; // 48dp page-dot touch targets (audit G7)
 const DOCK_H: f32 = 96.0;
+/// Reserved height for the agent-cards strip at the top of Home
+/// (present only while cards exist). `grid_top` includes it, so
+/// grid cells, hit-testing and the native widget overlay all shift
+/// together instead of the cards covering the first grid row.
+const AGENT_CARDS_H: f32 = 184.0;
 const LONG_PRESS_MS: u128 = 450;
 /// Drawer cell height; also the virtualization row height.
 const DRAWER_ROW_H: f32 = 92.0;
@@ -89,7 +587,7 @@ const DRAG_EDGE_DROP: f32 = 24.0;
 /// affordance, so the drop zone is discoverable before it arms.
 const DRAG_EDGE_HINT: f32 = 56.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Screen {
     Home,
     Drawer,
@@ -136,16 +634,30 @@ enum PressKind {
 /// page-swipe offset and wallpaper parallax between pages. Direct
 /// manipulation (drag ghost, scrolling) is never gated. Any future
 /// animation/transition must check this flag before animating.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct ShellPrefs {
     reduce_motion: bool,
+    /// Icon chips on Settings section headers/rows, on by
+    /// default (device feedback: friendlier navigation).
+    /// Shell-local like `reduce_motion`: not in backup export.
+    settings_icons: bool,
+}
+
+impl Default for ShellPrefs {
+    fn default() -> Self {
+        ShellPrefs {
+            reduce_motion: false,
+            settings_icons: true,
+        }
+    }
 }
 
 impl ShellPrefs {
     fn encode(&self) -> String {
         format!(
-            "reduce_motion={}\n",
-            if self.reduce_motion { "1" } else { "0" }
+            "reduce_motion={}\nsettings_icons={}\n",
+            if self.reduce_motion { "1" } else { "0" },
+            if self.settings_icons { "1" } else { "0" }
         )
     }
 
@@ -157,12 +669,18 @@ impl ShellPrefs {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            if key.trim() == "reduce_motion" {
-                match value.trim() {
+            match key.trim() {
+                "reduce_motion" => match value.trim() {
                     "1" | "true" => prefs.reduce_motion = true,
                     "0" | "false" => prefs.reduce_motion = false,
                     _ => {}
-                }
+                },
+                "settings_icons" => match value.trim() {
+                    "1" | "true" => prefs.settings_icons = true,
+                    "0" | "false" => prefs.settings_icons = false,
+                    _ => {}
+                },
+                _ => {}
             }
         }
         prefs
@@ -180,6 +698,10 @@ impl ShellPrefs {
 /// the existing state behaviour.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ModalLayer {
+    /// Agent approval prompt: topmost of all — a capability
+    /// decision must never hide under another overlay, and Back
+    /// denies it (see `Home::back`).
+    AgentPrompt,
     HomeOptions,
     AliasEditor,
     RebindPrompt,
@@ -193,6 +715,7 @@ enum ModalLayer {
 /// a stale folder id (deleted while open) — see `Render::render`.
 #[derive(Clone, Copy, Default)]
 struct ModalFlags {
+    agent_prompt: bool,
     home_options: bool,
     alias_editor: bool,
     rebind_prompt: bool,
@@ -202,8 +725,84 @@ struct ModalFlags {
     folder: bool,
 }
 
+/// What one Back press does: close exactly the topmost layer,
+/// mirroring `topmost_modal` priority, then the screen stack
+/// (Apps/Settings -> Home, Widgets/Icon-picker -> Settings).
+/// At the home root Back is a no-op — a launcher must never
+/// finish/close on Back (0.6.0 device report). Pure so the
+/// layer stack is unit-tested; `Home::handle_back` applies it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BackAction {
+    DenyAgentPrompt,
+    CloseHomeOptions,
+    CancelWidgetEditor,
+    CancelDrag,
+    CloseAliasEditor,
+    DeferRebindPrompt,
+    DeclinePinPrompt,
+    CloseWidgetMenu,
+    CloseMenu,
+    CancelFolderRename,
+    CloseFolder,
+    GoHome,
+    GoSettings,
+    Noop,
+}
+
+/// Layer state `back_decision` reads. `rebind_prompt` must
+/// already exclude an empty queue (as in `ModalFlags`).
+#[derive(Clone, Copy, Default)]
+struct BackState {
+    agent_pending: bool,
+    home_options: bool,
+    widget_editor: bool,
+    drag: bool,
+    alias_editor: bool,
+    rebind_prompt: bool,
+    pin_prompt: bool,
+    widget_menu: bool,
+    menu: bool,
+    rename_folder: bool,
+    open_folder: bool,
+    screen: Option<Screen>,
+}
+
+fn back_decision(state: BackState) -> BackAction {
+    if state.agent_pending {
+        BackAction::DenyAgentPrompt
+    } else if state.home_options {
+        BackAction::CloseHomeOptions
+    } else if state.widget_editor {
+        BackAction::CancelWidgetEditor
+    } else if state.drag {
+        BackAction::CancelDrag
+    } else if state.alias_editor {
+        BackAction::CloseAliasEditor
+    } else if state.rebind_prompt {
+        BackAction::DeferRebindPrompt
+    } else if state.pin_prompt {
+        BackAction::DeclinePinPrompt
+    } else if state.widget_menu {
+        BackAction::CloseWidgetMenu
+    } else if state.menu {
+        BackAction::CloseMenu
+    } else if state.rename_folder {
+        BackAction::CancelFolderRename
+    } else if state.open_folder {
+        BackAction::CloseFolder
+    } else {
+        match state.screen {
+            Some(Screen::Drawer) | Some(Screen::Settings) => BackAction::GoHome,
+            Some(Screen::Widgets) | Some(Screen::OverridePicker) => BackAction::GoSettings,
+            Some(Screen::Home) | None => BackAction::Noop,
+        }
+    }
+}
+
 fn topmost_modal(flags: ModalFlags) -> Option<ModalLayer> {
-    if flags.home_options {
+    if flags.agent_prompt {
+        Some(ModalLayer::AgentPrompt)
+    } else if flags.home_options {
         Some(ModalLayer::HomeOptions)
     } else if flags.alias_editor {
         Some(ModalLayer::AliasEditor)
@@ -261,6 +860,21 @@ fn drawer_section_summary(
     )
 }
 
+/// Filter match for picker/settings lists, normalized exactly
+/// like Apps search (core `normalize`: case/diacritic folding,
+/// punctuation to spaces). Every query token must appear in the
+/// joined haystacks; an empty query matches everything.
+fn filter_matches(query: &str, haystacks: &[&str]) -> bool {
+    let query = rustyhome_core::normalize(query);
+    if query.is_empty() {
+        return true;
+    }
+    let haystack = rustyhome_core::normalize(&haystacks.join(" "));
+    query
+        .split_whitespace()
+        .all(|token| haystack.contains(token))
+}
+
 /// What a touch pan (GPUI `ScrollEvent` stream) should do once it
 /// crosses a threshold. Pure so the thresholds are unit-tested;
 /// `on_pan_scroll` supplies screen/modal gating around this.
@@ -289,11 +903,21 @@ fn pan_decision(
     drawer_at_top: bool,
     dx: f32,
     dy: f32,
+    drawer_overscroll_dy: f32,
     swipe_up: GestureAction,
     swipe_down: GestureAction,
 ) -> Option<PanAction> {
     if on_drawer {
-        if drawer_at_top && dy > PAN_DRAWER_CLOSE_PX && dy > dx.abs() {
+        // Pull-down-close is an overscroll gesture, not a scroll:
+        // the list must have been at the top when the pan started
+        // and the finger must travel past the top (offset clamped
+        // at 0) by the threshold. A pan that scrolled the list
+        // back to the top first never closes, however far it
+        // travels in total.
+        if drawer_at_top
+            && drawer_overscroll_dy > PAN_DRAWER_CLOSE_PX
+            && drawer_overscroll_dy > dx.abs()
+        {
             return Some(PanAction::CloseDrawer);
         }
         return None;
@@ -316,6 +940,60 @@ fn pan_decision(
         });
     }
     None
+}
+
+/// Which scrollable list a touch pan drives manually. GPUI's
+/// overflow containers only consume a `ScrollEvent` when their
+/// hitbox is in the mouse hit test, which touch pans do not
+/// update (0.6.0 device report: "Scrolling in apps is not
+/// working" — the root pan accumulator saw every event, the
+/// drawer grid saw none, its offset never moved). The root pan
+/// handler therefore drives the visible list's `ScrollHandle`
+/// itself, absolutely from the pan-start offset, so a container
+/// that does also consume the event cannot double-apply it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ListKind {
+    Drawer,
+    Settings,
+    Widgets,
+    Override,
+    Menu,
+    AgentCards,
+}
+
+impl ListKind {
+    fn label(self) -> &'static str {
+        match self {
+            ListKind::Drawer => "drawer",
+            ListKind::Settings => "settings",
+            ListKind::Widgets => "widgets",
+            ListKind::Override => "icon-picker",
+            ListKind::Menu => "menu",
+            ListKind::AgentCards => "agent-cards",
+        }
+    }
+}
+
+/// Most-negative list offset (fully scrolled) from the stored
+/// content/view heights and GPUI's own `max_offset` magnitude,
+/// whichever range is larger. GPUI additionally clamps the
+/// offset to its measured scroll max every frame, so an
+/// over-estimate here cannot overscroll the painted content.
+fn scroll_min_offset(content_h: f32, view_h: f32, max_offset_y: f32) -> f32 {
+    -((content_h - view_h).max(max_offset_y).max(0.0))
+}
+
+/// Absolute list offset for a pan: start offset plus total finger
+/// travel (finger up, dy < 0, scrolls down: offset decreases),
+/// clamped to `[min_offset, 0]`.
+fn list_scroll_offset(start_offset: f32, total_dy: f32, min_offset: f32) -> f32 {
+    (start_offset + total_dy).clamp(min_offset.min(0.0), 0.0)
+}
+
+/// Finger travel past the top of the list (the part the clamp
+/// absorbed), for the drawer pull-down-close decision.
+fn list_overscroll_dy(start_offset: f32, total_dy: f32) -> f32 {
+    (total_dy + start_offset).max(0.0)
 }
 
 /// Why a finished pan fired nothing, for the diagnostics ring.
@@ -700,9 +1378,27 @@ struct Press {
 
 struct Drag {
     placement: Placement,
-    /// None when dragging in from the drawer (not yet placed).
+    /// None when dragging in from the drawer/folder (not yet
+    /// placed on home/dock).
     from: Option<Loc>,
+    /// Folder the app is being dragged out of, if any.
+    from_folder: Option<FolderId>,
     pos: (f32, f32),
+}
+
+/// Movement past this distance after a claimed long press turns
+/// the press into a drag (menu closes).
+const DRAG_START_PX: f32 = 18.0;
+
+fn drag_should_start(dx: f32, dy: f32) -> bool {
+    dx * dx + dy * dy > DRAG_START_PX * DRAG_START_PX
+}
+
+/// Drag ghost position from a pan: pan-start point plus total
+/// accumulated finger travel. Absolute, so a move stream that
+/// drops or coalesces events cannot drift the ghost.
+fn drag_pos_from_pan(start: (f32, f32), dx: f32, dy: f32) -> (f32, f32) {
+    (start.0 + dx, start.1 + dy)
 }
 
 /// One in-flight touch pan being accumulated from ScrollEvents.
@@ -714,6 +1410,15 @@ struct PanState {
     fired: bool,
     blocked: Option<&'static str>,
     drawer_at_top: bool,
+    /// List this pan manually scrolls, if any (see `ListKind`).
+    scroll_kind: Option<ListKind>,
+    /// List offset when the pan started; driving is absolute
+    /// from here plus accumulated dy.
+    scroll_start_offset: f32,
+    /// Latest driven offset (for the end-of-pan diagnostics line).
+    scroll_offset: f32,
+    /// Finger travel past the list top (drawer close decision).
+    overscroll_dy: f32,
     /// List-scroll pans (Settings/Apps list) are not recorded:
     /// scrolling to the diagnostics section must not evict the
     /// gesture evidence from the ring.
@@ -904,6 +1609,18 @@ pub struct Home {
     viewport: (f32, f32),
     load_ms: u128,
     first_frame_ms: Option<u128>,
+    /// Deferred startup stage: 0 apps, 1 shortcut sweep,
+    /// 2 icons/badges, 3 done. `Home::new` only loads the
+    /// layout + shell state so the first frame (wallpaper,
+    /// grid, dock) paints immediately; enumeration, icon
+    /// decode and the shortcut sweep run after it, one stage
+    /// per tick (0.6.0 device report: slow first load).
+    startup_stage: u8,
+    startup_have_layout: bool,
+    startup_layout_ms: u128,
+    startup_apps_ms: Option<u128>,
+    startup_sweep_ms: Option<u128>,
+    startup_icons_ms: Option<u128>,
     frame_p95_ms: f32,
     frame_deltas: Vec<f32>,
     last_render: Option<Instant>,
@@ -957,6 +1674,19 @@ pub struct Home {
     query_changed_at: Option<Instant>,
     drawer_scroll: ScrollHandle,
     drawer_window_row: usize,
+    /// Drawer content/view heights from the last render, for the
+    /// manual-scroll clamp (`render_drawer` takes `&self`, hence
+    /// cells). Content height is exact: windowed rows + spacers.
+    drawer_content_h: std::cell::Cell<f32>,
+    drawer_view_h: std::cell::Cell<f32>,
+    /// List armed for post-release momentum driving, and the
+    /// in-flight momentum drive `(kind, start_offset, total_dy)`.
+    momentum_list: Option<ListKind>,
+    momentum_drive: Option<(ListKind, f32, f32)>,
+    /// Last Back press `(at, source)` for cross-source dedupe:
+    /// GPUI's back gesture and the platform `back` event can
+    /// both fire for one physical press.
+    last_back: Option<(Instant, &'static str)>,
     settings_scroll: ScrollHandle,
     widgets_scroll: ScrollHandle,
     override_scroll: ScrollHandle,
@@ -975,6 +1705,19 @@ pub struct Home {
     wallpaper_syncs: u64,
     widget_syncs: u64,
     last_overlay_sync: Option<Instant>,
+    // Agent-native state (see contract adapter at the top).
+    // Grants/audit/cards persist next to the layout; the pending
+    // prompt, undo snapshot and last-action note are session-only.
+    agent_grants: AgentGrants,
+    agent_grants_path: Option<PathBuf>,
+    agent_audit: AgentAudit,
+    agent_audit_path: Option<PathBuf>,
+    agent_cards: AgentCards,
+    agent_cards_path: Option<PathBuf>,
+    agent_pending: Option<PendingAgent>,
+    agent_undo: Option<AgentUndo>,
+    agent_last_action: Option<String>,
+    agent_cards_scroll: ScrollHandle,
 }
 
 fn decode_icon(png: &[u8]) -> Option<Arc<RenderImage>> {
@@ -1213,6 +1956,27 @@ impl Home {
             }
         };
         let rebind_prompt_open = !pending_rebind.is_empty();
+        // Agent-native local files, next to the layout. Corrupt
+        // files fail closed inside the adapter decoders (grants
+        // especially: no standing access is ever guessed).
+        let agent_grants_path = files_dir.as_ref().map(|d| d.join("agent-grants.json"));
+        let agent_grants = agent_grants_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| agent_decode_grants(&text))
+            .unwrap_or_default();
+        let agent_audit_path = files_dir.as_ref().map(|d| d.join("agent-audit.json"));
+        let agent_audit = agent_audit_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| agent_decode_audit(&text))
+            .unwrap_or_default();
+        let agent_cards_path = files_dir.as_ref().map(|d| d.join("agent-cards.json"));
+        let agent_cards = agent_cards_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| agent_decode_cards(&text))
+            .unwrap_or_default();
         let config = platform::config_info();
 
         let mut home = Home {
@@ -1253,6 +2017,12 @@ impl Home {
             viewport: (400.0, 800.0),
             load_ms: 0,
             first_frame_ms: None,
+            startup_stage: 0,
+            startup_have_layout: false,
+            startup_layout_ms: 0,
+            startup_apps_ms: None,
+            startup_sweep_ms: None,
+            startup_icons_ms: None,
             frame_p95_ms: 0.0,
             frame_deltas: Vec::new(),
             last_render: None,
@@ -1298,6 +2068,11 @@ impl Home {
             query_changed_at: None,
             drawer_scroll: ScrollHandle::new(),
             drawer_window_row: usize::MAX,
+            drawer_content_h: std::cell::Cell::new(0.0),
+            drawer_view_h: std::cell::Cell::new(0.0),
+            momentum_list: None,
+            momentum_drive: None,
+            last_back: None,
             settings_scroll: ScrollHandle::new(),
             widgets_scroll: ScrollHandle::new(),
             override_scroll: ScrollHandle::new(),
@@ -1315,9 +2090,26 @@ impl Home {
             wallpaper_syncs: 0,
             widget_syncs: 0,
             last_overlay_sync: None,
+            agent_grants,
+            agent_grants_path,
+            agent_audit,
+            agent_audit_path,
+            agent_cards,
+            agent_cards_path,
+            agent_pending: None,
+            agent_undo: None,
+            agent_last_action: None,
+            agent_cards_scroll: ScrollHandle::new(),
         };
 
-        // Layout first (seeded after apps load if no file), then apps.
+        // Layout only before the first frame. App enumeration
+        // (with per-app icon decode), the shortcut sweep and
+        // icon-pack refresh are deferred to `step_startup`,
+        // driven after the first frame renders; the grid/dock
+        // paint from the saved layout immediately, with letter
+        // placeholders until icons land. Seeding a first-run
+        // layout needs the app list, so it happens in stage 0.
+        let layout_started = Instant::now();
         let mut have_layout = false;
         if let Some(path) = &home.layout_path {
             match rustyhome_core::load_layout(path) {
@@ -1330,13 +2122,14 @@ impl Home {
                 Err(e) => log::info!("rustyhome: no saved layout ({e})"),
             }
         }
-        home.reload_apps();
-        if !have_layout {
-            home.layout = seed_layout(&home.apps);
-            home.save();
-            home.set_status("Welcome to rustyhome — long-press apps to arrange");
-        }
-        home.prune_layout();
+        home.startup_layout_ms = layout_started.elapsed().as_millis();
+        home.startup_have_layout = have_layout;
+        // Synthetic Apps/Settings entries exist from the start
+        // so their icons/labels are right on the first frame.
+        home.apps
+            .insert(settings_app(), synthetic_info("rustyhome Settings"));
+        home.apps.insert(apps_app(), synthetic_info("Apps"));
+        home.rebuild_index();
         // 0.4.0 migration, once: existing layouts get Apps +
         // rustyhome Settings icons (removable afterwards; the
         // marker stops re-adding what the user removed).
@@ -1361,9 +2154,6 @@ impl Home {
                 let _ = std::fs::write(marker, b"1");
             }
         }
-        // Shortcut sweep for search, after apps + layout are
-        // settled (pinned placements are part of the index).
-        home.refresh_shortcut_sweep();
         if rebind_load_failed {
             home.set_status(
                 "Saved widget restore list was unreadable and was discarded — layout unchanged",
@@ -1374,16 +2164,11 @@ impl Home {
                 home.pending_rebind.len()
             ));
         }
-        if home.settings.icon_pack.is_some() || !home.settings.icon_overrides.is_empty() {
-            home.refresh_icons();
-        }
-        home.refresh_badges();
-        home.pin_home_icons();
         home.load_ms = started.elapsed().as_millis();
         log::info!(
-            "rustyhome: {} apps, load {}ms t={}ms",
-            home.apps.len(),
+            "rustyhome: shell ready load {}ms (layout {}ms) t={}ms; apps/sweep/icons deferred",
             home.load_ms,
+            home.startup_layout_ms,
             platform::elapsed_ms()
         );
         platform::set_text_input_callback(Some(Box::new(|text: &str| {
@@ -1400,6 +2185,80 @@ impl Home {
         // no accessibility service is running.
         if !self.status.is_empty() {
             let _ = platform::announce(&self.status);
+        }
+    }
+
+    /// One deferred startup stage (see `startup_stage`).
+    /// Returns true when startup is complete. Each stage is
+    /// timed for the diagnostics breakdown.
+    fn step_startup(&mut self) -> bool {
+        match self.startup_stage {
+            0 => {
+                let at = Instant::now();
+                self.reload_apps();
+                if !self.startup_have_layout {
+                    self.layout = seed_layout(&self.apps);
+                    self.save();
+                    self.set_status("Welcome to rustyhome — long-press apps to arrange");
+                }
+                self.prune_layout();
+                self.pin_home_icons();
+                self.startup_apps_ms = Some(at.elapsed().as_millis());
+                self.diag(format!(
+                    "startup: apps {} enumerated in {}ms",
+                    self.apps.len(),
+                    self.startup_apps_ms.unwrap_or(0)
+                ));
+            }
+            1 => {
+                let at = Instant::now();
+                self.refresh_shortcut_sweep();
+                self.startup_sweep_ms = Some(at.elapsed().as_millis());
+                self.diag(format!(
+                    "startup: shortcut sweep in {}ms",
+                    self.startup_sweep_ms.unwrap_or(0)
+                ));
+            }
+            2 => {
+                let at = Instant::now();
+                if self.settings.icon_pack.is_some() || !self.settings.icon_overrides.is_empty() {
+                    self.refresh_icons();
+                }
+                self.refresh_badges();
+                self.pin_home_icons();
+                self.startup_icons_ms = Some(at.elapsed().as_millis());
+                self.diag(format!(
+                    "startup: icons/badges in {}ms",
+                    self.startup_icons_ms.unwrap_or(0)
+                ));
+            }
+            _ => return true,
+        }
+        self.startup_stage += 1;
+        if self.startup_stage >= 3 {
+            log::info!(
+                "rustyhome: startup complete: shell {}ms layout {}ms apps {:?}ms sweep {:?}ms icons {:?}ms first frame {:?}ms",
+                self.load_ms,
+                self.startup_layout_ms,
+                self.startup_apps_ms,
+                self.startup_sweep_ms,
+                self.startup_icons_ms,
+                self.first_frame_ms
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Run any remaining startup stages synchronously. For
+    /// actions that need the full app list before the deferred
+    /// stages would have run (opening Apps, launching, agent
+    /// requests): correctness over first-frame speed, once.
+    fn finish_startup_now(&mut self) {
+        while self.startup_stage < 3 {
+            if self.step_startup() {
+                break;
+            }
         }
     }
 
@@ -1627,6 +2486,367 @@ impl Home {
         }
     }
 
+    fn save_agent_grants(&mut self) {
+        if let Some(path) = &self.agent_grants_path {
+            let text = agent_encode_grants(&self.agent_grants);
+            if let Err(e) = atomic_write(path, text.as_bytes()) {
+                log::error!("rustyhome: save agent grants failed: {e}");
+            }
+        }
+    }
+
+    fn save_agent_audit(&mut self) {
+        if let Some(path) = &self.agent_audit_path {
+            let text = agent_encode_audit(&self.agent_audit);
+            if let Err(e) = atomic_write(path, text.as_bytes()) {
+                log::error!("rustyhome: save agent audit failed: {e}");
+            }
+        }
+    }
+
+    fn save_agent_cards(&mut self) {
+        if let Some(path) = &self.agent_cards_path {
+            let text = agent_encode_cards(&self.agent_cards);
+            if let Err(e) = atomic_write(path, text.as_bytes()) {
+                log::error!("rustyhome: save agent cards failed: {e}");
+            }
+        }
+    }
+
+    /// Record one agent-request outcome in the persisted audit log.
+    /// Every request ends in exactly one record: executed, denied,
+    /// busy, unknown method, or unparseable. A request still
+    /// waiting on the approval prompt has no outcome yet.
+    fn agent_audit_record(&mut self, caller: &str, method: &str, ok: bool, detail: &str) {
+        agent_audit_push(
+            &mut self.agent_audit,
+            now_unix(),
+            caller,
+            method,
+            ok,
+            detail,
+        );
+        self.save_agent_audit();
+    }
+
+    /// One `agent_request <reqId> <caller> <base64>` platform
+    /// event: decode, parse, then describe / execute under a
+    /// standing grant / park behind the approval prompt. The
+    /// caller identity comes from the platform event (the calling
+    /// package), never from the request payload.
+    fn on_agent_request_event(&mut self, req_id: &str, caller: &str, encoded: &str) {
+        let text = match base64_decode(encoded)
+            .and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string()))
+        {
+            Ok(text) => text,
+            Err(e) => {
+                agent_platform_respond(
+                    req_id,
+                    &agent_error_json("", "invalid_request", &format!("undecodable request: {e}")),
+                );
+                self.agent_audit_record(caller, "?", false, "undecodable request");
+                return;
+            }
+        };
+        let request = match agent_parse_request(&text, caller) {
+            Ok(request) => request,
+            Err(e) => {
+                agent_platform_respond(req_id, &agent_error_json("", "invalid_request", &e));
+                self.agent_audit_record(caller, "?", false, &format!("invalid request: {e}"));
+                return;
+            }
+        };
+        let id = agent_request_id(&request);
+        let method = agent_request_method(&request);
+        if !agent_is_known_method(&method) {
+            agent_platform_respond(
+                req_id,
+                &agent_error_json(
+                    &id,
+                    "method_not_found",
+                    &format!("unknown method: {method}"),
+                ),
+            );
+            self.agent_audit_record(caller, &method, false, "unknown method");
+            return;
+        }
+        // Discovery is grant-free: it only describes the surface.
+        if method == "agent.describe" {
+            agent_platform_respond(
+                req_id,
+                &agent_success_json(&id, &agent_describe_result_json()),
+            );
+            self.agent_audit_record(caller, &method, true, "describe");
+            return;
+        }
+        match agent_required_capability(&method) {
+            None => {
+                // Fail closed: describe is the only grant-free
+                // method. A known method with no capability
+                // mapping must not execute unapproved.
+                agent_platform_respond(
+                    req_id,
+                    &agent_error_json(
+                        &id,
+                        "error",
+                        &format!("method has no capability mapping: {method}"),
+                    ),
+                );
+                self.agent_audit_record(caller, &method, false, "no capability mapping");
+            }
+            Some(capability) => {
+                if agent_grants_has(&self.agent_grants, caller, &capability) {
+                    agent_grants_touch(&mut self.agent_grants, caller, &capability, now_unix());
+                    self.save_agent_grants();
+                    self.execute_agent_request(req_id.to_string(), caller.to_string(), request);
+                } else if self.agent_pending.is_some() {
+                    agent_platform_respond(
+                        req_id,
+                        &agent_error_json(
+                            &id,
+                            "busy",
+                            "another agent request is awaiting user approval",
+                        ),
+                    );
+                    self.agent_audit_record(
+                        caller,
+                        &method,
+                        false,
+                        "busy: another request awaiting approval",
+                    );
+                } else {
+                    // Park it behind the topmost approval prompt.
+                    // The current screen stays underneath; native
+                    // widgets hide while the prompt is open (see
+                    // `sync_widget_overlay`).
+                    self.agent_pending = Some(PendingAgent {
+                        req_id: req_id.to_string(),
+                        caller: caller.to_string(),
+                        request,
+                        capability,
+                    });
+                    self.set_status(format!("Agent request from {caller} needs your approval"));
+                    self.sync_widget_overlay();
+                }
+            }
+        }
+    }
+
+    /// The user's decision on the pending prompt (buttons or Back
+    /// = deny). Allow-once executes without storing anything;
+    /// Always-allow persists the grant first, then executes.
+    fn resolve_agent_pending(&mut self, decision: AgentDecision) {
+        let Some(pending) = self.agent_pending.take() else {
+            return;
+        };
+        match decision {
+            AgentDecision::Deny => {
+                let id = agent_request_id(&pending.request);
+                let method = agent_request_method(&pending.request);
+                agent_platform_respond(
+                    &pending.req_id,
+                    &agent_error_json(&id, "denied", "the user denied this request"),
+                );
+                self.agent_audit_record(&pending.caller, &method, false, "denied by user");
+                self.set_status(format!("Agent request from {} denied", pending.caller));
+                self.sync_widget_overlay();
+            }
+            AgentDecision::AllowOnce => {
+                self.execute_agent_request(pending.req_id, pending.caller, pending.request);
+            }
+            AgentDecision::AlwaysAllow => {
+                agent_grants_grant(
+                    &mut self.agent_grants,
+                    &pending.caller,
+                    &pending.capability,
+                    now_unix(),
+                );
+                self.save_agent_grants();
+                self.execute_agent_request(pending.req_id, pending.caller, pending.request);
+            }
+        }
+    }
+
+    /// Execute an approved/granted request against live state.
+    /// Apps handed to core exclude locked profiles (their rows are
+    /// already dropped from `self.apps`; filtered again here so a
+    /// stale row can never leak), and the locked profile ids go
+    /// along so core can refuse placements into them.
+    fn execute_agent_request(&mut self, req_id: String, caller: String, request: AgentRequest) {
+        self.finish_startup_now();
+        let id = agent_request_id(&request);
+        let method = agent_request_method(&request);
+        let mut locked_profiles: Vec<i32> = self.locked_profile_ids().into_iter().collect();
+        locked_profiles.sort_unstable();
+        let mut apps: Vec<rustyhome_core::model::AppEntry> = self
+            .apps
+            .iter()
+            .filter(|(app, info)| !info.locked && !locked_profiles.contains(&app.profile.0))
+            .map(|(app, info)| {
+                rustyhome_core::model::AppEntry::new(app.clone(), info.label.clone())
+            })
+            .collect();
+        apps.sort_by(|a, b| {
+            a.label
+                .to_lowercase()
+                .cmp(&b.label.to_lowercase())
+                .then_with(|| a.app.package.cmp(&b.app.package))
+                .then_with(|| a.app.class.cmp(&b.app.class))
+                .then_with(|| a.app.profile.0.cmp(&b.app.profile.0))
+        });
+        // Icon/badge settings may change under us; remember the
+        // cheap-to-compare parts so a mutation refreshes exactly
+        // what it invalidated instead of re-rasterizing everything.
+        let icons_before = (
+            self.settings.icon_pack.clone(),
+            self.settings.icon_shape.as_str().to_string(),
+            self.settings.themed_icons,
+            self.settings.icon_overrides.clone(),
+        );
+        let badges_before = self.settings.badges_enabled;
+        let screen = self.screen_name();
+        let page = self.page;
+        match agent_apply(
+            &request,
+            &mut self.layout,
+            &mut self.settings,
+            &mut self.gestures,
+            &mut self.agent_cards,
+            &apps,
+            now_unix(),
+            page,
+            screen,
+            &locked_profiles,
+        ) {
+            Ok(applied) => {
+                if applied.mutated {
+                    // Saves layout+settings, clamps the page,
+                    // re-pins home icons, rebuilds search.
+                    self.after_layout_change();
+                    self.save_gestures();
+                    self.save_agent_cards();
+                    let icons_after = (
+                        self.settings.icon_pack.clone(),
+                        self.settings.icon_shape.as_str().to_string(),
+                        self.settings.themed_icons,
+                        self.settings.icon_overrides.clone(),
+                    );
+                    if icons_after != icons_before {
+                        self.refresh_icons();
+                    }
+                    if self.settings.badges_enabled != badges_before {
+                        self.refresh_badges();
+                    }
+                    self.sync_widget_overlay();
+                    self.agent_last_action = Some(format!("{caller} · {method}"));
+                    self.set_status(format!("Agent ({caller}) {method} — Undo in Settings"));
+                }
+                if applied.mutated {
+                    // Undo must describe the last mutation, never
+                    // an older one: replace even when core gave
+                    // no snapshot for this change.
+                    self.agent_undo = applied.undo;
+                }
+                // Respond before applying the effect: a launch can
+                // background us, and the caller is still waiting.
+                agent_platform_respond(&req_id, &agent_success_json(&id, &applied.result_json));
+                self.agent_audit_record(
+                    &caller,
+                    &method,
+                    true,
+                    if applied.mutated { "mutated" } else { "ok" },
+                );
+                if let Some(effect) = applied.effect {
+                    self.apply_agent_effect(effect);
+                }
+                self.sync_widget_overlay();
+            }
+            Err(e) => {
+                agent_platform_respond(&req_id, &agent_error_json(&id, "error", &e));
+                self.agent_audit_record(&caller, &method, false, &e);
+                self.set_status(format!("Agent ({caller}) {method} failed: {e}"));
+            }
+        }
+    }
+
+    fn apply_agent_effect(&mut self, effect: AgentEffectView) {
+        match effect {
+            AgentEffectView::Launch(app) => self.launch(&app),
+            AgentEffectView::OpenDrawer => {
+                self.menu = None;
+                self.open_folder = None;
+                self.home_options = false;
+                self.open_drawer();
+            }
+            AgentEffectView::GoHome => self.reset_to_home(),
+            AgentEffectView::OpenSettings => {
+                self.menu = None;
+                self.open_folder = None;
+                self.query.clear();
+                self.search_focused = false;
+                platform::hide_keyboard();
+                self.screen = Screen::Settings;
+            }
+            AgentEffectView::DeleteWidget(id) => platform::delete_widget(id),
+        }
+    }
+
+    /// One-step undo of the last mutating agent request: restore
+    /// the whole snapshot (layout, settings, gestures, cards),
+    /// persist, and resync. Single level by design; the snapshot
+    /// is consumed.
+    fn undo_agent_change(&mut self) {
+        let Some(undo) = self.agent_undo.take() else {
+            return;
+        };
+        let description = undo.description.clone();
+        self.layout = undo.layout;
+        self.settings = undo.settings;
+        self.gestures = undo.gestures;
+        self.agent_cards = undo.cards;
+        self.after_layout_change();
+        self.save_gestures();
+        self.save_agent_cards();
+        // Icon/badge settings may have reverted with the snapshot.
+        self.refresh_icons();
+        self.refresh_badges();
+        self.sync_widget_overlay();
+        self.agent_last_action = None;
+        self.set_status(format!("Agent change undone: {description}"));
+    }
+
+    fn remove_agent_card(&mut self, id: &str) {
+        agent_cards_remove(&mut self.agent_cards, id);
+        self.save_agent_cards();
+        self.sync_widget_overlay();
+    }
+
+    fn run_agent_card_action(&mut self, card_id: &str, action: &AgentCardActionView) {
+        match action {
+            AgentCardActionView::Launch {
+                package,
+                class,
+                profile,
+            } => match AppId::new(package.clone(), class.clone(), ProfileId(*profile)) {
+                Ok(app) => self.launch(&app),
+                Err(_) => self.set_status("Card action target is not a valid app"),
+            },
+            AgentCardActionView::OpenDrawer => {
+                self.menu = None;
+                self.open_folder = None;
+                self.open_drawer();
+            }
+            AgentCardActionView::GoHome => self.reset_to_home(),
+            AgentCardActionView::OpenSettings => {
+                self.query.clear();
+                self.search_focused = false;
+                platform::hide_keyboard();
+                self.screen = Screen::Settings;
+            }
+            AgentCardActionView::Dismiss => self.remove_agent_card(card_id),
+        }
+    }
+
     /// Wallpaper parallax between pages, gated on reduced motion
     /// (G15): while reduced, the wallpaper stays centred instead
     /// of sliding on every page change.
@@ -1654,6 +2874,7 @@ impl Home {
     /// below; typing filters. Fresh open starts unfiltered at the
     /// top, keyboard down until the field is tapped.
     fn open_drawer(&mut self) {
+        self.finish_startup_now();
         self.screen = Screen::Drawer;
         self.query.clear();
         self.search_focused = false;
@@ -1692,8 +2913,7 @@ impl Home {
             GestureAction::OpenSettings => self.screen = Screen::Settings,
             GestureAction::HomeOptions => self.home_options = true,
             GestureAction::AddWidget => {
-                self.load_widget_providers();
-                self.screen = Screen::Widgets;
+                self.open_widgets();
             }
             GestureAction::NextPage => self.next_page_or_add(),
             GestureAction::PreviousPage => {
@@ -1787,8 +3007,9 @@ impl Home {
     /// Any modal overlay open in state (render shows only the
     /// topmost). Touch gestures for the covered screen must not
     /// fire through a modal either, not just TalkBack traversal.
-    fn modal_open(&self) -> bool {
-        topmost_modal(ModalFlags {
+    fn modal_flags(&self) -> ModalFlags {
+        ModalFlags {
+            agent_prompt: self.agent_pending.is_some(),
             home_options: self.home_options,
             alias_editor: self.alias_edit.is_some(),
             rebind_prompt: self.rebind_prompt_open && !self.pending_rebind.is_empty(),
@@ -1796,8 +3017,76 @@ impl Home {
             widget_menu: self.widget_menu.is_some(),
             menu: self.menu.is_some(),
             folder: self.open_folder.is_some(),
-        })
-        .is_some()
+        }
+    }
+
+    fn modal_open(&self) -> bool {
+        topmost_modal(self.modal_flags()).is_some()
+    }
+
+    /// The scrollable list a touch pan starting at `pos` drives,
+    /// if any: the topmost modal's list when a modal is open
+    /// (menu/widget-menu panels), else the current screen's list.
+    /// On Home only the agent-cards strip is a list; the rest of
+    /// Home is gesture territory.
+    fn current_list_kind(&self, pos: (f32, f32)) -> Option<ListKind> {
+        match topmost_modal(self.modal_flags()) {
+            Some(ModalLayer::Menu) | Some(ModalLayer::WidgetMenu) => {
+                return Some(ListKind::Menu);
+            }
+            Some(_) => return None,
+            None => {}
+        }
+        match self.screen {
+            Screen::Drawer => Some(ListKind::Drawer),
+            Screen::Settings => Some(ListKind::Settings),
+            Screen::Widgets => Some(ListKind::Widgets),
+            Screen::OverridePicker => Some(ListKind::Override),
+            Screen::Home => {
+                if agent_cards_len(&self.agent_cards) > 0 && pos.1 < self.grid_top() {
+                    Some(ListKind::AgentCards)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn list_scroll_handle(&self, kind: ListKind) -> ScrollHandle {
+        match kind {
+            ListKind::Drawer => self.drawer_scroll.clone(),
+            ListKind::Settings => self.settings_scroll.clone(),
+            ListKind::Widgets => self.widgets_scroll.clone(),
+            ListKind::Override => self.override_scroll.clone(),
+            ListKind::Menu => self.menu_scroll.clone(),
+            ListKind::AgentCards => self.agent_cards_scroll.clone(),
+        }
+    }
+
+    fn list_min_offset(&self, kind: ListKind) -> f32 {
+        let max_offset_y = f32::from(self.list_scroll_handle(kind).max_offset().y).max(0.0);
+        match kind {
+            // Exact stored geometry wins when GPUI's measured
+            // max_offset is stale/zero; see `scroll_min_offset`.
+            ListKind::Drawer => scroll_min_offset(
+                self.drawer_content_h.get(),
+                self.drawer_view_h.get(),
+                max_offset_y,
+            ),
+            _ => -max_offset_y,
+        }
+    }
+
+    /// Drive a list to the absolute offset for `total_dy` of
+    /// finger travel from `start_offset`. Returns the new offset.
+    fn drive_list_scroll(&mut self, kind: ListKind, start_offset: f32, total_dy: f32) -> f32 {
+        let new_offset = list_scroll_offset(start_offset, total_dy, self.list_min_offset(kind));
+        self.list_scroll_handle(kind)
+            .set_offset(point(px(0.0), px(new_offset)));
+        if kind == ListKind::Drawer {
+            self.drawer_window_row = ((-new_offset).max(0.0) / DRAWER_ROW_H).floor() as usize;
+        }
+        new_offset
     }
 
     fn is_empty_home_pos(&self, pos: (f32, f32)) -> bool {
@@ -2089,6 +3378,9 @@ impl Home {
     }
 
     fn launch(&mut self, app: &AppId) {
+        if !is_synthetic(app) {
+            self.finish_startup_now();
+        }
         if *app == settings_app() {
             self.menu = None;
             self.open_folder = None;
@@ -2203,7 +3495,18 @@ impl Home {
 
     // ---- geometry (shared by render + hit-testing) ----
     fn grid_top(&self) -> f32 {
-        self.insets.top.max(20.0) + HEADER_H
+        self.insets.top.max(20.0) + HEADER_H + self.agent_cards_reserved_h()
+    }
+    /// Height reserved above the grid for the agent-cards strip.
+    /// Reserved whenever cards exist (even under a modal, where
+    /// the strip itself is not rendered) so the grid and widget
+    /// overlay never jump when a prompt opens or closes.
+    fn agent_cards_reserved_h(&self) -> f32 {
+        if agent_cards_len(&self.agent_cards) == 0 {
+            0.0
+        } else {
+            AGENT_CARDS_H
+        }
     }
     fn grid_h(&self) -> f32 {
         (self.viewport.1 - self.grid_top() - DOTS_H - DOCK_H - self.insets.bottom.max(8.0))
@@ -2257,9 +3560,27 @@ impl Home {
     }
 
     fn finish_drop(&mut self, drag: Drag, pos: (f32, f32)) {
+        self.diag(format!(
+            "drag drop at ({:.0},{:.0}) from {:?} folder {:?}",
+            pos.0, pos.1, drag.from, drag.from_folder
+        ));
         // Drag to the header = remove from home/dock (or cancel a
-        // drawer drag-in).
+        // drawer drag-in; from a folder it removes from the
+        // folder without placing).
         if pos.1 < self.grid_top() - 8.0 {
+            if let (Some(fid), Placement::App(app)) = (drag.from_folder, &drag.placement) {
+                match self.layout.folder_remove(fid, app) {
+                    Ok(_) => {
+                        self.set_status("Removed from folder");
+                        self.after_layout_change();
+                        if !self.layout.folders.contains_key(&fid) {
+                            self.open_folder = None;
+                        }
+                    }
+                    Err(e) => self.set_status(format!("Remove failed: {e}")),
+                }
+                return;
+            }
             let Some(from) = drag.from else { return };
             match self.layout.remove_at(from) {
                 Ok(_) => {
@@ -2289,9 +3610,12 @@ impl Home {
                     col,
                     row,
                 };
-                let ok = match drag.from {
-                    Some(from) => self.layout.move_placement(from, to).is_ok(),
-                    None => self.layout.place(to, drag.placement.clone()).is_ok(),
+                let ok = match (drag.from, drag.from_folder, &drag.placement) {
+                    (Some(from), _, _) => self.layout.move_placement(from, to).is_ok(),
+                    (None, Some(fid), Placement::App(app)) => {
+                        self.layout.folder_remove_to_cell(fid, app, to).is_ok()
+                    }
+                    _ => self.layout.place(to, drag.placement.clone()).is_ok(),
                 };
                 if ok {
                     self.page = target_page;
@@ -2308,17 +3632,26 @@ impl Home {
         if Some(to) == drag.from {
             return;
         }
-        let result = match drag.from {
-            Some(from) if self.placement_at(to).is_some() => {
+        let result = match (drag.from, drag.from_folder, &drag.placement) {
+            (Some(from), _, _) if self.placement_at(to).is_some() => {
                 // Drop onto an occupied cell: folder create/merge/add.
                 self.layout.drop_on(from, to, "Folder").map(|_| ())
             }
-            Some(from) => self.layout.move_placement(from, to),
-            None if self.placement_at(to).is_some() => {
+            (Some(from), _, _) => self.layout.move_placement(from, to),
+            (None, Some(fid), Placement::App(app)) => {
+                // Drag out of a folder onto a home/dock cell
+                // (occupied cells are refused by core).
+                let result = self.layout.folder_remove_to_cell(fid, app, to).map(|_| ());
+                if result.is_ok() && !self.layout.folders.contains_key(&fid) {
+                    self.open_folder = None;
+                }
+                result
+            }
+            (None, _, _) if self.placement_at(to).is_some() => {
                 self.set_status("Cell occupied — drop on a free cell");
                 return;
             }
-            None => self.layout.place(to, drag.placement.clone()),
+            (None, _, _) => self.layout.place(to, drag.placement.clone()),
         };
         match result {
             Ok(()) => self.after_layout_change(),
@@ -2493,7 +3826,7 @@ impl Home {
                             }
                         }
                         platform::hide_keyboard();
-                    } else {
+                    } else if self.screen == Screen::Drawer {
                         // Enter activates the top unified search hit.
                         let hits = self.index.query_all_with_frequency(
                             &self.query,
@@ -2504,6 +3837,12 @@ impl Home {
                             let target = hit.target.clone();
                             self.activate_search_target(&target);
                         }
+                    } else {
+                        // Filter fields (widgets/icons/Settings/
+                        // folder): Enter just dismisses the
+                        // keyboard, never launches anything.
+                        self.search_focused = false;
+                        platform::hide_keyboard();
                     }
                 }
                 other if !other.starts_with('\x1b') => {
@@ -2521,9 +3860,18 @@ impl Home {
             }
         }
         if self.query != query_before {
-            // New result set starts at the top of the window.
+            // New result set starts at the top of every list the
+            // shared query filters.
             self.drawer_scroll.set_offset(point(px(0.0), px(0.0)));
             self.drawer_window_row = usize::MAX;
+            self.widgets_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.settings_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.override_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.diag(format!(
+                "filter query changed on {} ({} chars)",
+                self.screen_name(),
+                self.query.chars().count()
+            ));
             self.query_changed_at = Some(Instant::now());
             if self.query.is_empty() {
                 self.announced_query.clear();
@@ -2599,7 +3947,13 @@ impl Home {
         let mut pending_reload = false;
         let mut pending_sweep = false;
         for event in platform::poll_events() {
-            log::info!("rustyhome: platform event {event}");
+            // Agent requests carry a base64 payload (card content,
+            // layout edits): never log it.
+            if event.starts_with("agent_request ") {
+                log::info!("rustyhome: platform event agent_request (payload redacted)");
+            } else {
+                log::info!("rustyhome: platform event {event}");
+            }
             let mut parts = event.split_whitespace();
             let kind = parts.next();
             let coalescible = matches!(
@@ -2658,6 +4012,13 @@ impl Home {
                     self.set_status(
                         "Too many app shortcuts to list them all — search shows the first ones",
                     );
+                    changed = true;
+                }
+                Some("back") => {
+                    // Android OnBackPressedCallback (never
+                    // finishes the activity): close the topmost
+                    // layer, no-op at the home root.
+                    self.handle_back("platform");
                     changed = true;
                 }
                 Some("home_intent") => {
@@ -2837,6 +4198,18 @@ impl Home {
                     self.on_widget_editor_event(WidgetEditorEvent::Cancel, &mut parts);
                     changed = true;
                 }
+                Some("agent_request") => {
+                    // agent_request <reqId> <caller> <base64>
+                    let req_id = parts.next().unwrap_or("").to_string();
+                    let caller = parts.next().unwrap_or("").to_string();
+                    let encoded = parts.next().unwrap_or("").to_string();
+                    if req_id.is_empty() || caller.is_empty() || encoded.is_empty() {
+                        log::error!("rustyhome: malformed agent_request event");
+                    } else {
+                        self.on_agent_request_event(&req_id, &caller, &encoded);
+                    }
+                    changed = true;
+                }
                 Some("widget_editor_failed") => {
                     self.widget_editor = None;
                     self.set_status("Widget editor unavailable for that widget");
@@ -2874,11 +4247,20 @@ impl Home {
     /// arriving as Moved/Ended with no Started. Accumulate the
     /// delta and fire the configured gesture / page turn /
     /// drawer-close at the same thresholds the old mouse-move
-    /// logic used. List screens keep their scrolling: pans there
-    /// are recorded as blocked, never hijacked.
+    /// logic used.
+    ///
+    /// List screens: the visible list is scrolled manually from
+    /// here (see `ListKind` — GPUI's overflow container does not
+    /// consume touch-phase ScrollEvents without a mouse hit
+    /// test, which is why Apps scrolling was dead on device).
+    /// Vertical pans drive the list offset absolutely from the
+    /// pan-start offset; horizontal pans are ignored there;
+    /// drawer pull-down-close needs overscroll past the top of
+    /// a list that started at the top. Momentum after release
+    /// keeps driving the same list.
     fn on_pan_scroll(&mut self, ev: &ScrollEvent, _cx: &mut Context<Self>) {
         if ev.source != ScrollSource::Touch {
-            return; // mouse wheel / trackpad: list scrolling only
+            return; // mouse wheel / trackpad: container scrolling only
         }
         let (ddx, ddy) = match ev.delta {
             ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y)),
@@ -2886,31 +4268,72 @@ impl Home {
         };
         match ev.touch_phase {
             TouchPhase::Started => {
+                // A new finger ends any momentum drive.
+                self.momentum_list = None;
+                self.momentum_drive = None;
+                // Drag pan: a claimed long press (menu open) or
+                // an active drag owns this pan. The ScrollEvent
+                // stream is the move stream that reliably
+                // arrives on device; gestures/list scrolling are
+                // suppressed until it ends.
+                if self.drag.is_some()
+                    || self
+                        .long_press
+                        .as_ref()
+                        .map(|state| state.kind.is_some())
+                        .unwrap_or(false)
+                {
+                    self.pan = Some(PanState {
+                        start: (f32::from(ev.position.x), f32::from(ev.position.y)),
+                        dx: ddx,
+                        dy: ddy,
+                        at: Instant::now(),
+                        fired: false,
+                        blocked: Some("drag"),
+                        drawer_at_top: false,
+                        scroll_kind: None,
+                        scroll_start_offset: 0.0,
+                        scroll_offset: 0.0,
+                        overscroll_dy: 0.0,
+                        silent: true,
+                    });
+                    self.update_drag_from_pan();
+                    return;
+                }
+                let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
                 let drawer_at_top = f32::from(self.drawer_scroll.offset().y) >= -1.0;
-                let blocked = if self.modal_open() {
-                    Some("modal overlay open")
-                } else if self.widget_editor.is_some() {
+                let list_kind = self.current_list_kind(pos);
+                let blocked = if self.widget_editor.is_some() {
                     Some("widget editor open")
-                } else if self.screen == Screen::Drawer && !drawer_at_top {
-                    Some("drawer list not at top (list scroll)")
-                } else if self.screen != Screen::Home && self.screen != Screen::Drawer {
+                } else if self.modal_open() && list_kind.is_none() {
+                    Some("modal overlay open")
+                } else if self.screen != Screen::Home
+                    && self.screen != Screen::Drawer
+                    && list_kind.is_none()
+                {
                     Some("not on home screen (list scroll)")
                 } else {
                     None
                 };
-                let silent = matches!(
-                    blocked,
-                    Some("drawer list not at top (list scroll)")
-                        | Some("not on home screen (list scroll)")
-                );
+                // A blocked pan drives nothing.
+                let scroll_kind = if blocked.is_none() { list_kind } else { None };
+                let scroll_start_offset = scroll_kind
+                    .map(|kind| f32::from(self.list_scroll_handle(kind).offset().y))
+                    .unwrap_or(0.0);
+                let silent = scroll_kind.is_some()
+                    || matches!(blocked, Some("not on home screen (list scroll)"));
                 self.pan = Some(PanState {
-                    start: (f32::from(ev.position.x), f32::from(ev.position.y)),
+                    start: pos,
                     dx: ddx,
                     dy: ddy,
                     at: Instant::now(),
                     fired: false,
                     blocked,
                     drawer_at_top,
+                    scroll_kind,
+                    scroll_start_offset,
+                    scroll_offset: scroll_start_offset,
+                    overscroll_dy: 0.0,
                     silent,
                 });
                 if !silent {
@@ -2927,39 +4350,135 @@ impl Home {
                 self.evaluate_pan();
             }
             TouchPhase::Moved => {
-                let Some(pan) = &mut self.pan else {
-                    // Post-release momentum (or a pan whose Started
-                    // we never saw): never a new gesture.
-                    self.momentum_ignored += 1;
+                if self.pan.is_none() {
+                    // Post-release momentum: keep driving the
+                    // list the released pan was scrolling (never
+                    // a new gesture). Horizontal momentum and
+                    // momentum for a list no longer on screen are
+                    // ignored.
+                    let Some(kind) = self.momentum_list else {
+                        self.momentum_ignored += 1;
+                        return;
+                    };
+                    let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
+                    if self.current_list_kind(pos) != Some(kind) || ddx.abs() > ddy.abs() {
+                        self.momentum_ignored += 1;
+                        return;
+                    }
+                    let (start_offset, total_dy) = match self.momentum_drive {
+                        Some((drive_kind, start, total)) if drive_kind == kind => {
+                            (start, total + ddy)
+                        }
+                        _ => (f32::from(self.list_scroll_handle(kind).offset().y), ddy),
+                    };
+                    self.momentum_drive = Some((kind, start_offset, total_dy));
+                    self.drive_list_scroll(kind, start_offset, total_dy);
                     return;
-                };
+                }
+                let is_drag_pan = self
+                    .pan
+                    .as_ref()
+                    .map(|pan| pan.blocked == Some("drag"))
+                    .unwrap_or(false);
+                let pan = self.pan.as_mut().expect("pan checked above");
                 pan.dx += ddx;
                 pan.dy += ddy;
-                self.evaluate_pan();
+                if is_drag_pan {
+                    self.update_drag_from_pan();
+                } else {
+                    self.evaluate_pan();
+                }
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
                 let Some(mut pan) = self.pan.take() else {
-                    self.momentum_ignored += 1;
+                    // Momentum finished (or a phase we never saw
+                    // start): close out the momentum drive.
+                    if let Some((kind, start_offset, total_dy)) = self.momentum_drive.take() {
+                        let end_offset = f32::from(self.list_scroll_handle(kind).offset().y);
+                        self.diag(format!(
+                            "{} momentum scroll offset {start_offset:.0}->{end_offset:.0} dy={total_dy:.0}",
+                            kind.label()
+                        ));
+                    } else {
+                        self.momentum_ignored += 1;
+                    }
+                    self.momentum_list = None;
                     return;
                 };
                 pan.dx += ddx;
                 pan.dy += ddy;
                 let ms = pan.at.elapsed().as_millis();
+                if pan.blocked == Some("drag") {
+                    // Drop on pan Ended, whichever stream ends
+                    // first (long-press Ended is the other). If
+                    // that path already dropped, drag/long_press
+                    // are gone and this is a no-op.
+                    self.pan = Some(pan);
+                    self.update_drag_from_pan();
+                    let pan = self.pan.take().expect("pan restored");
+                    if ev.touch_phase == TouchPhase::Cancelled {
+                        if self.drag.take().is_some() {
+                            self.diag("drag cancelled via pan".into());
+                        }
+                    } else if let Some(drag) = self.drag.take() {
+                        let pos = drag.pos;
+                        self.last_drop_at = Some(Instant::now());
+                        self.diag(format!(
+                            "drag drop via pan at ({:.0},{:.0}) dx={:.0} dy={:.0} {ms}ms",
+                            pos.0, pos.1, pan.dx, pan.dy
+                        ));
+                        self.finish_drop(drag, pos);
+                    } else {
+                        self.diag(format!(
+                            "drag pan ended without drag dx={:.0} dy={:.0} {ms}ms",
+                            pan.dx, pan.dy
+                        ));
+                    }
+                    self.long_press = None;
+                    self.press = None;
+                    self.page_offset = 0.0;
+                    return;
+                }
                 if ev.touch_phase == TouchPhase::Cancelled {
-                    if !pan.silent {
+                    if let Some(kind) = pan.scroll_kind {
+                        self.diag(format!(
+                            "{} pan cancelled scroll offset {:.0}->{:.0} dy={:.0} {ms}ms",
+                            kind.label(),
+                            pan.scroll_start_offset,
+                            pan.scroll_offset,
+                            pan.dy
+                        ));
+                    } else if !pan.silent {
                         self.diag(format!(
                             "pan cancelled dx={:.0} dy={:.0} {ms}ms",
                             pan.dx, pan.dy
                         ));
                     }
-                } else if !pan.fired {
-                    // Last chance on the release delta, then report.
-                    self.pan = Some(pan);
-                    self.evaluate_pan();
-                    let pan = self.pan.take().expect("pan restored");
-                    // Upward Apps pans are list scrolling.
-                    let silent = pan.silent || (self.screen == Screen::Drawer && pan.dy <= 0.0);
-                    if !pan.fired && !silent {
+                    self.momentum_list = None;
+                    self.momentum_drive = None;
+                } else {
+                    if !pan.fired {
+                        // Last chance on the release delta.
+                        self.pan = Some(pan);
+                        self.evaluate_pan();
+                        pan = self.pan.take().expect("pan restored");
+                    }
+                    if let Some(kind) = pan.scroll_kind {
+                        // One diagnostics line per list pan: what
+                        // the offset did and why it did/didn't
+                        // close the drawer. This is the evidence
+                        // for the 0.6.0 Apps-scroll report.
+                        self.diag(format!(
+                            "{} pan scroll offset {:.0}->{:.0} dy={:.0} overscroll={:.0} at_top_start={} fired={} {ms}ms",
+                            kind.label(),
+                            pan.scroll_start_offset,
+                            pan.scroll_offset,
+                            pan.dy,
+                            pan.overscroll_dy,
+                            pan.drawer_at_top,
+                            pan.fired
+                        ));
+                    } else if !pan.fired && !pan.silent {
                         let reason = pan.blocked.unwrap_or_else(|| {
                             pan_no_fire_reason(
                                 self.screen == Screen::Home,
@@ -2976,27 +4495,57 @@ impl Home {
                             pan.start.0, pan.start.1, pan.dx, pan.dy
                         ));
                     }
+                    // Arm momentum for the list just scrolled,
+                    // unless the pan fired (e.g. drawer closed:
+                    // the list is gone).
+                    self.momentum_list = if pan.fired { None } else { pan.scroll_kind };
+                    self.momentum_drive = None;
                 }
                 self.page_offset = 0.0;
             }
         }
     }
 
-    /// Fire the current pan's action if it crossed a threshold;
-    /// otherwise track the page-slide offset for horizontal pans.
+    /// Drive the pan's list (if any) and fire the pan's action
+    /// once it crosses a threshold; otherwise track the
+    /// page-slide offset for horizontal home pans.
     fn evaluate_pan(&mut self) {
         let Some(pan) = &self.pan else { return };
         if pan.fired || pan.blocked.is_some() {
             return;
         }
-        let (dx, dy, drawer_at_top) = (pan.dx, pan.dy, pan.drawer_at_top);
+        let (dx, dy, drawer_at_top, scroll_kind, scroll_start_offset) = (
+            pan.dx,
+            pan.dy,
+            pan.drawer_at_top,
+            pan.scroll_kind,
+            pan.scroll_start_offset,
+        );
         let ms = pan.at.elapsed().as_millis();
+        // Manual list scrolling: vertical-dominant pans only;
+        // horizontal pans in a list are ignored (axis-locked
+        // recognizer makes this mostly a diagonal guard).
+        let mut overscroll_dy = 0.0;
+        if let Some(kind) = scroll_kind {
+            if dy.abs() >= dx.abs() {
+                let new_offset = self.drive_list_scroll(kind, scroll_start_offset, dy);
+                overscroll_dy = list_overscroll_dy(scroll_start_offset, dy);
+                if let Some(pan) = &mut self.pan {
+                    pan.scroll_offset = new_offset;
+                    pan.overscroll_dy = overscroll_dy;
+                }
+            }
+            if kind != ListKind::Drawer {
+                return; // list pans never fire gestures
+            }
+        }
         let decision = pan_decision(
             self.screen == Screen::Home,
             self.screen == Screen::Drawer,
             drawer_at_top,
             dx,
             dy,
+            overscroll_dy,
             self.gestures.swipe_up,
             self.gestures.swipe_down,
         );
@@ -3032,19 +4581,113 @@ impl Home {
                         }
                     }
                     PanAction::CloseDrawer => {
-                        self.diag(format!("pan fired close-apps dx={dx:.0} dy={dy:.0} {ms}ms"));
+                        self.diag(format!(
+                            "pan fired close-apps overscroll={overscroll_dy:.0} dy={dy:.0} {ms}ms"
+                        ));
                         self.reset_to_home();
                     }
                 }
             }
             None => {
                 // Finger-tracked page slide (horizontal home pans).
-                if self.screen == Screen::Home && dx.abs() > dy.abs() {
+                if self.screen == Screen::Home && scroll_kind.is_none() && dx.abs() > dy.abs() {
                     self.page_offset = if self.shell_prefs.reduce_motion {
                         0.0
                     } else {
                         dx.clamp(-120.0, 120.0)
                     };
+                }
+            }
+        }
+    }
+
+    /// Start dragging `kind` from `pos` (menu closes). Home/dock
+    /// placements drag in place; drawer apps/shortcuts drag in
+    /// (Apps closes); folder apps drag out (folder closes).
+    /// Returns whether a drag started. Shared by the long-press
+    /// Moved stream, the mouse path, and the pan stream — on
+    /// device the pan ScrollEvents may be the only move stream
+    /// that actually arrives (same delivery gap as list
+    /// scrolling), so all three must behave identically.
+    fn start_drag_for_kind(&mut self, kind: &PressKind, pos: (f32, f32), via: &str) -> bool {
+        let drag = match kind {
+            PressKind::App(_, Source::Home(loc))
+            | PressKind::Folder(_, Source::Home(loc))
+            | PressKind::Shortcut(_, Source::Home(loc)) => {
+                let from = *loc;
+                self.placement_at(from).map(|placement| Drag {
+                    placement,
+                    from: Some(from),
+                    from_folder: None,
+                    pos,
+                })
+            }
+            PressKind::App(app, Source::Drawer) => Some(Drag {
+                placement: Placement::App(app.clone()),
+                from: None,
+                from_folder: None,
+                pos,
+            }),
+            PressKind::Shortcut(sc, Source::Drawer) => Some(Drag {
+                placement: Placement::Shortcut(sc.clone()),
+                from: None,
+                from_folder: None,
+                pos,
+            }),
+            PressKind::App(app, Source::Folder(fid)) => Some(Drag {
+                placement: Placement::App(app.clone()),
+                from: None,
+                from_folder: Some(*fid),
+                pos,
+            }),
+            _ => None,
+        };
+        let Some(drag) = drag else {
+            return false;
+        };
+        self.menu = None;
+        self.open_folder = None;
+        if self.screen == Screen::Drawer {
+            self.screen = Screen::Home;
+            self.query.clear();
+            self.search_focused = false;
+            platform::hide_keyboard();
+        }
+        self.diag(format!(
+            "drag started via {via} {} at ({:.0},{:.0})",
+            press_kind_key(kind),
+            pos.0,
+            pos.1
+        ));
+        self.drag = Some(drag);
+        true
+    }
+
+    /// Feed the current pan's accumulated travel into the drag:
+    /// start it once past the threshold (long press claimed,
+    /// menu open), then follow the finger absolutely. No-op
+    /// once the drag was dropped/cancelled by another path
+    /// (long-press Ended, Back), so a late pan event can never
+    /// resurrect it.
+    fn update_drag_from_pan(&mut self) {
+        let Some(pan) = &self.pan else { return };
+        let (start, dx, dy) = (pan.start, pan.dx, pan.dy);
+        let pos = drag_pos_from_pan(start, dx, dy);
+        if let Some(drag) = &mut self.drag {
+            drag.pos = pos;
+            return;
+        }
+        if !drag_should_start(dx, dy) {
+            return;
+        }
+        let kind = self
+            .long_press
+            .as_ref()
+            .and_then(|state| state.kind.clone());
+        if let Some(kind) = kind {
+            if self.start_drag_for_kind(&kind, pos, "pan") {
+                if let Some(state) = &mut self.long_press {
+                    state.dragging = true;
                 }
             }
         }
@@ -3133,46 +4776,15 @@ impl Home {
                 }
                 let dx = pos.0 - state.start.0;
                 let dy = pos.1 - state.start.1;
-                if dx * dx + dy * dy <= 18.0 * 18.0 {
+                if !drag_should_start(dx, dy) {
                     return true;
                 }
-                // Movement after long-press = drag (menu closes),
-                // same transitions as the old mouse path.
+                // Movement after long-press = drag (menu closes).
                 let Some(kind) = state.kind.clone() else {
                     return true;
                 };
                 state.dragging = true;
-                match &kind {
-                    PressKind::App(_, Source::Home(loc))
-                    | PressKind::Folder(_, Source::Home(loc))
-                    | PressKind::Shortcut(_, Source::Home(loc)) => {
-                        let from = *loc;
-                        if let Some(placement) = self.placement_at(from) {
-                            self.menu = None;
-                            self.drag = Some(Drag {
-                                placement,
-                                from: Some(from),
-                                pos,
-                            });
-                            self.diag(format!("long-press drag started {key}"));
-                        }
-                    }
-                    PressKind::App(app, Source::Drawer) => {
-                        let app = app.clone();
-                        self.menu = None;
-                        self.screen = Screen::Home;
-                        self.query.clear();
-                        self.search_focused = false;
-                        platform::hide_keyboard();
-                        self.drag = Some(Drag {
-                            placement: Placement::App(app),
-                            from: None,
-                            pos,
-                        });
-                        self.diag(format!("long-press drag-in started {key}"));
-                    }
-                    _ => {}
-                }
+                self.start_drag_for_kind(&kind, pos, "long-press");
                 true
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
@@ -3351,47 +4963,10 @@ impl Home {
         // (drawer closes, drop places on home). Folder items keep
         // menu actions.
         let long_enough = press.at.elapsed().as_millis() >= LONG_PRESS_MS;
-        if long_enough && dist2 > 18.0 * 18.0 {
-            match &press.kind {
-                PressKind::App(_, Source::Home(loc)) | PressKind::Folder(_, Source::Home(loc)) => {
-                    let from = *loc;
-                    if let Some(placement) = self.placement_at(from) {
-                        self.menu = None;
-                        self.drag = Some(Drag {
-                            placement,
-                            from: Some(from),
-                            pos,
-                        });
-                        cx.notify();
-                    }
-                }
-                PressKind::Shortcut(_, Source::Home(loc)) => {
-                    let from = *loc;
-                    if let Some(placement) = self.placement_at(from) {
-                        self.menu = None;
-                        self.drag = Some(Drag {
-                            placement,
-                            from: Some(from),
-                            pos,
-                        });
-                        cx.notify();
-                    }
-                }
-                PressKind::App(app, Source::Drawer) => {
-                    let app = app.clone();
-                    self.menu = None;
-                    self.screen = Screen::Home;
-                    self.query.clear();
-                    self.search_focused = false;
-                    platform::hide_keyboard();
-                    self.drag = Some(Drag {
-                        placement: Placement::App(app),
-                        from: None,
-                        pos,
-                    });
-                    cx.notify();
-                }
-                _ => {}
+        if long_enough && dist2 > DRAG_START_PX * DRAG_START_PX {
+            let kind = press.kind.clone();
+            if self.start_drag_for_kind(&kind, pos, "mouse") {
+                cx.notify();
             }
         }
     }
@@ -3478,36 +5053,102 @@ impl Home {
         }
     }
 
-    fn back(&mut self, cx: &mut Context<Self>) {
-        if self.home_options {
-            self.home_options = false;
-        } else if self.widget_editor.is_some() {
-            self.close_widget_editor();
-        } else if self.alias_edit.is_some() {
-            self.alias_edit = None;
-            self.alias_text.clear();
-            platform::hide_keyboard();
-        } else if self.rebind_prompt_open {
-            // Defer: queue and placeholders stay; Settings reopens.
-            self.rebind_prompt_open = false;
-        } else if self.pin_prompt.is_some() {
-            platform::decline_pin();
-            self.pin_prompt = None;
-        } else if self.widget_menu.is_some() {
-            self.widget_menu = None;
-        } else if self.menu.is_some() {
-            self.menu = None;
-        } else if self.rename_folder.is_some() {
-            self.rename_folder = None;
-            platform::hide_keyboard();
-        } else if self.open_folder.is_some() {
-            self.open_folder = None;
-        } else if self.screen != Screen::Home {
-            self.screen = Screen::Home;
-            self.query.clear();
-            self.search_focused = false;
-            platform::hide_keyboard();
+    /// One Back press from `source` (`"gpui-gesture"` or
+    /// `"platform"`): close exactly the topmost layer (see
+    /// `back_decision`), never the app. Every press is recorded
+    /// in diagnostics. The two sources can both fire for one
+    /// physical press (GPUI predictive-back gesture + Android
+    /// OnBackPressedCallback queueing a `back` platform event),
+    /// so a different-source press within 600ms of the last is
+    /// treated as the same press; deliberate repeated presses
+    /// from one source always count.
+    fn handle_back(&mut self, source: &'static str) -> BackAction {
+        if let Some((at, last_source)) = self.last_back {
+            if last_source != source && at.elapsed() < Duration::from_millis(600) {
+                self.diag(format!(
+                    "back: duplicate from {source} ignored (already handled via {last_source})"
+                ));
+                return BackAction::Noop;
+            }
         }
+        self.last_back = Some((Instant::now(), source));
+        let action = back_decision(BackState {
+            agent_pending: self.agent_pending.is_some(),
+            home_options: self.home_options,
+            widget_editor: self.widget_editor.is_some(),
+            drag: self.drag.is_some(),
+            alias_editor: self.alias_edit.is_some(),
+            rebind_prompt: self.rebind_prompt_open && !self.pending_rebind.is_empty(),
+            pin_prompt: self.pin_prompt.is_some(),
+            widget_menu: self.widget_menu.is_some(),
+            menu: self.menu.is_some(),
+            rename_folder: self.rename_folder.is_some(),
+            open_folder: self.open_folder.is_some(),
+            screen: Some(self.screen),
+        });
+        self.diag(format!(
+            "back via {source}: {action:?} (screen {}, modal {:?})",
+            self.screen_name(),
+            topmost_modal(self.modal_flags())
+        ));
+        match action {
+            BackAction::DenyAgentPrompt => {
+                // The caller gets a `denied` error; nothing is
+                // granted or executed.
+                self.resolve_agent_pending(AgentDecision::Deny);
+            }
+            BackAction::CloseHomeOptions => self.home_options = false,
+            BackAction::CancelWidgetEditor => self.close_widget_editor(),
+            BackAction::CancelDrag => {
+                self.drag = None;
+                self.long_press = None;
+                self.press = None;
+                self.page_offset = 0.0;
+            }
+            BackAction::CloseAliasEditor => {
+                self.alias_edit = None;
+                self.alias_text.clear();
+                platform::hide_keyboard();
+            }
+            BackAction::DeferRebindPrompt => {
+                // Defer: queue and placeholders stay; Settings reopens.
+                self.rebind_prompt_open = false;
+            }
+            BackAction::DeclinePinPrompt => {
+                platform::decline_pin();
+                self.pin_prompt = None;
+            }
+            BackAction::CloseWidgetMenu => self.widget_menu = None,
+            BackAction::CloseMenu => self.menu = None,
+            BackAction::CancelFolderRename => {
+                self.rename_folder = None;
+                platform::hide_keyboard();
+            }
+            BackAction::CloseFolder => self.open_folder = None,
+            BackAction::GoHome => {
+                // Apps/search or Settings -> Home (page preserved;
+                // only the HOME intent resets to the first page).
+                self.screen = Screen::Home;
+                self.query.clear();
+                self.search_focused = false;
+                platform::hide_keyboard();
+            }
+            BackAction::GoSettings => {
+                // Widgets / icon picker -> Settings, where both
+                // are launched from.
+                self.screen = Screen::Settings;
+                self.query.clear();
+                self.search_focused = false;
+                self.override_app = None;
+                platform::hide_keyboard();
+            }
+            BackAction::Noop => {}
+        }
+        action
+    }
+
+    fn back(&mut self, cx: &mut Context<Self>) {
+        self.handle_back("gpui-gesture");
         cx.notify();
     }
 
@@ -3564,6 +5205,15 @@ impl Home {
             }
             Err(e) => self.set_status(format!("Shortcut failed: {e}")),
         }
+    }
+
+    /// Open the widget picker with a fresh filter.
+    fn open_widgets(&mut self) {
+        self.load_widget_providers();
+        self.query.clear();
+        self.search_focused = false;
+        self.widgets_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.screen = Screen::Widgets;
     }
 
     fn load_widget_providers(&mut self) {
@@ -4299,6 +5949,7 @@ impl Home {
     /// pin prompt) — the documented M2 overlay rule.
     fn sync_widget_overlay(&mut self) {
         let visible_screen = self.screen == Screen::Home
+            && self.agent_pending.is_none()
             && !self.home_options
             && self.menu.is_none()
             && self.open_folder.is_none()
@@ -4913,6 +6564,162 @@ impl Home {
             })
     }
 
+    /// Search/filter field shared by Apps-adjacent lists (widget
+    /// picker, icon picker, Settings, large folders): same
+    /// query state and keyboard behaviour as Apps search, with
+    /// a Clear button while filtering. Typing arrives through
+    /// `drain_text`; Enter only activates a hit in Apps.
+    fn filter_field(&self, id: &str, placeholder: &str, cx: &mut Context<Self>) -> Div {
+        let mut row = div().flex().flex_row().items_center().gap_2().child(
+            div()
+                .id(ElementId::Name(id.to_string().into()))
+                .role(gpui::Role::SearchInput)
+                .aria_label(placeholder.to_string())
+                .aria_value(self.query.clone())
+                .aria_placeholder(placeholder.to_string())
+                .flex_1()
+                .min_h(px(48.0))
+                .flex()
+                .items_center()
+                .px_4()
+                .py_3()
+                .rounded_full()
+                .bg(rgba(0xffffff2e))
+                .text_color(rgb(0xffffff))
+                .child(if self.query.is_empty() {
+                    format!("{placeholder}…")
+                } else {
+                    self.query.clone()
+                })
+                .on_click(cx.listener(|this, _ev, _win, cx| {
+                    this.search_focused = true;
+                    platform::show_keyboard();
+                    cx.notify();
+                })),
+        );
+        if !self.query.is_empty() {
+            row = row.child(self.chip_aria(
+                &format!("{id}-clear"),
+                "Clear".into(),
+                format!("Clear {placeholder} filter"),
+                cx,
+                |this, _cx| {
+                    this.query.clear();
+                },
+            ));
+        }
+        row
+    }
+
+    /// Coloured icon chip for Settings headers/rows: a drawn
+    /// rounded square with a text glyph — no icon font, no
+    /// assets. Decorative; the row/heading label carries the
+    /// meaning for TalkBack.
+    fn settings_icon_chip(&self, glyph: &str, color: u32) -> Div {
+        div()
+            .size(px(36.0))
+            .rounded_lg()
+            .bg(rgb(color))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .text_color(rgb(0xffffff))
+            .child(glyph.to_string())
+    }
+
+    /// Settings section header with an icon chip (unless the
+    /// user turned Settings icons off).
+    fn section_heading(&self, id: &str, glyph: &str, color: u32, title: &str, level: usize) -> Div {
+        let mut row = div().flex().flex_row().items_center().gap_2().pt_2();
+        if self.shell_prefs.settings_icons {
+            row = row.child(self.settings_icon_chip(glyph, color));
+        }
+        row.child(
+            self.heading(id, title.to_string(), level)
+                .flex_1()
+                .text_base(),
+        )
+    }
+
+    /// Settings row with an icon chip (see `section_heading`).
+    fn menu_row_icon(
+        &self,
+        id: String,
+        glyph: &str,
+        color: u32,
+        label: String,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<Div> {
+        if !self.shell_prefs.settings_icons {
+            return self.menu_row(id, label, cx, action);
+        }
+        div()
+            .id(ElementId::Name(id.into()))
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .w_full()
+            .min_h(px(48.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(rgba(0xffffff14))
+            .text_color(rgb(0xffffff))
+            .child(self.settings_icon_chip(glyph, color))
+            .child(div().flex_1().child(label))
+            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                action(this, cx);
+                cx.notify();
+            }))
+    }
+
+    /// Settings switch row with an icon chip.
+    fn switch_row_icon(
+        &self,
+        id: &str,
+        glyph: &str,
+        color: u32,
+        label: &str,
+        on: bool,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<Div> {
+        if !self.shell_prefs.settings_icons {
+            return self.switch_row(id, label, on, cx, action);
+        }
+        div()
+            .id(ElementId::Name(id.to_string().into()))
+            .role(gpui::Role::Switch)
+            .aria_label(label.to_string())
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .w_full()
+            .min_h(px(48.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(rgba(0xffffff14))
+            .text_color(rgb(0xffffff))
+            .child(self.settings_icon_chip(glyph, color))
+            .child(
+                div()
+                    .flex_1()
+                    .child(format!("{label}: {}", if on { "on" } else { "off" })),
+            )
+            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                action(this, cx);
+                cx.notify();
+            }))
+    }
+
     fn chip(
         &self,
         id: &str,
@@ -5185,6 +6992,14 @@ impl Home {
         }
 
         let mut root = div().flex().flex_col().w_full().flex_1();
+        // Agent cards strip: reserved space at the top of Home
+        // (`grid_top` accounts for it), rendered only on the plain
+        // home screen — Render suppresses the whole body under a
+        // modal, and the pending check keeps it out from under
+        // the approval prompt even if that ever changes.
+        if agent_cards_len(&self.agent_cards) > 0 && self.agent_pending.is_none() {
+            root = root.child(self.render_agent_cards(cx));
+        }
         if !self.home_held && !self.onboarding_dismissed {
             root = root.child(
                 div()
@@ -5247,6 +7062,253 @@ impl Home {
         root.child(grid).child(dots).child(dock)
     }
 
+    /// Agent cards panel: fixed-height, scrollable strip above the
+    /// grid. Each card shows its title, a `via <owner>` badge (the
+    /// app that put it there — cards are never anonymous), body,
+    /// components, and a dismiss button.
+    fn render_agent_cards(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let cards = agent_card_views(&self.agent_cards);
+        let mut panel = div()
+            .id("agent-cards")
+            .mx_4()
+            .mb_2()
+            .p_3()
+            .h(px(AGENT_CARDS_H - 8.0))
+            .overflow_y_scroll()
+            .rounded_2xl()
+            .bg(rgba(0x1c1c22e6))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                self.heading(
+                    "agent-cards-title",
+                    format!("Agent cards ({})", cards.len()),
+                    2,
+                )
+                .text_sm(),
+            );
+        for (ci, card) in cards.iter().enumerate() {
+            let dismiss_id = card.id.clone();
+            let dismiss_title = card.title.clone();
+            let mut card_el = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_3()
+                .rounded_lg()
+                .bg(rgba(0xffffff14))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            self.heading(&format!("agent-card-{ci}-title"), card.title.clone(), 3)
+                                .flex_1()
+                                .text_sm(),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_full()
+                                .bg(rgba(0xffffff2e))
+                                .text_xs()
+                                .text_color(rgb(0xd8d8d8))
+                                .child(format!("via {}", card.owner)),
+                        )
+                        .child(self.chip_aria(
+                            &format!("agent-card-{ci}-dismiss"),
+                            "✕".into(),
+                            format!("Dismiss card {dismiss_title}"),
+                            cx,
+                            move |this, _cx| {
+                                this.remove_agent_card(&dismiss_id);
+                            },
+                        )),
+                );
+            if !card.body.is_empty() {
+                card_el = card_el.child(
+                    self.label_node(&format!("agent-card-{ci}-body"), card.body.clone())
+                        .text_sm()
+                        .text_color(rgb(0xe8e8e8)),
+                );
+            }
+            for (ki, component) in card.components.iter().enumerate() {
+                let id = format!("agent-card-{ci}-c{ki}");
+                card_el = card_el.child(match component {
+                    AgentComponentView::Heading(text) => self
+                        .heading(&id, text.clone(), 3)
+                        .text_sm()
+                        .into_any_element(),
+                    AgentComponentView::Text(text) => self
+                        .label_node(&id, text.clone())
+                        .text_sm()
+                        .text_color(rgb(0xe8e8e8))
+                        .into_any_element(),
+                    AgentComponentView::Divider => div()
+                        .w_full()
+                        .h(px(1.0))
+                        .bg(rgba(0xffffff33))
+                        .into_any_element(),
+                    AgentComponentView::KeyValue { key, value } => div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            self.label_node(&format!("{id}-key"), key.clone())
+                                .flex_1()
+                                .text_xs()
+                                .text_color(rgb(0xbdbdbd)),
+                        )
+                        .child(
+                            self.label_node(&format!("{id}-value"), value.clone())
+                                .text_xs()
+                                .text_color(rgb(0xffffff)),
+                        )
+                        .into_any_element(),
+                    AgentComponentView::Progress { label, value } => {
+                        // Accept both 0..=1 and 0..=100 scales.
+                        let fraction =
+                            if *value > 1.0 { value / 100.0 } else { *value }.clamp(0.0, 1.0);
+                        let percent = (fraction * 100.0).round() as i32;
+                        let bar_w = ((self.viewport.0 - 96.0).max(40.0) * fraction).max(0.0);
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                self.label_node(&id, format!("{label}: {percent}%"))
+                                    .text_xs()
+                                    .text_color(rgb(0xe8e8e8)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .bg(rgba(0xffffff2e))
+                                    .child(
+                                        div()
+                                            .w(px(bar_w))
+                                            .h(px(8.0))
+                                            .rounded_full()
+                                            .bg(rgb(0x8ab4f8)),
+                                    ),
+                            )
+                            .into_any_element()
+                    }
+                    AgentComponentView::Checklist { items } => {
+                        let mut list = div().flex().flex_col().gap_1();
+                        for (ii, (item, done)) in items.iter().enumerate() {
+                            list = list.child(
+                                self.label_node(
+                                    &format!("{id}-item{ii}"),
+                                    format!("{} {item}", if *done { "✓" } else { "○" }),
+                                )
+                                .text_sm()
+                                .text_color(if *done {
+                                    rgb(0xbdbdbd)
+                                } else {
+                                    rgb(0xffffff)
+                                }),
+                            );
+                        }
+                        list.into_any_element()
+                    }
+                    AgentComponentView::Button { label, action } => {
+                        let action = action.clone();
+                        let card_id = card.id.clone();
+                        self.chip(&id, label.clone(), cx, move |this, _cx| {
+                            this.run_agent_card_action(&card_id, &action);
+                        })
+                        .into_any_element()
+                    }
+                });
+            }
+            panel = panel.child(card_el);
+        }
+        self.scrollable(
+            panel,
+            "Agent cards".into(),
+            self.agent_cards_scroll.clone(),
+            cx,
+        )
+    }
+
+    /// Approval prompt for the pending agent request: topmost
+    /// modal, caller + capability + method named plainly, three
+    /// decisions. Back denies (see `Home::back`).
+    fn render_agent_prompt(&self, cx: &mut Context<Self>) -> Div {
+        let Some(pending) = &self.agent_pending else {
+            return div();
+        };
+        let caller = pending.caller.clone();
+        let method = agent_request_method(&pending.request);
+        let capability = agent_capability_label(&pending.capability);
+        let panel = div()
+            .id("agent-prompt")
+            .role(gpui::Role::Dialog)
+            .aria_label(format!("Agent access request from {caller}"))
+            .mx_4()
+            .mb_4()
+            .p_4()
+            .rounded_3xl()
+            .bg(rgba(0x1c1c22f5))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                self.heading("agent-prompt-title", "Allow agent access?".into(), 1)
+                    .text_lg(),
+            )
+            .child(
+                self.label_node(
+                    "agent-prompt-detail",
+                    format!(
+                        "{caller} wants to use {capability} ({method}). This happens only on this device. Allow once applies to this request only; Always allow remembers it for this app — revoke any time in Settings under Agent access."
+                    ),
+                )
+                .text_sm()
+                .text_color(rgb(0xd8d8d8)),
+            )
+            .child(self.menu_row(
+                "agent-allow-once".into(),
+                "Allow once".into(),
+                cx,
+                |this, _cx| {
+                    this.resolve_agent_pending(AgentDecision::AllowOnce);
+                },
+            ))
+            .child(self.menu_row(
+                "agent-always-allow".into(),
+                format!("Always allow {capability} for {caller}"),
+                cx,
+                |this, _cx| {
+                    this.resolve_agent_pending(AgentDecision::AlwaysAllow);
+                },
+            ))
+            .child(self.menu_row(
+                "agent-deny".into(),
+                "Deny".into(),
+                cx,
+                |this, _cx| {
+                    this.resolve_agent_pending(AgentDecision::Deny);
+                },
+            ))
+            .child(
+                self.label_node(
+                    "agent-prompt-back",
+                    "Pressing Back denies this request.".into(),
+                )
+                .text_xs()
+                .text_color(rgb(0xbdbdbd)),
+            );
+        div().flex().flex_col().child(panel)
+    }
+
     fn render_drawer(&self, cx: &mut Context<Self>) -> Div {
         let cols = self.layout.grid.cols.max(4) as usize;
         let cw = (self.viewport.0 - 16.0) / cols as f32;
@@ -5269,6 +7331,11 @@ impl Home {
         // the first visible row changes, so GPUI's own scroll
         // translation handles movement within a row.
         let view_h = (self.viewport.1 - self.insets.top.max(20.0) - HEADER_H - 120.0).max(200.0);
+        // Exact content height for the manual touch-scroll clamp
+        // (rows + spacers preserve it); see `ListKind`.
+        self.drawer_content_h
+            .set(hits.len().div_ceil(cols) as f32 * DRAWER_ROW_H);
+        self.drawer_view_h.set(view_h);
         let scroll_top = -f32::from(self.drawer_scroll.offset().y);
         let window = drawer_window(
             hits.len(),
@@ -5627,6 +7694,64 @@ impl Home {
             lines.push(format!("Touch events (last {}):", self.diag.len()));
             lines.extend(self.diag.iter().cloned());
         }
+        lines.push(format!(
+            "Startup: shell {}ms (layout {}ms), apps {} in {}, sweep {}, icons {}, first frame {}, stage {}/3",
+            self.load_ms,
+            self.startup_layout_ms,
+            self.apps.len(),
+            self.startup_apps_ms
+                .map(|ms| format!("{ms}ms"))
+                .unwrap_or_else(|| "pending".into()),
+            self.startup_sweep_ms
+                .map(|ms| format!("{ms}ms"))
+                .unwrap_or_else(|| "pending".into()),
+            self.startup_icons_ms
+                .map(|ms| format!("{ms}ms"))
+                .unwrap_or_else(|| "pending".into()),
+            self.first_frame_ms
+                .map(|ms| format!("{ms}ms"))
+                .unwrap_or_else(|| "pending".into()),
+            self.startup_stage.min(3),
+        ));
+        lines.push(format!(
+            "Apps scroll: offset {:.0}, content {:.0}, view {:.0}, max_offset {:.0}, window row {}, momentum {}",
+            f32::from(self.drawer_scroll.offset().y),
+            self.drawer_content_h.get(),
+            self.drawer_view_h.get(),
+            f32::from(self.drawer_scroll.max_offset().y),
+            self.drawer_window_row,
+            self.momentum_list
+                .map(|kind| kind.label())
+                .unwrap_or("none"),
+        ));
+        for line in agent_platform_widget_diagnostics().lines() {
+            if !line.trim().is_empty() {
+                lines.push(format!("Widget platform: {line}"));
+            }
+        }
+        let grant_rows = agent_grant_rows(&self.agent_grants);
+        let grant_total: usize = grant_rows.iter().map(|(_, caps)| caps.len()).sum();
+        lines.push(format!(
+            "Agent: {} caller(s) with grants ({} capabilit{}), {} card(s), pending {}, undo {}, last action {}",
+            grant_rows.len(),
+            grant_total,
+            if grant_total == 1 { "y" } else { "ies" },
+            agent_cards_len(&self.agent_cards),
+            self.agent_pending
+                .as_ref()
+                .map(|pending| format!(
+                    "{} {}",
+                    pending.caller,
+                    agent_request_method(&pending.request)
+                ))
+                .unwrap_or_else(|| "none".into()),
+            if self.agent_undo.is_some() {
+                "available"
+            } else {
+                "none"
+            },
+            self.agent_last_action.as_deref().unwrap_or("none"),
+        ));
         lines
     }
 
@@ -5659,6 +7784,38 @@ impl Home {
             },
         );
         let diag_lines = self.diagnostics_lines();
+        // Settings search: filter whole sections by normalized
+        // keywords (same matching as Apps/widgets). Empty query
+        // shows everything, as before.
+        let q = &self.query;
+        let show_home = filter_matches(
+            q,
+            &["home screen layout columns rows grid dock labels icon shape themed drawer order settings icons"],
+        );
+        let show_accessibility =
+            filter_matches(q, &["accessibility reduce motion talkback options buttons"]);
+        let show_gestures = filter_matches(q, &["gestures swipe double tap long press"]);
+        let show_diagnostics = filter_matches(
+            q,
+            &["diagnostics touch wallpaper widget scroll back startup performance"],
+        );
+        let show_widgets = filter_matches(q, &["widgets badges notifications icon pack icons"]);
+        let show_search = filter_matches(q, &["search frequency ranking aliases"]);
+        let show_backup = filter_matches(
+            q,
+            &["backup export import restore undo wallpaper default home reset privacy system"],
+        );
+        let show_agent = filter_matches(q, &["agent access grants audit cards undo capability"]);
+        let show_profiles = filter_matches(q, &["profiles work private space pause"]);
+        let any_section = show_home
+            || show_accessibility
+            || show_gestures
+            || show_diagnostics
+            || show_widgets
+            || show_search
+            || show_backup
+            || show_agent
+            || show_profiles;
         let mut col = div()
             .id("settings-scroll")
             .flex()
@@ -5668,9 +7825,45 @@ impl Home {
             .pb_4()
             .overflow_y_scroll()
             .flex_1()
-            .child(self.heading("settings-title", "rustyhome Settings".into(), 1).text_lg())
-            .child(self.menu_row(
-                "set-cols".into(),
+            .child(
+                self.heading("settings-title", "rustyhome Settings".into(), 1)
+                    .text_lg(),
+            )
+            .child(self.filter_field("settings-search", "Search settings", cx));
+        if show_home {
+            col = col
+                .child(self.section_heading(
+                    "settings-home",
+                    "⌂",
+                    0x2563eb,
+                    "Home screen",
+                    2,
+                ))
+                .child(self.switch_row_icon(
+                    "set-settings-icons",
+                    "◆",
+                    0x2563eb,
+                    "Settings icons",
+                    self.shell_prefs.settings_icons,
+                    cx,
+                    |this, _cx| {
+                        this.shell_prefs.settings_icons =
+                            !this.shell_prefs.settings_icons;
+                        this.save_shell_prefs();
+                    },
+                ))
+                .child(
+                    self.label_node(
+                        "settings-icons-note",
+                        "Icon chips on Settings sections and rows. Stored on this device only; not part of backup export.".into(),
+                    )
+                    .text_xs()
+                    .text_color(rgb(0xd0d0d0)),
+                )
+                .child(self.menu_row_icon(
+                    "set-cols".into(),
+                    "▦",
+                    0x2563eb,
                 format!("Home columns: {} (tap to change)", g.cols),
                 cx,
                 |this, _cx| {
@@ -5684,8 +7877,10 @@ impl Home {
                     }
                 },
             ))
-            .child(self.menu_row(
+            .child(self.menu_row_icon(
                 "set-rows".into(),
+                "▦",
+                0x2563eb,
                 format!("Home rows: {} (tap to change)", g.rows),
                 cx,
                 |this, _cx| {
@@ -5698,8 +7893,10 @@ impl Home {
                     }
                 },
             ))
-            .child(self.menu_row(
+            .child(self.menu_row_icon(
                 "set-sort".into(),
+                "↕",
+                0x2563eb,
                 format!("Drawer order: {sort_label}"),
                 cx,
                 |this, _cx| {
@@ -5711,8 +7908,10 @@ impl Home {
                     this.save();
                 },
             ))
-            .child(self.switch_row(
+            .child(self.switch_row_icon(
                 "set-home-labels",
+                "Aa",
+                0x2563eb,
                 "Home labels",
                 self.settings.show_home_labels,
                 cx,
@@ -5721,8 +7920,10 @@ impl Home {
                     this.save();
                 },
             ))
-            .child(self.switch_row(
+            .child(self.switch_row_icon(
                 "set-drawer-labels",
+                "Aa",
+                0x2563eb,
                 "Drawer labels",
                 self.settings.show_drawer_labels,
                 cx,
@@ -5731,8 +7932,10 @@ impl Home {
                     this.save();
                 },
             ))
-            .child(self.menu_row(
+            .child(self.menu_row_icon(
                 "set-shape".into(),
+                "◆",
+                0x2563eb,
                 format!("Icon shape: {}", self.settings.icon_shape.as_str()),
                 cx,
                 |this, _cx| {
@@ -5747,8 +7950,10 @@ impl Home {
                     this.save();
                 },
             ))
-            .child(self.switch_row(
+            .child(self.switch_row_icon(
                 "set-themed",
+                "◆",
+                0x2563eb,
                 "Themed icons",
                 self.settings.themed_icons,
                 cx,
@@ -5758,8 +7963,10 @@ impl Home {
                     this.save();
                 },
             ))
-            .child(self.switch_row(
+            .child(self.switch_row_icon(
                 "set-options-buttons",
+                "⋯",
+                0x2563eb,
                 "Options buttons on icons (TalkBack menus)",
                 self.settings.show_options_buttons,
                 cx,
@@ -5769,9 +7976,20 @@ impl Home {
                     this.save();
                 },
             ))
-            .child(self.heading("settings-accessibility", "Accessibility".into(), 2))
-            .child(self.switch_row(
+            ;
+        }
+        if show_accessibility {
+            col = col.child(self.section_heading(
+                "settings-accessibility",
+                "Aa",
+                0x15803d,
+                "Accessibility",
+                2,
+            ))
+            .child(self.switch_row_icon(
                 "set-reduce-motion",
+                "◐",
+                0x15803d,
                 "Reduce motion",
                 self.shell_prefs.reduce_motion,
                 cx,
@@ -5792,7 +8010,16 @@ impl Home {
                 .text_xs()
                 .text_color(rgb(0xd0d0d0)),
             )
-            .child(self.heading("settings-gestures", "Gestures".into(), 2))
+            ;
+        }
+        if show_gestures {
+            col = col.child(self.section_heading(
+                "settings-gestures",
+                "↕",
+                0x7c3aed,
+                "Gestures",
+                2,
+            ))
             .child(
                 self.label_node(
                     "settings-gestures-note",
@@ -5801,8 +8028,10 @@ impl Home {
                 .text_xs()
                 .text_color(rgb(0xd0d0d0)),
             )
-            .child(self.menu_row(
+            .child(self.menu_row_icon(
                 "set-gesture-swipe-up".into(),
+                "↑",
+                0x7c3aed,
                 format!("Swipe up: {}", self.gestures.swipe_up.label()),
                 cx,
                 |this, _cx| {
@@ -5810,8 +8039,10 @@ impl Home {
                     this.save_gestures();
                 },
             ))
-            .child(self.menu_row(
+            .child(self.menu_row_icon(
                 "set-gesture-swipe-down".into(),
+                "↓",
+                0x7c3aed,
                 format!("Swipe down: {}", self.gestures.swipe_down.label()),
                 cx,
                 |this, _cx| {
@@ -5819,8 +8050,10 @@ impl Home {
                     this.save_gestures();
                 },
             ))
-            .child(self.menu_row(
+            .child(self.menu_row_icon(
                 "set-gesture-double-tap".into(),
+                "●",
+                0x7c3aed,
                 format!(
                     "Double-tap empty space: {}",
                     self.gestures.double_tap_empty.label()
@@ -5831,8 +8064,10 @@ impl Home {
                     this.save_gestures();
                 },
             ))
-            .child(self.menu_row(
+            .child(self.menu_row_icon(
                 "set-gesture-long-press".into(),
+                "●",
+                0x7c3aed,
                 format!(
                     "Long-press empty space: {}",
                     self.gestures.long_press_empty.label()
@@ -5843,20 +8078,24 @@ impl Home {
                     this.save_gestures();
                 },
             ))
-            .child(self.heading(
+            ;
+        }
+        if show_diagnostics {
+            col = col.child(self.section_heading(
                 "settings-touch-diagnostics",
-                "Touch, wallpaper & widget diagnostics".into(),
+                "≡",
+                0x475569,
+                "Touch, wallpaper & widget diagnostics",
                 2,
             ));
-        for (i, line) in diag_lines.iter().enumerate() {
-            col = col.child(
-                self.label_node(&format!("settings-diag-{i}"), line.clone())
-                    .text_xs()
-                    .text_color(rgb(0xd8d8d8)),
-            );
-        }
-        col = col
-            .child(self.chip_aria(
+            for (i, line) in diag_lines.iter().enumerate() {
+                col = col.child(
+                    self.label_node(&format!("settings-diag-{i}"), line.clone())
+                        .text_xs()
+                        .text_color(rgb(0xd8d8d8)),
+                );
+            }
+            col = col.child(self.chip_aria(
                 "settings-diag-clear",
                 "Clear diagnostics".into(),
                 "Clear touch diagnostics".into(),
@@ -5866,156 +8105,190 @@ impl Home {
                     this.tap_downs = 0;
                     this.momentum_ignored = 0;
                 },
-            ))
-            .child(self.menu_row(
-                "set-widgets".into(),
-                "Add widget…".into(),
-                cx,
-                |this, _cx| {
-                    this.load_widget_providers();
-                    this.screen = Screen::Widgets;
-                },
-            ))
-            .child(self.switch_row(
-                "set-badges",
-                "Notification badges (count only, on-device)",
-                self.settings.badges_enabled,
-                cx,
-                |this, _cx| {
-                    this.settings.badges_enabled = !this.settings.badges_enabled;
-                    if this.settings.badges_enabled
-                        && !platform::notification_access_enabled()
-                    {
+            ));
+        }
+        if show_widgets {
+            col = col
+                .child(self.section_heading(
+                    "settings-widgets-icons",
+                    "+",
+                    0xea580c,
+                    "Widgets, badges & icons",
+                    2,
+                ))
+                .child(self.menu_row_icon(
+                    "set-widgets".into(),
+                    "+",
+                    0xea580c,
+                    "Add widget…".into(),
+                    cx,
+                    |this, _cx| {
+                        this.open_widgets();
+                    },
+                ))
+                .child(self.switch_row_icon(
+                    "set-badges",
+                    "●",
+                    0xea580c,
+                    "Notification badges (count only, on-device)",
+                    self.settings.badges_enabled,
+                    cx,
+                    |this, _cx| {
+                        this.settings.badges_enabled = !this.settings.badges_enabled;
+                        if this.settings.badges_enabled && !platform::notification_access_enabled()
+                        {
+                            platform::open_notification_access_settings();
+                            this.set_status("Grant notification access for rustyhome badges");
+                        }
+                        this.badge_access = platform::notification_access_enabled();
+                        this.refresh_badges();
+                        this.save();
+                    },
+                ))
+                .child(self.menu_row_icon(
+                    "set-badge-style".into(),
+                    "●",
+                    0xea580c,
+                    format!(
+                        "Badge style: {}",
+                        if self.settings.badge_numbers {
+                            "number"
+                        } else {
+                            "dot"
+                        }
+                    ),
+                    cx,
+                    |this, _cx| {
+                        this.settings.badge_numbers = !this.settings.badge_numbers;
+                        this.save();
+                    },
+                ))
+                .child(self.menu_row_icon(
+                    "set-badge-access".into(),
+                    "●",
+                    0xea580c,
+                    format!(
+                        "Notification access: {}…",
+                        if self.badge_access {
+                            "granted"
+                        } else {
+                            "not granted"
+                        }
+                    ),
+                    cx,
+                    |_this, _cx| {
                         platform::open_notification_access_settings();
-                        this.set_status(
-                            "Grant notification access for rustyhome badges",
-                        );
-                    }
-                    this.badge_access = platform::notification_access_enabled();
-                    this.refresh_badges();
-                    this.save();
-                },
-            ))
-            .child(self.menu_row(
-                "set-badge-style".into(),
-                format!(
-                    "Badge style: {}",
-                    if self.settings.badge_numbers {
-                        "number"
-                    } else {
-                        "dot"
-                    }
-                ),
-                cx,
-                |this, _cx| {
-                    this.settings.badge_numbers = !this.settings.badge_numbers;
-                    this.save();
-                },
-            ))
-            .child(self.menu_row(
-                "set-badge-access".into(),
-                format!(
-                    "Notification access: {}…",
-                    if self.badge_access {
-                        "granted"
-                    } else {
-                        "not granted"
-                    }
-                ),
-                cx,
-                |_this, _cx| {
-                    platform::open_notification_access_settings();
-                },
-            ))
-            .child(self.menu_row(
-                "set-icon-pack".into(),
-                format!(
+                    },
+                ))
+                .child(self.menu_row_icon(
+                    "set-icon-pack".into(),
+                    "◆",
+                    0xea580c,
+                    format!(
                     "Icon pack: {}",
                     self.settings
                         .icon_pack
                         .clone()
                         .unwrap_or_else(|| "system".into())
                 ),
-                cx,
-                |this, _cx| {
-                    if this.icon_packs.is_empty() {
-                        this.icon_packs = platform::list_icon_packs();
-                    }
-                    // Cycle: system -> each pack -> system.
-                    let current = this.settings.icon_pack.clone();
-                    let next = match &current {
-                        None => this.icon_packs.first().map(|p| p.package.clone()),
-                        Some(cur) => {
-                            let idx = this
-                                .icon_packs
-                                .iter()
-                                .position(|p| &p.package == cur);
-                            match idx {
-                                Some(i) if i + 1 < this.icon_packs.len() => {
-                                    Some(this.icon_packs[i + 1].package.clone())
-                                }
-                                _ => None,
-                            }
+                    cx,
+                    |this, _cx| {
+                        if this.icon_packs.is_empty() {
+                            this.icon_packs = platform::list_icon_packs();
                         }
-                    };
-                    if this.icon_packs.is_empty() {
-                        this.set_status("No icon packs installed");
-                    }
-                    this.settings.icon_pack = next;
-                    this.refresh_icons();
-                    this.save();
-                },
+                        // Cycle: system -> each pack -> system.
+                        let current = this.settings.icon_pack.clone();
+                        let next = match &current {
+                            None => this.icon_packs.first().map(|p| p.package.clone()),
+                            Some(cur) => {
+                                let idx = this.icon_packs.iter().position(|p| &p.package == cur);
+                                match idx {
+                                    Some(i) if i + 1 < this.icon_packs.len() => {
+                                        Some(this.icon_packs[i + 1].package.clone())
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        };
+                        if this.icon_packs.is_empty() {
+                            this.set_status("No icon packs installed");
+                        }
+                        this.settings.icon_pack = next;
+                        this.refresh_icons();
+                        this.save();
+                    },
+                ));
+        }
+        if show_search {
+            col = col
+                .child(self.section_heading("settings-search", "⌕", 0x0f766e, "Search", 2))
+                .child(self.switch_row_icon(
+                    "set-frequency",
+                    "⌕",
+                    0x0f766e,
+                    "Rank search by launch frequency (on-device only, never exported)",
+                    self.frequency.is_enabled(),
+                    cx,
+                    |this, _cx| {
+                        let enable = !this.frequency.is_enabled();
+                        this.frequency.set_enabled(enable);
+                        // Off deletes the counts and the file.
+                        this.save_frequency();
+                        this.set_status(if enable {
+                            "Launch-frequency ranking on (counts stay on this device)"
+                        } else {
+                            "Launch-frequency ranking off, counts deleted"
+                        });
+                    },
+                ))
+                .child(self.menu_row_icon(
+                    "set-frequency-clear".into(),
+                    "✕",
+                    0x0f766e,
+                    format!(
+                        "Clear launch-frequency data ({} app(s) counted)",
+                        self.frequency.len()
+                    ),
+                    cx,
+                    |this, _cx| {
+                        this.frequency.clear();
+                        this.save_frequency();
+                        this.set_status("Launch-frequency data cleared");
+                    },
+                ));
+        }
+        if show_backup {
+            col = col.child(self.section_heading(
+                "settings-backup",
+                "↻",
+                0x92400e,
+                "Backup & system",
+                2,
             ))
-            .child(self.heading("settings-search", "Search".into(), 2))
-            .child(self.switch_row(
-                "set-frequency",
-                "Rank search by launch frequency (on-device only, never exported)",
-                self.frequency.is_enabled(),
-                cx,
-                |this, _cx| {
-                    let enable = !this.frequency.is_enabled();
-                    this.frequency.set_enabled(enable);
-                    // Off deletes the counts and the file.
-                    this.save_frequency();
-                    this.set_status(if enable {
-                        "Launch-frequency ranking on (counts stay on this device)"
-                    } else {
-                        "Launch-frequency ranking off, counts deleted"
-                    });
-                },
-            ))
-            .child(self.menu_row(
-                "set-frequency-clear".into(),
-                format!(
-                    "Clear launch-frequency data ({} app(s) counted)",
-                    self.frequency.len()
-                ),
-                cx,
-                |this, _cx| {
-                    this.frequency.clear();
-                    this.save_frequency();
-                    this.set_status("Launch-frequency data cleared");
-                },
-            ))
-            .child(self.heading("settings-backup", "Backup".into(), 2))
-            .child(self.menu_row(
+            .child(self.menu_row_icon(
                 "set-export-zip".into(),
+                "↑",
+                0x92400e,
                 "Export backup ZIP…".into(),
                 cx,
                 |this, _cx| {
                     this.export_backup(true);
                 },
             ))
-            .child(self.menu_row(
+            .child(self.menu_row_icon(
                 "set-export".into(),
+                "↑",
+                0x92400e,
                 "Export backup JSON…".into(),
                 cx,
                 |this, _cx| {
                     this.export_backup(false);
                 },
             ))
-            .child(self.switch_row(
+            .child(self.switch_row_icon(
                 "set-export-private",
+                "◐",
+                0x92400e,
                 "Include Private Space in export (warning: its package names will be in the file)",
                 self.include_private_in_export,
                 cx,
@@ -6028,8 +8301,10 @@ impl Home {
                     }
                 },
             ))
-            .child(self.menu_row(
+            .child(self.menu_row_icon(
                 "set-import-zip".into(),
+                "↓",
+                0x92400e,
                 "Import backup ZIP…".into(),
                 cx,
                 |this, _cx| {
@@ -6038,8 +8313,10 @@ impl Home {
                     }
                 },
             ))
-            .child(self.menu_row(
+            .child(self.menu_row_icon(
                 "set-import".into(),
+                "↓",
+                0x92400e,
                 "Import backup JSON…".into(),
                 cx,
                 |this, _cx| {
@@ -6048,11 +8325,16 @@ impl Home {
                     }
                 },
             ))
-            .child(self.menu_row("set-wallpaper".into(), "Wallpaper…".into(), cx, |_this, _cx| {
+            .child(self.menu_row_icon(
+                "set-wallpaper".into(),
+                "★",
+                0x92400e, "Wallpaper…".into(), cx, |_this, _cx| {
                 platform::open_wallpaper_picker();
             }))
-            .child(self.menu_row(
+            .child(self.menu_row_icon(
                 "set-default".into(),
+                "⌂",
+                0x92400e,
                 if self.home_held {
                     "Default home app: rustyhome".into()
                 } else {
@@ -6064,11 +8346,16 @@ impl Home {
                     this.home_held = platform::is_home_role_held();
                 },
             ))
-            .child(self.menu_row("set-home-settings".into(), "System home settings…".into(), cx, |_this, _cx| {
+            .child(self.menu_row_icon(
+                "set-home-settings".into(),
+                "⚙",
+                0x92400e, "System home settings…".into(), cx, |_this, _cx| {
                 platform::open_home_settings();
             }))
-            .child(self.menu_row(
+            .child(self.menu_row_icon(
                 "set-reset".into(),
+                "↻",
+                0xb91c1c,
                 if self.reset_armed {
                     "Tap again to confirm reset (layout and widgets are removed)".into()
                 } else {
@@ -6118,60 +8405,95 @@ impl Home {
                 .text_color(rgb(0xd0d0d0)),
             )
             ;
-        if self.undo_available {
-            col = col
-                .child(self.menu_row(
-                    "set-undo-import".into(),
-                    "Undo last import".into(),
+        }
+        if show_agent {
+            col = self.render_agent_settings(col, cx);
+        }
+        if show_backup {
+            if self.undo_available {
+                col = col
+                    .child(self.menu_row_icon(
+                        "set-undo-import".into(),
+                        "←",
+                        0x92400e,
+                        "Undo last import".into(),
+                        cx,
+                        |this, _cx| {
+                            this.undo_import();
+                        },
+                    ))
+                    .child(self.menu_row_icon(
+                        "set-dismiss-undo".into(),
+                        "✕",
+                        0x92400e,
+                        "Dismiss import undo".into(),
+                        cx,
+                        |this, _cx| {
+                            this.dismiss_undo();
+                        },
+                    ));
+            }
+            if !self.pending_rebind.is_empty() {
+                col = col.child(self.menu_row_icon(
+                    "set-rebind".into(),
+                    "+",
+                    0xea580c,
+                    format!(
+                        "Restore {} widget(s) from import…",
+                        self.pending_rebind.len()
+                    ),
                     cx,
                     |this, _cx| {
-                        this.undo_import();
-                    },
-                ))
-                .child(self.menu_row(
-                    "set-dismiss-undo".into(),
-                    "Dismiss import undo".into(),
-                    cx,
-                    |this, _cx| {
-                        this.dismiss_undo();
+                        this.screen = Screen::Home;
+                        this.rebind_prompt_open = true;
                     },
                 ));
-        }
-        if !self.pending_rebind.is_empty() {
-            col = col.child(self.menu_row(
-                "set-rebind".into(),
-                format!(
-                    "Restore {} widget(s) from import…",
-                    self.pending_rebind.len()
-                ),
-                cx,
-                |this, _cx| {
-                    this.screen = Screen::Home;
-                    this.rebind_prompt_open = true;
-                },
-            ));
-        }
-        if let Some(report) = &self.import_report {
-            col = col.child(
-                self.label_node("settings-import-report", format!("Last import: {report}"))
-                    .text_xs()
-                    .text_color(rgb(0xd0d0d0)),
-            );
+            }
+            if let Some(report) = &self.import_report {
+                col = col.child(
+                    self.label_node("settings-import-report", format!("Last import: {report}"))
+                        .text_xs()
+                        .text_color(rgb(0xd0d0d0)),
+                );
+            }
         }
         let managed = self.managed_profiles();
-        if !managed.is_empty() {
-            col = col.child(self.heading("settings-profiles", "Profiles".into(), 2));
+        if show_profiles && !managed.is_empty() {
+            col =
+                col.child(self.section_heading("settings-profiles", "◐", 0x334155, "Profiles", 2));
+            for (profile, paused, label) in managed.iter().cloned() {
+                col = col.child(self.switch_row_icon(
+                    &format!("set-profile-{}", profile.0),
+                    "◐",
+                    0x334155,
+                    &label,
+                    !paused,
+                    cx,
+                    move |this, _cx| {
+                        this.toggle_profile_paused(profile, paused);
+                    },
+                ));
+            }
         }
-        for (profile, paused, label) in managed.iter().cloned() {
-            col = col.child(self.switch_row(
-                &format!("set-profile-{}", profile.0),
-                &label,
-                !paused,
-                cx,
-                move |this, _cx| {
-                    this.toggle_profile_paused(profile, paused);
-                },
-            ));
+        if !self.query.is_empty() && !any_section {
+            col = col
+                .child(
+                    self.label_node(
+                        "settings-no-match",
+                        format!("No settings match \u{201c}{}\u{201d}", self.query),
+                    )
+                    .py_8()
+                    .text_center()
+                    .text_color(rgb(0xd8d8d8)),
+                )
+                .child(self.chip(
+                    "settings-clear-filter",
+                    "Clear filter".into(),
+                    cx,
+                    |this, _cx| {
+                        this.query.clear();
+                    },
+                ));
         }
         col = col
             .child(self.chip("settings-close", "Back".into(), cx, |this, _cx| {
@@ -6182,7 +8504,194 @@ impl Home {
         self.scrollable(col, "Settings".into(), self.settings_scroll.clone(), cx)
     }
 
+    /// Settings "Agent access": what the local agent interface is,
+    /// standing grants with per-capability revoke, one-step undo,
+    /// agent cards with remove, and the recent audit trail.
+    fn render_agent_settings(
+        &self,
+        mut col: gpui::Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        col = col
+            .child(self.section_heading(
+                "settings-agent",
+                "✦",
+                0x4f46e5,
+                "Agent access",
+                2,
+            ))
+            .child(
+                self.label_node(
+                    "settings-agent-note",
+                    "Apps on this device can ask rustyhome to change your home screen through a local agent interface. It is local-only: rustyhome has no internet permission and nothing leaves the device. Every request needs your approval unless you always allow that capability for that app. Requests are recorded in the audit list below, and the last change can be undone.".into(),
+                )
+                .text_xs()
+                .text_color(rgb(0xd0d0d0)),
+            );
+        if let Some(pending) = &self.agent_pending {
+            col = col.child(
+                self.label_node(
+                    "settings-agent-pending",
+                    format!(
+                        "Waiting for your decision: {} wants {} ({}).",
+                        pending.caller,
+                        agent_capability_label(&pending.capability),
+                        agent_request_method(&pending.request)
+                    ),
+                )
+                .text_xs()
+                .text_color(rgb(0xffd479)),
+            );
+        }
+        let grant_rows = agent_grant_rows(&self.agent_grants);
+        if grant_rows.is_empty() {
+            col = col.child(
+                self.label_node(
+                    "settings-agent-grants-empty",
+                    "No app has standing agent access.".into(),
+                )
+                .text_xs()
+                .text_color(rgb(0xd0d0d0)),
+            );
+        }
+        for (caller, capabilities) in &grant_rows {
+            col = col.child(
+                self.label_node(&format!("settings-agent-grant-{caller}"), caller.clone())
+                    .text_sm(),
+            );
+            for capability in capabilities {
+                let label = agent_capability_label(capability);
+                let revoke_caller = caller.clone();
+                let revoke_capability = *capability;
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            self.label_node(
+                                &format!("settings-agent-cap-{caller}-{label}"),
+                                label.clone(),
+                            )
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgb(0xd8d8d8)),
+                        )
+                        .child(self.chip_aria(
+                            &format!("settings-agent-revoke-{caller}-{label}"),
+                            "Revoke".into(),
+                            format!("Revoke {label} for {caller}"),
+                            cx,
+                            move |this, _cx| {
+                                agent_grants_revoke(
+                                    &mut this.agent_grants,
+                                    &revoke_caller,
+                                    &revoke_capability,
+                                );
+                                this.save_agent_grants();
+                                this.set_status(format!(
+                                    "Agent access revoked for {revoke_caller}"
+                                ));
+                            },
+                        )),
+                );
+            }
+        }
+        if let Some(last) = &self.agent_last_action {
+            col = col.child(
+                self.label_node("settings-agent-last", format!("Last agent change: {last}"))
+                    .text_xs()
+                    .text_color(rgb(0xd0d0d0)),
+            );
+        }
+        if let Some(undo) = &self.agent_undo {
+            col = col.child(self.menu_row(
+                "settings-agent-undo".into(),
+                format!("Undo last agent change ({})", undo.description),
+                cx,
+                |this, _cx| {
+                    this.undo_agent_change();
+                },
+            ));
+        } else {
+            col = col.child(
+                self.label_node(
+                    "settings-agent-undo-none",
+                    "No agent change to undo.".into(),
+                )
+                .text_xs()
+                .text_color(rgb(0xd0d0d0)),
+            );
+        }
+        let cards = agent_card_views(&self.agent_cards);
+        col = col.child(
+            self.label_node(
+                "settings-agent-cards",
+                format!("Agent cards ({})", cards.len()),
+            )
+            .text_sm(),
+        );
+        for (ci, card) in cards.iter().enumerate() {
+            let remove_id = card.id.clone();
+            let remove_title = card.title.clone();
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        self.label_node(
+                            &format!("settings-agent-card-{ci}"),
+                            format!("{} · via {}", card.title, card.owner),
+                        )
+                        .flex_1()
+                        .text_xs()
+                        .text_color(rgb(0xd8d8d8)),
+                    )
+                    .child(self.chip_aria(
+                        &format!("settings-agent-card-remove-{ci}"),
+                        "Remove".into(),
+                        format!("Remove card {remove_title}"),
+                        cx,
+                        move |this, _cx| {
+                            this.remove_agent_card(&remove_id);
+                        },
+                    )),
+            );
+        }
+        col = col.child(
+            self.label_node("settings-agent-audit", "Recent agent requests".into())
+                .text_sm(),
+        );
+        let audit_lines = agent_audit_lines(&self.agent_audit, 10);
+        if audit_lines.is_empty() {
+            col = col.child(
+                self.label_node(
+                    "settings-agent-audit-empty",
+                    "No agent requests yet.".into(),
+                )
+                .text_xs()
+                .text_color(rgb(0xd0d0d0)),
+            );
+        }
+        for (i, line) in audit_lines.iter().enumerate() {
+            col = col.child(
+                self.label_node(&format!("settings-agent-audit-{i}"), line.clone())
+                    .text_xs()
+                    .text_color(rgb(0xd8d8d8)),
+            );
+        }
+        col
+    }
+
     fn render_widgets(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let providers: Vec<&platform::WidgetProvider> = self
+            .widget_providers
+            .iter()
+            .filter(|provider| filter_matches(&self.query, &[&provider.label, &provider.package]))
+            .collect();
         let mut col = div()
             .id("widgets-scroll")
             .flex()
@@ -6196,10 +8705,14 @@ impl Home {
                 self.heading("widgets-title", "Add widget".into(), 1)
                     .text_lg(),
             )
+            .child(self.filter_field("widgets-search", "Search widgets", cx))
             .child(
                 self.label_node(
                     "widgets-note",
-                    "Widgets run in their own app; rustyhome only hosts them.".into(),
+                    format!(
+                        "{} widget(s) · Widgets run in their own app; rustyhome only hosts them.",
+                        providers.len()
+                    ),
                 )
                 .text_xs()
                 .text_color(rgb(0xd0d0d0)),
@@ -6211,8 +8724,27 @@ impl Home {
                     .text_center()
                     .text_color(rgb(0xd8d8d8)),
             );
+        } else if providers.is_empty() {
+            col = col
+                .child(
+                    self.label_node(
+                        "widgets-no-match",
+                        format!("No widgets match \u{201c}{}\u{201d}", self.query),
+                    )
+                    .py_8()
+                    .text_center()
+                    .text_color(rgb(0xd8d8d8)),
+                )
+                .child(self.chip(
+                    "widgets-clear-filter",
+                    "Clear filter".into(),
+                    cx,
+                    |this, _cx| {
+                        this.query.clear();
+                    },
+                ));
         }
-        for provider in &self.widget_providers {
+        for provider in providers {
             let (span_cols, span_rows) = Self::widget_span(provider, self.layout.grid);
             let label = format!(
                 "{} · {}×{} · {}",
@@ -6255,7 +8787,10 @@ impl Home {
             })));
         }
         let col = col.child(self.chip("widgets-close", "Back".into(), cx, |this, _cx| {
-            this.screen = Screen::Home;
+            this.query.clear();
+            this.search_focused = false;
+            platform::hide_keyboard();
+            this.screen = Screen::Settings;
         }));
         self.scrollable(col, "Add widget".into(), self.widgets_scroll.clone(), cx)
     }
@@ -6266,7 +8801,7 @@ impl Home {
             .as_ref()
             .map(|a| self.label_of(a))
             .unwrap_or_default();
-        let query = self.query.to_lowercase();
+        let query = self.query.clone();
         let mut col = div()
             .id("override-scroll")
             .flex()
@@ -6280,31 +8815,7 @@ impl Home {
                 self.heading("override-title", format!("Icon for {app_label}"), 1)
                     .text_lg(),
             )
-            .child(
-                div()
-                    .id("override-search")
-                    .role(gpui::Role::SearchInput)
-                    .aria_label("Filter icons")
-                    .aria_value(self.query.clone())
-                    .aria_placeholder("Filter icons")
-                    .min_h(px(48.0))
-                    .flex()
-                    .items_center()
-                    .px_4()
-                    .py_3()
-                    .rounded_full()
-                    .bg(rgba(0xffffff2e))
-                    .text_color(rgb(0xffffff))
-                    .child(if self.query.is_empty() {
-                        "Filter icons…".to_string()
-                    } else {
-                        self.query.clone()
-                    })
-                    .on_click(cx.listener(|_this, _ev, _win, cx| {
-                        platform::show_keyboard();
-                        cx.notify();
-                    })),
-            )
+            .child(self.filter_field("override-search", "Filter icons", cx))
             .child(self.menu_row(
                 "override-clear".into(),
                 "Use pack default".into(),
@@ -6325,7 +8836,7 @@ impl Home {
             if shown >= 200 {
                 break;
             }
-            if !query.is_empty() && !name.to_lowercase().contains(&query) {
+            if !filter_matches(&query, &[name]) {
                 continue;
             }
             shown += 1;
@@ -6347,19 +8858,21 @@ impl Home {
                 },
             ));
         }
-        if !self.query.is_empty() {
-            col = col.child(self.chip(
-                "override-clear-query",
-                "Clear filter".into(),
-                cx,
-                |this, _cx| {
-                    this.query.clear();
-                },
-            ));
+        if shown == 0 && !self.query.is_empty() {
+            col = col.child(
+                self.label_node(
+                    "override-no-match",
+                    format!("No icons match \u{201c}{}\u{201d}", self.query),
+                )
+                .py_8()
+                .text_center()
+                .text_color(rgb(0xd8d8d8)),
+            );
         }
         let col = col.child(self.chip("override-close", "Back".into(), cx, |this, _cx| {
-            this.screen = Screen::Home;
+            this.screen = Screen::Settings;
             this.query.clear();
+            this.search_focused = false;
             platform::hide_keyboard();
         }));
         self.scrollable(col, "Icon picker".into(), self.override_scroll.clone(), cx)
@@ -6919,6 +9432,17 @@ impl Home {
         let cols = self.layout.grid.cols.max(4);
         let cw = (self.viewport.0 - 64.0) / cols as f32;
         let renaming = self.rename_folder == Some(id);
+        // Large folders get the shared filter field; small ones
+        // stay a plain grid (no chrome for a handful of apps).
+        let show_filter = items.len() > 12;
+        let items: Vec<AppId> = if show_filter {
+            items
+                .into_iter()
+                .filter(|app| filter_matches(&self.query, &[&self.label_of(app), &app.package]))
+                .collect()
+        } else {
+            items
+        };
         let mut grid = div()
             .id("folder-grid")
             .role(gpui::Role::Group)
@@ -7017,6 +9541,21 @@ impl Home {
                     ),
             );
         }
+        let mut panel = panel;
+        if show_filter {
+            panel = panel.child(self.filter_field("folder-search", "Search folder", cx));
+            if items.is_empty() {
+                panel = panel.child(
+                    self.label_node(
+                        "folder-no-match",
+                        format!("No apps match \u{201c}{}\u{201d}", self.query),
+                    )
+                    .py_4()
+                    .text_center()
+                    .text_color(rgb(0xd8d8d8)),
+                );
+            }
+        }
         let panel = panel.child(grid).child(self.chip_aria(
             "folder-close",
             "Close".into(),
@@ -7086,8 +9625,7 @@ impl Home {
                 cx,
                 |this, _cx| {
                     this.home_options = false;
-                    this.load_widget_providers();
-                    this.screen = Screen::Widgets;
+                    this.open_widgets();
                 },
             ))
             .child(self.menu_row(
@@ -7575,7 +10113,8 @@ impl Render for Home {
                 || self.widget_menu.is_some()
                 || self.pin_prompt.is_some()
                 || self.alias_edit.is_some()
-                || self.rebind_prompt_open)
+                || self.rebind_prompt_open
+                || self.agent_pending.is_some())
         {
             self.close_widget_editor();
         }
@@ -7586,6 +10125,25 @@ impl Render for Home {
 
         if !self.poll_started {
             self.poll_started = true;
+            // Deferred startup stages, one per tick after the
+            // first frame, re-rendering as each lands (icons
+            // pop in, then search shortcuts, then pack icons).
+            cx.spawn(async move |weak, cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let done = weak
+                    .update(cx, |this, cx| {
+                        let done = this.step_startup();
+                        cx.notify();
+                        done
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            })
+            .detach();
             cx.spawn(async move |weak, cx| loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
@@ -7623,15 +10181,7 @@ impl Render for Home {
         // editor over both, leaves nothing traversable or painted
         // behind its scrim. Visual cost: wallpaper + scrim only
         // behind the panel.
-        let modal = topmost_modal(ModalFlags {
-            home_options: self.home_options,
-            alias_editor: self.alias_edit.is_some(),
-            rebind_prompt: self.rebind_prompt_open && !self.pending_rebind.is_empty(),
-            pin_prompt: self.pin_prompt.is_some(),
-            widget_menu: self.widget_menu.is_some(),
-            menu: self.menu.is_some(),
-            folder: self.open_folder.is_some(),
-        });
+        let modal = topmost_modal(self.modal_flags());
         let overlay_open = modal.is_some();
         let body: gpui::AnyElement = if overlay_open {
             div().flex_1().into_any_element()
@@ -7741,6 +10291,7 @@ impl Render for Home {
             // Exactly one overlay renders: the topmost. Lower
             // layers stay in state and reappear when it closes.
             let panel: gpui::AnyElement = match layer {
+                ModalLayer::AgentPrompt => self.render_agent_prompt(cx).into_any_element(),
                 ModalLayer::Folder => {
                     let fid = self.open_folder.expect("folder layer implies open folder");
                     self.render_folder_overlay(fid, cx).into_any_element()
@@ -7942,6 +10493,36 @@ impl Render for Home {
             );
         }
         if let Some(drag) = &self.drag {
+            // Drop-target cell highlight (home grid or dock),
+            // under the ghost. Occupied targets highlight too:
+            // dropping there folders/swaps.
+            if self.screen == Screen::Home {
+                if let Some(loc) = self.loc_at(drag.pos) {
+                    let (tx, ty, tw, th) = match loc {
+                        Loc::Home { col, row, .. } => (
+                            16.0 + col as f32 * self.cell_w(),
+                            self.grid_top() + row as f32 * self.cell_h(),
+                            self.cell_w(),
+                            self.cell_h(),
+                        ),
+                        Loc::Dock { slot } => {
+                            let slot_w =
+                                (self.viewport.0 - 32.0) / self.layout.grid.dock_slots as f32;
+                            (16.0 + slot as f32 * slot_w, self.dock_top(), slot_w, DOCK_H)
+                        }
+                    };
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(tx + 4.0))
+                            .top(px(ty + 4.0))
+                            .w(px((tw - 8.0).max(1.0)))
+                            .h(px((th - 8.0).max(1.0)))
+                            .rounded_2xl()
+                            .bg(rgba(0x8ab4f866)),
+                    );
+                }
+            }
             let ghost = match &drag.placement {
                 Placement::App(app) => self.icon_el(app, 56.0),
                 Placement::Folder(id) => self.folder_icon_el(*id, 56.0),
@@ -8301,6 +10882,7 @@ mod tests {
         };
         assert_eq!(topmost_modal(flags), Some(ModalLayer::Folder));
         let flags = ModalFlags {
+            agent_prompt: false,
             home_options: true,
             alias_editor: true,
             rebind_prompt: true,
@@ -8310,7 +10892,14 @@ mod tests {
             folder: true,
         };
         assert_eq!(topmost_modal(flags), Some(ModalLayer::HomeOptions));
+        // The agent approval prompt outranks every other layer.
         let flags = ModalFlags {
+            agent_prompt: true,
+            ..flags
+        };
+        assert_eq!(topmost_modal(flags), Some(ModalLayer::AgentPrompt));
+        let flags = ModalFlags {
+            agent_prompt: false,
             home_options: false,
             alias_editor: false,
             ..flags
@@ -8319,14 +10908,196 @@ mod tests {
     }
 
     #[test]
+    fn base64_decode_vectors() {
+        assert_eq!(base64_decode("").unwrap(), b"");
+        assert_eq!(base64_decode("TWFu").unwrap(), b"Man");
+        assert_eq!(base64_decode("TWE=").unwrap(), b"Ma");
+        assert_eq!(base64_decode("TQ==").unwrap(), b"M");
+        assert_eq!(base64_decode("TWE").unwrap(), b"Ma");
+        // URL-safe alphabet.
+        assert_eq!(base64_decode("-_8=").unwrap(), vec![251, 255]);
+        assert!(base64_decode("T*Fu").is_err());
+        assert!(base64_decode("T").is_err());
+        assert!(base64_decode("TQ==QQ").is_err());
+        assert!(base64_decode("TQ===").is_err());
+    }
+
+    #[test]
+    fn back_decision_layer_stack() {
+        let home = BackState {
+            screen: Some(Screen::Home),
+            ..Default::default()
+        };
+        // Home root: Back never closes the launcher.
+        assert_eq!(back_decision(home), BackAction::Noop);
+        // Screen stack.
+        assert_eq!(
+            back_decision(BackState {
+                screen: Some(Screen::Drawer),
+                ..Default::default()
+            }),
+            BackAction::GoHome
+        );
+        assert_eq!(
+            back_decision(BackState {
+                screen: Some(Screen::Settings),
+                ..Default::default()
+            }),
+            BackAction::GoHome
+        );
+        assert_eq!(
+            back_decision(BackState {
+                screen: Some(Screen::Widgets),
+                ..Default::default()
+            }),
+            BackAction::GoSettings
+        );
+        assert_eq!(
+            back_decision(BackState {
+                screen: Some(Screen::OverridePicker),
+                ..Default::default()
+            }),
+            BackAction::GoSettings
+        );
+        // Agent prompt denies first, over everything.
+        assert_eq!(
+            back_decision(BackState {
+                agent_pending: true,
+                menu: true,
+                open_folder: true,
+                screen: Some(Screen::Settings),
+                ..Default::default()
+            }),
+            BackAction::DenyAgentPrompt
+        );
+        // Menu over folder: close the menu, folder stays.
+        assert_eq!(
+            back_decision(BackState {
+                menu: true,
+                open_folder: true,
+                ..home
+            }),
+            BackAction::CloseMenu
+        );
+        // Folder rename cancels before the folder closes.
+        assert_eq!(
+            back_decision(BackState {
+                rename_folder: true,
+                open_folder: true,
+                ..home
+            }),
+            BackAction::CancelFolderRename
+        );
+        assert_eq!(
+            back_decision(BackState {
+                open_folder: true,
+                ..home
+            }),
+            BackAction::CloseFolder
+        );
+        // Dialogs/prompts and the widget editor cancel in place,
+        // even over a non-home screen.
+        for (state, expected) in [
+            (
+                BackState {
+                    home_options: true,
+                    ..home
+                },
+                BackAction::CloseHomeOptions,
+            ),
+            (
+                BackState {
+                    widget_editor: true,
+                    ..home
+                },
+                BackAction::CancelWidgetEditor,
+            ),
+            (
+                BackState {
+                    alias_editor: true,
+                    screen: Some(Screen::Drawer),
+                    ..Default::default()
+                },
+                BackAction::CloseAliasEditor,
+            ),
+            (
+                BackState {
+                    rebind_prompt: true,
+                    ..home
+                },
+                BackAction::DeferRebindPrompt,
+            ),
+            (
+                BackState {
+                    pin_prompt: true,
+                    ..home
+                },
+                BackAction::DeclinePinPrompt,
+            ),
+            (
+                BackState {
+                    widget_menu: true,
+                    ..home
+                },
+                BackAction::CloseWidgetMenu,
+            ),
+            (
+                BackState {
+                    drag: true,
+                    screen: Some(Screen::Drawer),
+                    ..Default::default()
+                },
+                BackAction::CancelDrag,
+            ),
+        ] {
+            assert_eq!(back_decision(state), expected);
+        }
+    }
+
+    #[test]
+    fn drag_pan_logic() {
+        assert!(!drag_should_start(0.0, 0.0));
+        assert!(!drag_should_start(18.0, 0.0));
+        assert!(drag_should_start(19.0, 0.0));
+        assert!(drag_should_start(13.0, 13.0));
+        assert_eq!(
+            drag_pos_from_pan((100.0, 200.0), 30.0, -50.0),
+            (130.0, 150.0)
+        );
+        assert_eq!(drag_pos_from_pan((100.0, 200.0), 0.0, 0.0), (100.0, 200.0));
+    }
+
+    #[test]
+    fn filter_matches_normalized_tokens() {
+        assert!(filter_matches("", &["anything"]));
+        assert!(filter_matches("  ", &["anything"]));
+        assert!(filter_matches("clock", &["Clock", "com.example.clock"]));
+        assert!(filter_matches(
+            "CLOCK widget",
+            &["Clock widget", "com.example"]
+        ));
+        assert!(filter_matches("zegar", &["Zegar \u{2014} widget"]));
+        // Diacritic folding like Apps search (Polish first-class).
+        assert!(filter_matches("lodz", &["\u{141}\u{f3}d\u{17a}"]));
+        assert!(!filter_matches("clock missing", &["Clock", "com.example"]));
+        assert!(!filter_matches("xyz", &["Clock"]));
+    }
+
+    #[test]
     fn shell_prefs_round_trip_and_defaults() {
-        // Default is motion as before (G15 setting, opt-in).
+        // Default is motion as before (G15 setting, opt-in);
+        // Settings icons are on by default.
         assert!(!ShellPrefs::default().reduce_motion);
+        assert!(ShellPrefs::default().settings_icons);
         let prefs = ShellPrefs {
             reduce_motion: true,
+            settings_icons: false,
         };
         assert_eq!(ShellPrefs::decode(&prefs.encode()), prefs);
         assert!(ShellPrefs::decode("reduce_motion=true\n").reduce_motion);
+        // Old files without the key keep icons on.
+        assert!(ShellPrefs::decode("reduce_motion=1\n").settings_icons);
+        assert!(!ShellPrefs::decode("settings_icons=0\n").settings_icons);
         // Unknown keys/values keep defaults, never guess.
         assert!(!ShellPrefs::decode("future=1\nreduce_motion=bogus\n").reduce_motion);
         assert!(!ShellPrefs::decode("").reduce_motion);
@@ -8493,34 +11264,49 @@ mod tests {
         let down = GestureAction::Notifications;
         // Swipe up / down fire the configured actions.
         assert_eq!(
-            pan_decision(true, false, false, 0.0, -80.0, up, down),
+            pan_decision(true, false, false, 0.0, -80.0, 0.0, up, down),
             Some(PanAction::Gesture(GestureAction::OpenDrawer))
         );
         assert_eq!(
-            pan_decision(true, false, false, 0.0, 80.0, up, down),
+            pan_decision(true, false, false, 0.0, 80.0, 0.0, up, down),
             Some(PanAction::Gesture(GestureAction::Notifications))
         );
         // Horizontal pans turn pages.
         assert_eq!(
-            pan_decision(true, false, false, -60.0, 0.0, up, down),
+            pan_decision(true, false, false, -60.0, 0.0, 0.0, up, down),
             Some(PanAction::NextPage)
         );
         assert_eq!(
-            pan_decision(true, false, false, 60.0, 0.0, up, down),
+            pan_decision(true, false, false, 60.0, 0.0, 0.0, up, down),
             Some(PanAction::PreviousPage)
         );
         // Below threshold / diagonal-ambiguous: nothing.
-        assert_eq!(pan_decision(true, false, false, 0.0, -40.0, up, down), None);
-        assert_eq!(pan_decision(true, false, false, -40.0, 0.0, up, down), None);
+        assert_eq!(
+            pan_decision(true, false, false, 0.0, -40.0, 0.0, up, down),
+            None
+        );
+        assert_eq!(
+            pan_decision(true, false, false, -40.0, 0.0, 0.0, up, down),
+            None
+        );
         // Action set to Nothing: vertical pan does not fall
         // through to a page turn.
         assert_eq!(
-            pan_decision(true, false, false, 0.0, -80.0, GestureAction::None, down),
+            pan_decision(
+                true,
+                false,
+                false,
+                0.0,
+                -80.0,
+                0.0,
+                GestureAction::None,
+                down
+            ),
             None
         );
         // List screens never hijack pans.
         assert_eq!(
-            pan_decision(false, false, false, 0.0, -200.0, up, down),
+            pan_decision(false, false, false, 0.0, -200.0, 0.0, up, down),
             None
         );
     }
@@ -8529,15 +11315,62 @@ mod tests {
     fn pan_decision_drawer_close_only_at_top() {
         let up = GestureAction::OpenDrawer;
         let down = GestureAction::Notifications;
+        // At the top from the start, deliberate overscroll closes.
         assert_eq!(
-            pan_decision(false, true, true, 0.0, 120.0, up, down),
+            pan_decision(false, true, true, 0.0, 120.0, 120.0, up, down),
             Some(PanAction::CloseDrawer)
         );
-        // Scrolled list: pull-down is list scrolling, not close.
-        assert_eq!(pan_decision(false, true, false, 0.0, 120.0, up, down), None);
-        // Upward / short pans in Apps do nothing.
-        assert_eq!(pan_decision(false, true, true, 0.0, -120.0, up, down), None);
-        assert_eq!(pan_decision(false, true, true, 0.0, 60.0, up, down), None);
+        // Scrolled list: pull-down is list scrolling, not close,
+        // however much overscroll accumulates after reaching top.
+        assert_eq!(
+            pan_decision(false, true, false, 0.0, 400.0, 200.0, up, down),
+            None
+        );
+        // Total travel past the threshold is not enough: only
+        // overscroll past the top counts (pan scrolled up first,
+        // then back: dy large, overscroll small).
+        assert_eq!(
+            pan_decision(false, true, true, 0.0, 300.0, 40.0, up, down),
+            None
+        );
+        // Upward pans in Apps scroll the list, never close.
+        assert_eq!(
+            pan_decision(false, true, true, 0.0, -120.0, 0.0, up, down),
+            None
+        );
+        // Short overscroll does not close.
+        assert_eq!(
+            pan_decision(false, true, true, 0.0, 60.0, 60.0, up, down),
+            None
+        );
+        // Horizontal-dominant pans are ignored in Apps.
+        assert_eq!(
+            pan_decision(false, true, true, 200.0, 120.0, 120.0, up, down),
+            None
+        );
+    }
+
+    #[test]
+    fn list_scroll_offset_clamps_and_tracks_finger() {
+        // Finger up scrolls down: offset decreases from start.
+        assert_eq!(list_scroll_offset(0.0, -200.0, -1000.0), -200.0);
+        assert_eq!(list_scroll_offset(-200.0, -50.0, -1000.0), -250.0);
+        // Finger down scrolls back toward the top, clamped at 0.
+        assert_eq!(list_scroll_offset(-200.0, 150.0, -1000.0), -50.0);
+        assert_eq!(list_scroll_offset(-200.0, 400.0, -1000.0), 0.0);
+        // Bottom clamp.
+        assert_eq!(list_scroll_offset(-900.0, -400.0, -1000.0), -1000.0);
+        // Content shorter than the view: no scrolling at all.
+        assert_eq!(list_scroll_offset(0.0, -400.0, 0.0), 0.0);
+        // Overscroll is only the travel past the top.
+        assert_eq!(list_overscroll_dy(0.0, 120.0), 120.0);
+        assert_eq!(list_overscroll_dy(-200.0, 250.0), 50.0);
+        assert_eq!(list_overscroll_dy(-200.0, 100.0), 0.0);
+        assert_eq!(list_overscroll_dy(0.0, -120.0), 0.0);
+        // Min offset: larger of stored geometry / GPUI max_offset.
+        assert_eq!(scroll_min_offset(2000.0, 800.0, 0.0), -1200.0);
+        assert_eq!(scroll_min_offset(2000.0, 800.0, 1500.0), -1500.0);
+        assert_eq!(scroll_min_offset(500.0, 800.0, 0.0), 0.0);
     }
 
     #[test]
