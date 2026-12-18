@@ -128,6 +128,7 @@ widget/wallpaper failure.
 | # | Exact steps | PASS looks like |
 |---|---|---|
 | F1 | Open Apps, swipe up/down through the list, flick for momentum | List scrolls and coasts; pull down at top closes Apps |
+| F1b | After F1, open Settings → Diagnostics, read the Apps scroll/pan lines | `Apps pan: N event(s), M pan start(s), 0 blocked`, last offset moved (e.g. `0->-600`); `Apps scroll` min_offset is about -(content-view), not ~-200. If blocked > 0, the line names the gate |
 | F2 | Back button and back gesture from Apps, Settings, folder, menu; Back on home | Goes back a layer each time, never closes rustyhome; home Back does nothing |
 | F3 | Long-press icon, drag to another cell/page edge/dock, drop; drag from Apps to home; Back mid-drag | Icon follows finger, target highlights, drop applies; Back cancels |
 | F4 | Widget picker search field: type part of a widget/app name | List filters; clear restores; empty state when no match |

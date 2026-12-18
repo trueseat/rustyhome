@@ -962,15 +962,29 @@ fn pan_decision(
     None
 }
 
-/// Which scrollable list a touch pan drives manually. GPUI's
-/// overflow containers only consume a `ScrollEvent` when their
-/// hitbox is in the mouse hit test, which touch pans do not
-/// update (0.6.0 device report: "Scrolling in apps is not
-/// working" — the root pan accumulator saw every event, the
-/// drawer grid saw none, its offset never moved). The root pan
-/// handler therefore drives the visible list's `ScrollHandle`
-/// itself, absolutely from the pan-start offset, so a container
-/// that does also consume the event cannot double-apply it.
+/// Which scrollable list a touch pan drives manually. The root
+/// pan handler drives the visible list itself, absolutely from
+/// the pan-start offset, so a container that does also consume
+/// the event cannot double-apply it.
+///
+/// Apps (Drawer) does not use a GPUI overflow container at all:
+/// its offset is shell-owned (`Home::drawer_offset`) and the
+/// virtualized window is shifted manually in `render_drawer`.
+/// Root cause of the recurring "apps menu is not scrolling"
+/// (0.6.0-0.8.0): the drawer grid was `overflow_y_scroll` with
+/// empty virtualization spacer divs as flex-column children.
+/// Flex items default to `flex_shrink: 1`, so the spacers (and
+/// only the spacers — rows have min-content height) shrank to
+/// zero to fit the grid bounds; GPUI's measured content height
+/// collapsed to roughly one window, its `scroll_max` to ~200px,
+/// and `clamp_scroll_position` reset the pan-driven offset
+/// toward 0 on every prepaint. The pan handler, sign, clamp and
+/// window maths were all correct; the layout ate the offset.
+/// Verified against taffy 0.16 (GPUI's layout engine): spacer
+/// 8000px + 11 rows in an 800px grid => spacer 0, content
+/// 1012px, scroll_max 212px; with shrink-0, content 9012px.
+/// Other lists keep GPUI containers (their children have real
+/// min-content, so no collapse) plus the same root driving.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ListKind {
     Drawer,
@@ -1014,6 +1028,28 @@ fn list_scroll_offset(start_offset: f32, total_dy: f32, min_offset: f32) -> f32 
 /// absorbed), for the drawer pull-down-close decision.
 fn list_overscroll_dy(start_offset: f32, total_dy: f32) -> f32 {
     (total_dy + start_offset).max(0.0)
+}
+
+/// Why an Apps pan did not move the list, for diagnostics.
+/// `blocked` is the pan-start gate (modal/drag/editor); a pan
+/// that reached the list but was horizontal-dominant is the
+/// other silent no-op worth naming on device.
+fn apps_pan_block_reason(
+    blocked: Option<&'static str>,
+    drove_drawer: bool,
+    dx: f32,
+    dy: f32,
+) -> &'static str {
+    if let Some(reason) = blocked {
+        return reason;
+    }
+    if !drove_drawer {
+        return "no list under pan (modal/menu/drag state)";
+    }
+    if dx.abs() > dy.abs() {
+        return "horizontal-dominant pan in Apps";
+    }
+    "none (list driven)"
 }
 
 /// Why a finished pan fired nothing, for the diagnostics ring.
@@ -1148,6 +1184,14 @@ struct DrawerWindow {
     end: usize,
     top_spacer: f32,
     bottom_spacer: f32,
+    /// Manual paint shift for the first rendered row: the window
+    /// starts `overscan` rows above the scroll position, so the
+    /// row block is translated up by the distance from the
+    /// window's first row to the exact scroll top. Always <= 0.
+    /// This replaces GPUI scroll translation for Apps (see
+    /// `ListKind`): no spacer participates in layout, so nothing
+    /// can flex-shrink the scrollable height away.
+    shift_y: f32,
 }
 
 fn drawer_window(
@@ -1166,10 +1210,17 @@ fn drawer_window(
             end: 0,
             top_spacer: 0.0,
             bottom_spacer: 0.0,
+            shift_y: 0.0,
         };
     }
+    // Effective scroll top, clamped to the real scrollable range
+    // so a stale offset (query narrowed / rotation while scrolled
+    // deep) paints the last window flush with the bottom instead
+    // of shifting it off-screen.
+    let max_scroll_top = (total_rows as f32 * row_h - view_h.max(0.0)).max(0.0);
+    let scroll_top = scroll_top.clamp(0.0, max_scroll_top);
     let visible_rows = ((view_h.max(row_h) / row_h).ceil() as usize).max(1);
-    let first_visible = (scroll_top.max(0.0) / row_h).floor() as usize;
+    let first_visible = (scroll_top / row_h).floor() as usize;
     // Clamp so a stale offset (query narrowed while scrolled deep)
     // still shows the last full window instead of blank space.
     let first_visible = first_visible.min(total_rows.saturating_sub(1));
@@ -1180,6 +1231,7 @@ fn drawer_window(
         end: (end_row * cols).min(total),
         top_spacer: start_row as f32 * row_h,
         bottom_spacer: (total_rows - end_row) as f32 * row_h,
+        shift_y: -(scroll_top - start_row as f32 * row_h),
     }
 }
 
@@ -1730,13 +1782,30 @@ pub struct Home {
     announced_query: String,
     profile_change_pending: bool,
     query_changed_at: Option<Instant>,
-    drawer_scroll: ScrollHandle,
-    drawer_window_row: usize,
+    /// Shell-owned Apps list offset (<= 0), driven absolutely by
+    /// the root pan handler and painted as a manual window shift
+    /// in `render_drawer`. Deliberately NOT a GPUI `ScrollHandle`:
+    /// GPUI's overflow clamp collapsed this offset every frame
+    /// (see `ListKind`). Cell because `render_drawer` (`&self`)
+    /// clamps it to the current content/view geometry.
+    drawer_offset: std::cell::Cell<f32>,
     /// Drawer content/view heights from the last render, for the
     /// manual-scroll clamp (`render_drawer` takes `&self`, hence
-    /// cells). Content height is exact: windowed rows + spacers.
+    /// cells). Content height is exact: rows x `DRAWER_ROW_H`.
     drawer_content_h: std::cell::Cell<f32>,
     drawer_view_h: std::cell::Cell<f32>,
+    /// Apps pan diagnostics counters (Settings display only):
+    /// every touch ScrollEvent seen while Apps was the surface,
+    /// how many pans started, how many were blocked and why, and
+    /// the last pan's offset before/after. This is the evidence
+    /// that distinguishes "pan never arrived" from "pan arrived
+    /// but offset was eaten" on device.
+    apps_pan_events: u64,
+    apps_pan_starts: u64,
+    apps_pan_blocked: u64,
+    apps_last_blocked: &'static str,
+    apps_offset_before: f32,
+    apps_offset_after: f32,
     /// List armed for post-release momentum driving, and the
     /// in-flight momentum drive `(kind, start_offset, total_dy)`.
     momentum_list: Option<ListKind>,
@@ -2128,10 +2197,15 @@ impl Home {
             announced_query: String::new(),
             profile_change_pending: false,
             query_changed_at: None,
-            drawer_scroll: ScrollHandle::new(),
-            drawer_window_row: usize::MAX,
+            drawer_offset: std::cell::Cell::new(0.0),
             drawer_content_h: std::cell::Cell::new(0.0),
             drawer_view_h: std::cell::Cell::new(0.0),
+            apps_pan_events: 0,
+            apps_pan_starts: 0,
+            apps_pan_blocked: 0,
+            apps_last_blocked: "none yet",
+            apps_offset_before: 0.0,
+            apps_offset_after: 0.0,
             momentum_list: None,
             momentum_drive: None,
             last_back: None,
@@ -2944,8 +3018,7 @@ impl Home {
         self.screen = Screen::Drawer;
         self.query.clear();
         self.search_focused = false;
-        self.drawer_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.drawer_window_row = usize::MAX;
+        self.drawer_offset.set(0.0);
     }
 
     /// HOME always lands on the home screen (first page), whatever
@@ -3121,9 +3194,12 @@ impl Home {
         }
     }
 
+    /// GPUI handle for the lists that still use overflow
+    /// containers. Drawer has none (shell-owned offset); callers
+    /// must special-case it before reaching here.
     fn list_scroll_handle(&self, kind: ListKind) -> ScrollHandle {
         match kind {
-            ListKind::Drawer => self.drawer_scroll.clone(),
+            ListKind::Drawer => self.settings_scroll.clone(), // unreachable by contract
             ListKind::Settings => self.settings_scroll.clone(),
             ListKind::Widgets => self.widgets_scroll.clone(),
             ListKind::Override => self.override_scroll.clone(),
@@ -3132,17 +3208,21 @@ impl Home {
         }
     }
 
-    fn list_min_offset(&self, kind: ListKind) -> f32 {
-        let max_offset_y = f32::from(self.list_scroll_handle(kind).max_offset().y).max(0.0);
+    fn list_offset(&self, kind: ListKind) -> f32 {
         match kind {
-            // Exact stored geometry wins when GPUI's measured
-            // max_offset is stale/zero; see `scroll_min_offset`.
-            ListKind::Drawer => scroll_min_offset(
-                self.drawer_content_h.get(),
-                self.drawer_view_h.get(),
-                max_offset_y,
-            ),
-            _ => -max_offset_y,
+            ListKind::Drawer => self.drawer_offset.get(),
+            _ => f32::from(self.list_scroll_handle(kind).offset().y),
+        }
+    }
+
+    fn list_min_offset(&self, kind: ListKind) -> f32 {
+        match kind {
+            // Exact stored geometry; no GPUI max_offset exists
+            // for Apps anymore (and the one that did was the bug).
+            ListKind::Drawer => {
+                scroll_min_offset(self.drawer_content_h.get(), self.drawer_view_h.get(), 0.0)
+            }
+            _ => -f32::from(self.list_scroll_handle(kind).max_offset().y).max(0.0),
         }
     }
 
@@ -3150,10 +3230,11 @@ impl Home {
     /// finger travel from `start_offset`. Returns the new offset.
     fn drive_list_scroll(&mut self, kind: ListKind, start_offset: f32, total_dy: f32) -> f32 {
         let new_offset = list_scroll_offset(start_offset, total_dy, self.list_min_offset(kind));
-        self.list_scroll_handle(kind)
-            .set_offset(point(px(0.0), px(new_offset)));
         if kind == ListKind::Drawer {
-            self.drawer_window_row = ((-new_offset).max(0.0) / DRAWER_ROW_H).floor() as usize;
+            self.drawer_offset.set(new_offset);
+        } else {
+            self.list_scroll_handle(kind)
+                .set_offset(point(px(0.0), px(new_offset)));
         }
         new_offset
     }
@@ -3942,8 +4023,7 @@ impl Home {
         if self.query != query_before {
             // New result set starts at the top of every list the
             // shared query filters.
-            self.drawer_scroll.set_offset(point(px(0.0), px(0.0)));
-            self.drawer_window_row = usize::MAX;
+            self.drawer_offset.set(0.0);
             self.widgets_scroll.set_offset(point(px(0.0), px(0.0)));
             self.settings_scroll.set_offset(point(px(0.0), px(0.0)));
             self.override_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -4001,18 +4081,10 @@ impl Home {
                 format!("{count} results")
             });
         }
-        // Drawer windowing safety net: `on_scroll` normally drives
-        // window updates, but if a platform scroll path ever moves
-        // the offset without a ScrollEvent, re-window within one
-        // poll tick instead of showing spacer blankness.
-        if self.screen == Screen::Drawer {
-            let row = ((-f32::from(self.drawer_scroll.offset().y)).max(0.0) / DRAWER_ROW_H).floor()
-                as usize;
-            if row != self.drawer_window_row {
-                self.drawer_window_row = row;
-                changed = true;
-            }
-        }
+        // No drawer windowing safety net needed: the offset is
+        // shell-owned and `render_drawer` windows from it on
+        // every frame (the old poll existed because GPUI could
+        // move/clamp the handle behind the shell's back).
         let held = platform::is_home_role_held();
         if held != self.home_held {
             self.home_held = held;
@@ -4408,22 +4480,55 @@ impl Home {
     /// logic used.
     ///
     /// List screens: the visible list is scrolled manually from
-    /// here (see `ListKind` — GPUI's overflow container does not
-    /// consume touch-phase ScrollEvents without a mouse hit
-    /// test, which is why Apps scrolling was dead on device).
-    /// Vertical pans drive the list offset absolutely from the
-    /// pan-start offset; horizontal pans are ignored there;
-    /// drawer pull-down-close needs overscroll past the top of
-    /// a list that started at the top. Momentum after release
-    /// keeps driving the same list.
+    /// here (see `ListKind` for why Apps has no GPUI overflow
+    /// container). Vertical pans drive the list offset absolutely
+    /// from the pan-start offset; horizontal pans are ignored
+    /// there; drawer pull-down-close needs overscroll past the
+    /// top of a list that started at the top. Momentum after
+    /// release keeps driving the same list, including the final
+    /// momentum `Ended` delta (previously dropped).
+    ///
+    /// Delivery audit (0.8.0): this root `on_scroll` is gated by
+    /// GPUI on `hitbox.should_handle_scroll` (mouse hit test at
+    /// the pan-start position, recomputed per dispatch); the
+    /// root hitbox spans the window and nothing in Apps occludes
+    /// it (cells/search are normal hitboxes, the long-press
+    /// canvas registers none), children cannot stop scroll
+    /// propagation (no listener here calls stop_propagation),
+    /// search focus/keyboard state is not consulted, and the
+    /// only gates are drag / widget-editor / modal-without-list.
+    /// The Apps counters below prove arrival vs blocking on
+    /// device instead of re-litigating delivery each release.
     fn on_pan_scroll(&mut self, ev: &ScrollEvent, _cx: &mut Context<Self>) {
-        if ev.source != ScrollSource::Touch {
-            return; // mouse wheel / trackpad: container scrolling only
-        }
         let (ddx, ddy) = match ev.delta {
             ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y)),
             ScrollDelta::Lines(delta) => (delta.x * 20.0, delta.y * 20.0),
         };
+        if ev.source != ScrollSource::Touch {
+            // Mouse wheel / trackpad: GPUI containers scroll the
+            // other lists themselves; Apps has no container, so
+            // drive its shell-owned offset here (same sign
+            // convention as GPUI's container: offset += delta).
+            if self.screen == Screen::Drawer && !self.modal_open() && self.drag.is_none() {
+                let start = self.drawer_offset.get();
+                self.drive_list_scroll(ListKind::Drawer, start, ddy);
+            }
+            return;
+        }
+        // Apps diagnostics counters: count every touch scroll
+        // event that arrives while Apps is the surface (or while
+        // an Apps pan/momentum is in flight, e.g. the Ended that
+        // closes it).
+        let apps_event = self.screen == Screen::Drawer
+            || self
+                .pan
+                .as_ref()
+                .map(|pan| pan.scroll_kind == Some(ListKind::Drawer))
+                .unwrap_or(false)
+            || self.momentum_list == Some(ListKind::Drawer);
+        if apps_event {
+            self.apps_pan_events += 1;
+        }
         match ev.touch_phase {
             TouchPhase::Started => {
                 // A new finger ends any momentum drive.
@@ -4440,6 +4545,13 @@ impl Home {
                     self.diag("pan while long-press claimed (unexpected): not a drag pan".into());
                 }
                 if self.drag.is_some() {
+                    if self.screen == Screen::Drawer {
+                        self.apps_pan_starts += 1;
+                        self.apps_pan_blocked += 1;
+                        self.apps_last_blocked = "drag";
+                        self.apps_offset_before = self.drawer_offset.get();
+                        self.apps_offset_after = self.drawer_offset.get();
+                    }
                     self.pan = Some(PanState {
                         start: (f32::from(ev.position.x), f32::from(ev.position.y)),
                         dx: ddx,
@@ -4458,7 +4570,7 @@ impl Home {
                     return;
                 }
                 let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
-                let drawer_at_top = f32::from(self.drawer_scroll.offset().y) >= -1.0;
+                let drawer_at_top = self.drawer_offset.get() >= -1.0;
                 let list_kind = self.current_list_kind(pos);
                 let blocked = if self.widget_editor.is_some() {
                     Some("widget editor open")
@@ -4475,8 +4587,22 @@ impl Home {
                 // A blocked pan drives nothing.
                 let scroll_kind = if blocked.is_none() { list_kind } else { None };
                 let scroll_start_offset = scroll_kind
-                    .map(|kind| f32::from(self.list_scroll_handle(kind).offset().y))
+                    .map(|kind| self.list_offset(kind))
                     .unwrap_or(0.0);
+                if self.screen == Screen::Drawer {
+                    self.apps_pan_starts += 1;
+                    self.apps_offset_before = self.drawer_offset.get();
+                    self.apps_offset_after = self.drawer_offset.get();
+                    if blocked.is_some() || scroll_kind != Some(ListKind::Drawer) {
+                        self.apps_pan_blocked += 1;
+                        self.apps_last_blocked = apps_pan_block_reason(
+                            blocked,
+                            scroll_kind == Some(ListKind::Drawer),
+                            ddx,
+                            ddy,
+                        );
+                    }
+                }
                 let silent = scroll_kind.is_some()
                     || matches!(blocked, Some("not on home screen (list scroll)"));
                 self.pan = Some(PanState {
@@ -4526,7 +4652,7 @@ impl Home {
                         Some((drive_kind, start, total)) if drive_kind == kind => {
                             (start, total + ddy)
                         }
-                        _ => (f32::from(self.list_scroll_handle(kind).offset().y), ddy),
+                        _ => (self.list_offset(kind), ddy),
                     };
                     self.momentum_drive = Some((kind, start_offset, total_dy));
                     self.drive_list_scroll(kind, start_offset, total_dy);
@@ -4549,13 +4675,27 @@ impl Home {
             TouchPhase::Ended | TouchPhase::Cancelled => {
                 let Some(mut pan) = self.pan.take() else {
                     // Momentum finished (or a phase we never saw
-                    // start): close out the momentum drive.
+                    // start): apply the final momentum delta
+                    // (the recognizer's last step arrives as
+                    // Ended; dropping it truncated every fling),
+                    // then close out the drive.
                     if let Some((kind, start_offset, total_dy)) = self.momentum_drive.take() {
-                        let end_offset = f32::from(self.list_scroll_handle(kind).offset().y);
+                        let total_dy = total_dy + ddy;
+                        let end_offset = self.drive_list_scroll(kind, start_offset, total_dy);
+                        if kind == ListKind::Drawer {
+                            self.apps_offset_after = end_offset;
+                        }
                         self.diag(format!(
                             "{} momentum scroll offset {start_offset:.0}->{end_offset:.0} dy={total_dy:.0}",
                             kind.label()
                         ));
+                    } else if let Some(kind) = self.momentum_list {
+                        // Fling with no Moved tick before Ended.
+                        let start_offset = self.list_offset(kind);
+                        let end_offset = self.drive_list_scroll(kind, start_offset, ddy);
+                        if kind == ListKind::Drawer {
+                            self.apps_offset_after = end_offset;
+                        }
                     } else {
                         self.momentum_ignored += 1;
                     }
@@ -4622,18 +4762,32 @@ impl Home {
                     }
                     if let Some(kind) = pan.scroll_kind {
                         // One diagnostics line per list pan: what
-                        // the offset did and why it did/didn't
-                        // close the drawer. This is the evidence
-                        // for the 0.6.0 Apps-scroll report.
+                        // the offset did, why it did/didn't move,
+                        // and whether it closed the drawer.
+                        let reason = apps_pan_block_reason(
+                            pan.blocked,
+                            kind == ListKind::Drawer,
+                            pan.dx,
+                            pan.dy,
+                        );
+                        if kind == ListKind::Drawer {
+                            self.apps_offset_before = pan.scroll_start_offset;
+                            self.apps_offset_after = pan.scroll_offset;
+                            if reason != "none (list driven)" {
+                                self.apps_pan_blocked += 1;
+                                self.apps_last_blocked = reason;
+                            }
+                        }
                         self.diag(format!(
-                            "{} pan scroll offset {:.0}->{:.0} dy={:.0} overscroll={:.0} at_top_start={} fired={} {ms}ms",
+                            "{} pan scroll offset {:.0}->{:.0} dy={:.0} overscroll={:.0} at_top_start={} fired={} blocked={} {ms}ms",
                             kind.label(),
                             pan.scroll_start_offset,
                             pan.scroll_offset,
                             pan.dy,
                             pan.overscroll_dy,
                             pan.drawer_at_top,
-                            pan.fired
+                            pan.fired,
+                            reason
                         ));
                     } else if !pan.fired && !pan.silent {
                         let reason = pan.blocked.unwrap_or_else(|| {
@@ -5126,7 +5280,7 @@ impl Home {
                     && pos.1 - sy > 110.0
                     && (pos.1 - sy) > (pos.0 - sx).abs() * 1.5
                     && at.elapsed().as_millis() < 700
-                    && f32::from(self.drawer_scroll.offset().y) >= -1.0
+                    && self.drawer_offset.get() >= -1.0
                 {
                     self.gesture_start = None;
                     self.reset_to_home();
@@ -6916,17 +7070,11 @@ impl Home {
             .track_scroll(&handle)
             .on_a11y_action(AccessibleAction::ScrollDown, move |_, _, cx| {
                 scroll_by(&down_handle, -page);
-                let _ = weak_down.update(cx, |this, cx| {
-                    this.drawer_window_row = usize::MAX;
-                    cx.notify();
-                });
+                let _ = weak_down.update(cx, |_this, cx| cx.notify());
             })
             .on_a11y_action(AccessibleAction::ScrollUp, move |_, _, cx| {
                 scroll_by(&up_handle, page);
-                let _ = weak_up.update(cx, |this, cx| {
-                    this.drawer_window_row = usize::MAX;
-                    cx.notify();
-                });
+                let _ = weak_up.update(cx, |_this, cx| cx.notify());
             })
     }
 
@@ -7743,24 +7891,28 @@ impl Home {
         } else {
             self.query.clone()
         };
-        // True windowing (replaces the old 96-item render cap):
-        // only the visible rows plus overscan exist as elements —
-        // and therefore in the accessibility tree — while spacers
-        // preserve the full scroll height. The window follows the
-        // tracked scroll handle; `on_scroll` re-renders only when
-        // the first visible row changes, so GPUI's own scroll
-        // translation handles movement within a row.
+        // True windowing: only the visible rows plus overscan
+        // exist as elements — and therefore in the accessibility
+        // tree. The offset is shell-owned and the row block is
+        // shifted manually (`DrawerWindow::shift_y`); there is
+        // deliberately no GPUI overflow container, scroll handle,
+        // or spacer div here — spacers flex-shrank to zero and
+        // GPUI's clamp ate the offset (see `ListKind`).
         let view_h = (self.viewport.1 - self.insets.top.max(20.0) - HEADER_H - 120.0).max(200.0);
-        // Exact content height for the manual touch-scroll clamp
-        // (rows + spacers preserve it); see `ListKind`.
+        // Exact content height for the manual-scroll clamp.
         self.drawer_content_h
             .set(hits.len().div_ceil(cols) as f32 * DRAWER_ROW_H);
         self.drawer_view_h.set(view_h);
-        let scroll_top = -f32::from(self.drawer_scroll.offset().y);
+        // Clamp the owned offset to current geometry every frame
+        // (query narrowed / rotation while scrolled deep), then
+        // window from it. Nothing else can move this offset.
+        let min_offset = self.list_min_offset(ListKind::Drawer);
+        let offset = self.drawer_offset.get().clamp(min_offset, 0.0);
+        self.drawer_offset.set(offset);
         let window = drawer_window(
             hits.len(),
             cols,
-            scroll_top,
+            -offset,
             view_h,
             DRAWER_ROW_H,
             DRAWER_OVERSCAN_ROWS,
@@ -7771,22 +7923,25 @@ impl Home {
             .flex_col()
             .w_full()
             .px_2()
-            .overflow_y_scroll()
+            .overflow_hidden()
             .flex_1()
-            .on_scroll(cx.listener(|this, _ev, _win, cx| {
-                let row = ((-f32::from(this.drawer_scroll.offset().y)).max(0.0) / DRAWER_ROW_H)
-                    .floor() as usize;
-                if row != this.drawer_window_row {
-                    this.drawer_window_row = row;
-                    cx.notify();
-                }
-            }));
-        if window.top_spacer > 0.0 {
-            grid = grid.child(div().w_full().h(px(window.top_spacer)));
-        }
+            .min_h(px(0.0));
         let mut index = window.start;
+        let mut first_row = true;
         while index < window.end {
-            let mut row_el = div().flex().flex_row().w_full().h(px(DRAWER_ROW_H));
+            // flex_shrink_0: rows must never compress to fit the
+            // grid (the spacer-shrink bug class); overflow is
+            // clipped and the shift positions the block.
+            let mut row_el = div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .h(px(DRAWER_ROW_H))
+                .flex_shrink_0();
+            if first_row && window.shift_y != 0.0 {
+                row_el = row_el.mt(px(window.shift_y));
+            }
+            first_row = false;
             for _ in 0..cols {
                 if index >= window.end {
                     break;
@@ -7836,9 +7991,6 @@ impl Home {
             }
             grid = grid.child(row_el);
         }
-        if window.bottom_spacer > 0.0 {
-            grid = grid.child(div().w_full().h(px(window.bottom_spacer)));
-        }
         if hits.is_empty() {
             // Empty state: heading + next step + (while searching)
             // a clear action right here, not only in the search
@@ -7861,6 +8013,7 @@ impl Home {
                 .flex_col()
                 .items_center()
                 .gap_2()
+                .flex_shrink_0()
                 .w_full()
                 .py_8()
                 .px_4()
@@ -7883,24 +8036,40 @@ impl Home {
                     cx,
                     |this, _cx| {
                         this.query.clear();
-                        this.drawer_scroll.set_offset(point(px(0.0), px(0.0)));
-                        this.drawer_window_row = usize::MAX;
+                        this.drawer_offset.set(0.0);
                         let _ = platform::announce("Search cleared");
                     },
                 ));
             }
             grid = grid.child(empty);
         }
-        let grid = self.scrollable(
-            grid,
-            if self.query.is_empty() {
+        // TalkBack scroll actions drive the same shell-owned
+        // offset by most of a page (audit G3, without a GPUI
+        // scroll handle).
+        let page = (view_h * 0.85).max(200.0);
+        let weak_down = cx.weak_entity();
+        let weak_up = cx.weak_entity();
+        let grid = grid
+            .role(gpui::Role::ScrollView)
+            .aria_label(if self.query.is_empty() {
                 format!("All apps, {} apps", hits.len())
             } else {
                 format!("Search results, {} results", hits.len())
-            },
-            self.drawer_scroll.clone(),
-            cx,
-        );
+            })
+            .on_a11y_action(AccessibleAction::ScrollDown, move |_, _, cx| {
+                let _ = weak_down.update(cx, |this, cx| {
+                    let start = this.drawer_offset.get();
+                    this.drive_list_scroll(ListKind::Drawer, start, -page);
+                    cx.notify();
+                });
+            })
+            .on_a11y_action(AccessibleAction::ScrollUp, move |_, _, cx| {
+                let _ = weak_up.update(cx, |this, cx| {
+                    let start = this.drawer_offset.get();
+                    this.drive_list_scroll(ListKind::Drawer, start, page);
+                    cx.notify();
+                });
+            });
         let mut search_row = div()
             .flex()
             .flex_row()
@@ -7944,8 +8113,7 @@ impl Home {
                 cx,
                 |this, _cx| {
                     this.query.clear();
-                    this.drawer_scroll.set_offset(point(px(0.0), px(0.0)));
-                    this.drawer_window_row = usize::MAX;
+                    this.drawer_offset.set(0.0);
                     let _ = platform::announce("Search cleared");
                 },
             ));
@@ -7991,6 +8159,7 @@ impl Home {
             .flex_col()
             .w_full()
             .flex_1()
+            .min_h(px(0.0))
             .child(
                 self.heading("apps-title", "Apps".into(), 1)
                     .px_4()
@@ -8134,15 +8303,23 @@ impl Home {
             self.startup_stage.min(3),
         ));
         lines.push(format!(
-            "Apps scroll: offset {:.0}, content {:.0}, view {:.0}, max_offset {:.0}, window row {}, momentum {}",
-            f32::from(self.drawer_scroll.offset().y),
+            "Apps scroll: offset {:.0} (shell-owned), content {:.0}, view {:.0}, min_offset {:.0}, momentum {}",
+            self.drawer_offset.get(),
             self.drawer_content_h.get(),
             self.drawer_view_h.get(),
-            f32::from(self.drawer_scroll.max_offset().y),
-            self.drawer_window_row,
+            self.list_min_offset(ListKind::Drawer),
             self.momentum_list
                 .map(|kind| kind.label())
                 .unwrap_or("none"),
+        ));
+        lines.push(format!(
+            "Apps pan: {} event(s), {} pan start(s), {} blocked (last: {}), last offset {:.0}->{:.0}",
+            self.apps_pan_events,
+            self.apps_pan_starts,
+            self.apps_pan_blocked,
+            self.apps_last_blocked,
+            self.apps_offset_before,
+            self.apps_offset_after,
         ));
         for line in agent_platform_widget_diagnostics().lines() {
             if !line.trim().is_empty() {
@@ -8245,6 +8422,7 @@ impl Home {
             .pb_4()
             .overflow_y_scroll()
             .flex_1()
+            .min_h(px(0.0))
             .child(
                 self.heading("settings-title", "rustyhome Settings".into(), 1)
                     .text_lg(),
@@ -9123,6 +9301,7 @@ impl Home {
             .pb_4()
             .overflow_y_scroll()
             .flex_1()
+            .min_h(px(0.0))
             .child(
                 self.heading("widgets-title", "Add widget".into(), 1)
                     .text_lg(),
@@ -9233,6 +9412,7 @@ impl Home {
             .pb_4()
             .overflow_y_scroll()
             .flex_1()
+            .min_h(px(0.0))
             .child(
                 self.heading("override-title", format!("Icon for {app_label}"), 1)
                     .text_lg(),
@@ -11204,6 +11384,94 @@ mod tests {
         // Partial last row.
         let w = drawer_window(401, 4, 100.0 * DRAWER_ROW_H, 736.0, DRAWER_ROW_H, 2);
         assert_eq!(w.end, 401);
+    }
+
+    #[test]
+    fn drawer_window_shift_tracks_exact_scroll_top() {
+        // Manual paint shift (no GPUI scroll translation, no
+        // spacers): window first row is overscan above the
+        // scroll top, shift moves the block up by the gap.
+        let w = drawer_window(400, 4, 0.0, 736.0, DRAWER_ROW_H, 2);
+        assert_eq!(w.shift_y, 0.0);
+        // Within the first rows: no overscan above, shift is
+        // exactly the scroll top.
+        let w = drawer_window(400, 4, 50.0, 736.0, DRAWER_ROW_H, 2);
+        assert_eq!(w.start, 0);
+        assert_eq!(w.shift_y, -50.0);
+        // Mid-list: first visible row 5, window starts row 3,
+        // shift = -(500 - 3*92) with row_h 92 -> use exact rows.
+        let scroll_top = 5.0 * DRAWER_ROW_H + 30.0;
+        let w = drawer_window(400, 4, scroll_top, 736.0, DRAWER_ROW_H, 2);
+        assert_eq!(w.start, 3 * 4);
+        assert_eq!(w.shift_y, -(scroll_top - 3.0 * DRAWER_ROW_H));
+        // Shift is bounded by overscan + one row, never positive.
+        assert!(w.shift_y <= 0.0 && w.shift_y >= -3.0 * DRAWER_ROW_H);
+        // Bottom: scroll top clamps to content - view, last row
+        // flush with the viewport bottom.
+        let content = 100.0 * DRAWER_ROW_H;
+        let w = drawer_window(400, 4, content, 736.0, DRAWER_ROW_H, 2);
+        assert_eq!(w.end, 400);
+        let rendered_rows = (w.end - w.start).div_ceil(4) as f32;
+        let block_bottom = w.shift_y + rendered_rows * DRAWER_ROW_H;
+        assert_eq!(block_bottom, 736.0);
+        // Content shorter than the view: no shift at all.
+        let w = drawer_window(8, 4, 500.0, 736.0, DRAWER_ROW_H, 2);
+        assert_eq!((w.start, w.end, w.shift_y), (0, 8, 0.0));
+    }
+
+    #[test]
+    fn apps_pan_sequence_drives_offset_and_window() {
+        // Simulate the root pan handler's arithmetic end to end:
+        // absolute offset from pan start, clamp from stored
+        // geometry, window follows. This is the sequence that
+        // GPUI's clamp used to reset to ~0 every frame when the
+        // spacers flex-shrank (scroll_max collapsed to ~212px).
+        let (content_h, view_h) = (100.0 * DRAWER_ROW_H, 736.0);
+        let min_offset = scroll_min_offset(content_h, view_h, 0.0);
+        assert_eq!(min_offset, -(content_h - view_h));
+        // Finger up 600px from the top.
+        let offset = list_scroll_offset(0.0, -600.0, min_offset);
+        assert_eq!(offset, -600.0);
+        let w = drawer_window(400, 4, -offset, view_h, DRAWER_ROW_H, 2);
+        assert!(w.start > 0, "window advanced past the first rows");
+        // Momentum continues from the released offset, including
+        // a final Ended delta.
+        let offset = list_scroll_offset(offset, -300.0, min_offset);
+        let offset = list_scroll_offset(offset, -40.0, min_offset);
+        assert_eq!(offset, -940.0);
+        // Finger down past the top: clamp 0, overscroll feeds
+        // pull-down-close only from a top start.
+        assert_eq!(list_scroll_offset(offset, 2000.0, min_offset), 0.0);
+        assert_eq!(list_overscroll_dy(0.0, 150.0), 150.0);
+        // Bottom clamp: last window, not blank.
+        let offset = list_scroll_offset(0.0, -99999.0, min_offset);
+        assert_eq!(offset, min_offset);
+        let w = drawer_window(400, 4, -offset, view_h, DRAWER_ROW_H, 2);
+        assert_eq!(w.end, 400);
+    }
+
+    #[test]
+    fn apps_pan_block_reasons_name_the_gate() {
+        assert_eq!(
+            apps_pan_block_reason(Some("modal overlay open"), false, 0.0, -100.0),
+            "modal overlay open"
+        );
+        assert_eq!(
+            apps_pan_block_reason(Some("drag"), false, 0.0, -100.0),
+            "drag"
+        );
+        assert_eq!(
+            apps_pan_block_reason(None, false, 0.0, -100.0),
+            "no list under pan (modal/menu/drag state)"
+        );
+        assert_eq!(
+            apps_pan_block_reason(None, true, 120.0, -40.0),
+            "horizontal-dominant pan in Apps"
+        );
+        assert_eq!(
+            apps_pan_block_reason(None, true, 10.0, -200.0),
+            "none (list driven)"
+        );
     }
 
     #[test]
