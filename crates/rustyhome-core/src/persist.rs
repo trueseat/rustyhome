@@ -54,6 +54,22 @@
 //! calls [`prepare_import`] (full validation + undo snapshot of the
 //! current state) before mutating anything.
 //!
+//! Gesture settings travel in the envelope as an optional
+//! top-level `gestures` object (v3 only, no version bump: older
+//! builds ignore the unknown field and import the rest, older
+//! exports without it import with `gestures: None` and must leave
+//! the current gestures untouched). The shell opts in by putting
+//! its [`GestureConfig`] in [`ExportOptions::gestures`]; there is
+//! no default-filled fabrication when it does not. The import undo
+//! snapshot can likewise carry the pre-import gestures
+//! ([`ImportUndoSnapshot::capture_with_gestures`]).
+//!
+//! The pending widget-rebind queue is a separate local file
+//! ([`WidgetRebindQueue`], `rustyhome-widget-rebind` v1) so a
+//! restart no longer drops widgets awaiting restore. It holds
+//! portable specs only — never `app_widget_id`s — and is
+//! local-only like the undo snapshot: never exported or shared.
+//!
 //! Aliases and frequency counts are separate local files
 //! ([`encode_aliases`], [`encode_frequency`]) so the layout format
 //! does not churn for search extras. Frequency encoding returns
@@ -63,6 +79,7 @@
 //! Writes are tmp-file + fsync + rename + directory fsync; the
 //! previous layout file is kept as `.bak` and load falls back to it.
 
+use crate::gestures::{GestureAction, GestureConfig};
 use crate::model::{
     AppId, DrawerSort, Folder, FolderId, GridSpec, IconShape, Layout, LayoutError, Page, Placement,
     ProfileId, Settings, ShortcutPlacement, WidgetPlacement,
@@ -79,6 +96,14 @@ pub const EXPORT_FORMAT: &str = "rustyhome-export";
 pub const ALIASES_FORMAT: &str = "rustyhome-aliases";
 pub const FREQUENCY_FORMAT: &str = "rustyhome-frequency";
 pub const UNDO_FORMAT: &str = "rustyhome-import-undo";
+pub const REBIND_FORMAT: &str = "rustyhome-widget-rebind";
+/// Widget-rebind queue file version written by this build. A
+/// higher version is refused rather than guessed at; the shell
+/// then drops the queue (layout untouched) instead of prompting
+/// for widgets it cannot describe.
+pub const REBIND_FORMAT_VERSION: i64 = 1;
+/// Cap on pending rebind specs, same bound as widgets in a layout.
+pub const MAX_REBIND_SPECS: usize = MAX_WIDGETS;
 /// Local layout format version written by this build.
 pub const FORMAT_VERSION: i64 = 2;
 /// Export envelope version written by this build. Bumped to 3 when
@@ -1246,6 +1271,79 @@ pub fn decode_layout(text: &str) -> Result<(Layout, Settings)> {
     Ok((parsed.layout, parsed.settings))
 }
 
+// ---------- gestures (envelope + undo) ----------
+
+/// Longest gesture action string accepted from a backup. Canonical
+/// values are <= 13 chars; anything longer is structural hostility,
+/// not a future action name.
+const MAX_GESTURE_ACTION_LEN: usize = 64;
+
+fn gestures_json(gestures: &GestureConfig) -> Json {
+    Json::Obj(vec![
+        (
+            "swipe_up".into(),
+            Json::Str(gestures.swipe_up.as_str().into()),
+        ),
+        (
+            "swipe_down".into(),
+            Json::Str(gestures.swipe_down.as_str().into()),
+        ),
+        (
+            "double_tap_empty".into(),
+            Json::Str(gestures.double_tap_empty.as_str().into()),
+        ),
+        (
+            "long_press_empty".into(),
+            Json::Str(gestures.long_press_empty.as_str().into()),
+        ),
+    ])
+}
+
+/// Decode a `gestures` object from a backup envelope or undo
+/// snapshot. Hostile-input rules, deliberately split:
+///
+/// - *Structural* hostility refuses the whole file: not an object,
+///   a known field that is not a string, an overlong/control-char
+///   string, or a forbidden history/diagnostics key. A backup that
+///   lies about its shape is not half-imported.
+/// - *Value* novelty degrades per gesture: an unknown action
+///   string (e.g. written by a newer build) falls back to that
+///   gesture's default, a missing field keeps its default, and
+///   unknown extra keys are ignored — the same forward-compatible
+///   rule as unknown fields elsewhere in the envelope. The closed
+///   [`GestureAction`] enum means an unknown value can never
+///   become an arbitrary launch; clamping it to the default is
+///   safe and keeps the rest of the backup importable.
+/// - Legacy `"search"` maps to the Apps surface, as in
+///   `gestures.txt`.
+fn gestures_from_json(json: &Json) -> Result<GestureConfig> {
+    json.as_obj()?;
+    reject_forbidden_keys(json, "gestures")?;
+    let defaults = GestureConfig::default();
+    let field = |key: &str, default: GestureAction| -> Result<GestureAction> {
+        match json.get(key) {
+            None => Ok(default),
+            Some(value) => {
+                let text = value.as_str().map_err(|_| {
+                    PersistError::Invalid(format!("gestures.{key} must be a string"))
+                })?;
+                if text.len() > MAX_GESTURE_ACTION_LEN || text.chars().any(|c| c.is_control()) {
+                    return Err(PersistError::Invalid(format!(
+                        "gestures.{key} out of range"
+                    )));
+                }
+                Ok(GestureAction::parse(text).unwrap_or(default))
+            }
+        }
+    };
+    Ok(GestureConfig {
+        swipe_up: field("swipe_up", defaults.swipe_up)?,
+        swipe_down: field("swipe_down", defaults.swipe_down)?,
+        double_tap_empty: field("double_tap_empty", defaults.double_tap_empty)?,
+        long_press_empty: field("long_press_empty", defaults.long_press_empty)?,
+    })
+}
+
 // ---------- export / import ----------
 
 /// What an export leaves out, beyond the always-excluded history/
@@ -1260,6 +1358,12 @@ pub struct ExportOptions {
     pub excluded_profiles: BTreeSet<ProfileId>,
     pub include_widgets: bool,
     pub include_aliases: bool,
+    /// Gesture settings to carry in the envelope's optional
+    /// `gestures` object. `None` (the default) omits the field
+    /// entirely — byte-identical to a pre-gesture export — rather
+    /// than fabricating defaults the user never chose. The shell
+    /// sets this from its live gesture config on every export.
+    pub gestures: Option<GestureConfig>,
 }
 
 impl Default for ExportOptions {
@@ -1268,6 +1372,7 @@ impl Default for ExportOptions {
             excluded_profiles: BTreeSet::new(),
             include_widgets: true,
             include_aliases: true,
+            gestures: None,
         }
     }
 }
@@ -1278,6 +1383,12 @@ impl ExportOptions {
             excluded_profiles: profiles.into_iter().collect(),
             ..ExportOptions::default()
         }
+    }
+
+    /// Carry `gestures` in the export envelope.
+    pub fn with_gestures(mut self, gestures: GestureConfig) -> ExportOptions {
+        self.gestures = Some(gestures);
+        self
     }
 }
 
@@ -1292,6 +1403,11 @@ pub struct ExportPreview {
     pub settings: Settings,
     pub aliases: AliasStore,
     pub widgets: Vec<ExportedWidget>,
+    /// Gestures the export would carry, copied from
+    /// [`ExportOptions::gestures`] (`None` = field omitted).
+    /// Gestures name no profile or package, so profile exclusions
+    /// never filter them.
+    pub gestures: Option<GestureConfig>,
     pub excluded_placements: usize,
     pub excluded_folder_items: usize,
     pub excluded_widgets: usize,
@@ -1322,6 +1438,7 @@ pub fn preview_export(
         settings: settings.clone(),
         aliases: AliasStore::new(),
         widgets: Vec::new(),
+        gestures: options.gestures,
         excluded_placements: 0,
         excluded_folder_items: 0,
         excluded_widgets: 0,
@@ -1483,7 +1600,7 @@ fn check_timestamp(value: i64, what: &str) -> Result<i64> {
 }
 
 fn serialize_export(preview: &ExportPreview, exported_at_unix: i64) -> String {
-    let bundle = Json::Obj(vec![
+    let mut pairs = vec![
         ("format".into(), Json::Str(EXPORT_FORMAT.into())),
         ("version".into(), Json::Int(EXPORT_FORMAT_VERSION)),
         (
@@ -1511,8 +1628,15 @@ fn serialize_export(preview: &ExportPreview, exported_at_unix: i64) -> String {
                 preview.widgets.iter().map(exported_widget_json).collect(),
             ),
         ),
-        ("aliases".into(), aliases_json(&preview.aliases)),
-    ]);
+    ];
+    // Optional field, envelope version stays 3: a 0.4.0 build
+    // ignores the unknown `gestures` key and imports the rest,
+    // and an export without it imports here as `gestures: None`.
+    if let Some(gestures) = &preview.gestures {
+        pairs.push(("gestures".into(), gestures_json(gestures)));
+    }
+    pairs.push(("aliases".into(), aliases_json(&preview.aliases)));
+    let bundle = Json::Obj(pairs);
     let mut out = String::new();
     bundle.write(&mut out);
     out.push('\n');
@@ -1543,10 +1667,11 @@ pub fn encode_export_bundle(
 }
 
 /// Legacy signature, kept for the current shell. Now writes the v3
-/// envelope (aliases empty, no profile exclusions, widget host ids
-/// stripped) — the shell should migrate to
-/// [`encode_export_bundle`] so aliases travel and Private Space can
-/// be excluded. Infallible as before: on invalid input it falls
+/// envelope (aliases empty, no gestures, no profile exclusions,
+/// widget host ids stripped) — the shell should migrate to
+/// [`encode_export_bundle`] with
+/// [`ExportOptions::with_gestures`] so aliases and gestures travel
+/// and Private Space can be excluded. Infallible as before: on invalid input it falls
 /// back to serializing the layout as-is (ids still stripped).
 pub fn encode_export(layout: &Layout, settings: &Settings, exported_at_unix: i64) -> String {
     match encode_export_bundle(
@@ -1567,6 +1692,7 @@ pub fn encode_export(layout: &Layout, settings: &Settings, exported_at_unix: i64
                     .iter()
                     .map(ExportedWidget::from_placement)
                     .collect(),
+                gestures: None,
                 excluded_placements: 0,
                 excluded_folder_items: 0,
                 excluded_widgets: 0,
@@ -1588,6 +1714,14 @@ pub struct ExportBundle {
     pub settings: Settings,
     pub aliases: AliasStore,
     pub widgets: Vec<ExportedWidget>,
+    /// Gesture settings from the envelope's optional `gestures`
+    /// object. `None` for exports written before gestures travelled
+    /// (and for bare-layout imports the shell constructs): the
+    /// shell must then leave the current gestures untouched, never
+    /// reset them to defaults. `Some` replaces them wholesale
+    /// (missing/unknown actions already clamped to defaults by
+    /// the decoder).
+    pub gestures: Option<GestureConfig>,
     pub exported_at_unix: Option<i64>,
     pub envelope_version: i64,
 }
@@ -1662,7 +1796,8 @@ fn validate_manifest(json: &Json, envelope_version: i64) -> Result<Option<i64>> 
     Ok(exported_at)
 }
 
-/// Decode and fully validate an export envelope (v1–v3). Nothing is
+/// Decode and fully validate an export envelope (v1–v3, with the
+/// optional v3 `gestures` object). Nothing is
 /// applied here; a hostile or corrupt file is an `Err` and the
 /// current layout is untouched by construction. Legacy widget host
 /// ids (v1/v2) are stripped into specs, never trusted.
@@ -1718,11 +1853,21 @@ pub fn decode_export_bundle(text: &str) -> Result<ExportBundle> {
         }
         None => AliasStore::new(),
     };
+    let gestures = match json.get("gestures") {
+        Some(gestures_json) => {
+            if version < 3 {
+                return Err(PersistError::Invalid("gestures in pre-v3 envelope".into()));
+            }
+            Some(gestures_from_json(gestures_json)?)
+        }
+        None => None,
+    };
     Ok(ExportBundle {
         layout: parsed.layout,
         settings: parsed.settings,
         aliases,
         widgets: parsed.widgets,
+        gestures,
         exported_at_unix,
         envelope_version: version,
     })
@@ -1884,7 +2029,9 @@ pub fn decode_frequency(text: &str) -> Result<FrequencyStore> {
 // ---------- import undo ----------
 
 /// Snapshot of the pre-import state, so an import can be undone
-/// exactly (layout including widget host ids, settings, aliases).
+/// exactly (layout including widget host ids, settings, aliases,
+/// and — when captured with
+/// [`ImportUndoSnapshot::capture_with_gestures`] — gestures).
 /// Frequency counts are deliberately not part of it: import never
 /// touches them, so undo must not either.
 ///
@@ -1896,14 +2043,30 @@ pub struct ImportUndoSnapshot {
     layout: Layout,
     settings: Settings,
     aliases: AliasStore,
+    gestures: Option<GestureConfig>,
     created_at_unix: i64,
 }
 
 impl ImportUndoSnapshot {
+    /// Capture without gestures (legacy shell path): undo then
+    /// restores layout/settings/aliases and leaves whatever
+    /// gestures the import applied in place. Prefer
+    /// [`ImportUndoSnapshot::capture_with_gestures`] so an import
+    /// that replaces gestures is fully undoable.
     pub fn capture(
         layout: &Layout,
         settings: &Settings,
         aliases: &AliasStore,
+        created_at_unix: i64,
+    ) -> Result<ImportUndoSnapshot> {
+        Self::capture_with_gestures(layout, settings, aliases, None, created_at_unix)
+    }
+
+    pub fn capture_with_gestures(
+        layout: &Layout,
+        settings: &Settings,
+        aliases: &AliasStore,
+        gestures: Option<GestureConfig>,
         created_at_unix: i64,
     ) -> Result<ImportUndoSnapshot> {
         check_timestamp(created_at_unix, "created_at_unix")?;
@@ -1918,6 +2081,7 @@ impl ImportUndoSnapshot {
             layout: layout.clone(),
             settings: settings.clone(),
             aliases: aliases.clone(),
+            gestures,
             created_at_unix,
         })
     }
@@ -1934,6 +2098,15 @@ impl ImportUndoSnapshot {
     pub fn created_at_unix(&self) -> i64 {
         self.created_at_unix
     }
+    /// Pre-import gestures, if captured. On undo, `Some` replaces
+    /// the current gestures (and the shell re-saves
+    /// `gestures.txt`); `None` (snapshot written by an older
+    /// build, or captured without gestures) leaves them as-is.
+    /// Read this before [`ImportUndoSnapshot::into_parts`], whose
+    /// tuple is unchanged for the existing shell.
+    pub fn gestures(&self) -> Option<GestureConfig> {
+        self.gestures
+    }
 
     /// Consume the snapshot into the parts the shell restores.
     pub fn into_parts(self) -> (Layout, Settings, AliasStore) {
@@ -1942,7 +2115,7 @@ impl ImportUndoSnapshot {
 
     pub fn encode(&self) -> String {
         let mut out = String::new();
-        Json::Obj(vec![
+        let mut pairs = vec![
             ("format".into(), Json::Str(UNDO_FORMAT.into())),
             ("version".into(), Json::Int(1)),
             ("created_at_unix".into(), Json::Int(self.created_at_unix)),
@@ -1954,9 +2127,14 @@ impl ImportUndoSnapshot {
                     self.layout.widgets.iter().map(widget_json).collect(),
                 ),
             ),
-            ("aliases".into(), aliases_json(&self.aliases)),
-        ])
-        .write(&mut out);
+        ];
+        // Optional field, undo version stays 1: an older build
+        // ignores it and undoes layout/settings/aliases only.
+        if let Some(gestures) = &self.gestures {
+            pairs.push(("gestures".into(), gestures_json(gestures)));
+        }
+        pairs.push(("aliases".into(), aliases_json(&self.aliases)));
+        Json::Obj(pairs).write(&mut out);
         out.push('\n');
         out
     }
@@ -1997,10 +2175,15 @@ impl ImportUndoSnapshot {
             Some(aliases_json) => aliases_from_json(aliases_json)?,
             None => AliasStore::new(),
         };
+        let gestures = match json.get("gestures") {
+            Some(gestures_json) => Some(gestures_from_json(gestures_json)?),
+            None => None,
+        };
         Ok(ImportUndoSnapshot {
             layout: parsed.layout,
             settings: parsed.settings,
             aliases,
+            gestures,
             created_at_unix,
         })
     }
@@ -2019,11 +2202,17 @@ pub struct PreparedImport {
 /// `Ok` nothing has changed *yet*.
 ///
 /// Shell apply order: persist `undo.encode()` atomically first,
-/// then replace layout/settings/aliases with the bundle's, re-bind
-/// `bundle.widgets` (prompting per widget), save layout + aliases,
-/// and offer undo until dismissed (then delete the snapshot file).
-/// Old widget host ids are deleted by the shell as it replaces the
-/// layout; frequency counts are untouched throughout.
+/// then replace layout/settings/aliases with the bundle's, replace
+/// gestures only if `bundle.gestures` is `Some` (re-saving
+/// `gestures.txt`), persist `bundle.widgets` as the rebind queue
+/// ([`save_rebind_queue`]) before prompting, re-bind each widget,
+/// save layout + aliases, and offer undo until dismissed (then
+/// delete the snapshot file). Old widget host ids are deleted by
+/// the shell as it replaces the layout; frequency counts are
+/// untouched throughout.
+///
+/// This legacy form captures no gestures in the undo snapshot;
+/// prefer [`prepare_import_with_gestures`].
 pub fn prepare_import(
     current_layout: &Layout,
     current_settings: &Settings,
@@ -2031,10 +2220,274 @@ pub fn prepare_import(
     import_text: &str,
     now_unix: i64,
 ) -> Result<PreparedImport> {
+    prepare_import_with_gestures(
+        current_layout,
+        current_settings,
+        current_aliases,
+        None,
+        import_text,
+        now_unix,
+    )
+}
+
+/// [`prepare_import`] with the current gestures captured into the
+/// undo snapshot, so undoing an import that replaced gestures
+/// restores the previous ones exactly. Pass `Some(current)` on
+/// every import, even one whose bundle carries no gestures.
+pub fn prepare_import_with_gestures(
+    current_layout: &Layout,
+    current_settings: &Settings,
+    current_aliases: &AliasStore,
+    current_gestures: Option<GestureConfig>,
+    import_text: &str,
+    now_unix: i64,
+) -> Result<PreparedImport> {
     let bundle = decode_export_bundle(import_text)?;
-    let undo =
-        ImportUndoSnapshot::capture(current_layout, current_settings, current_aliases, now_unix)?;
+    let undo = ImportUndoSnapshot::capture_with_gestures(
+        current_layout,
+        current_settings,
+        current_aliases,
+        current_gestures,
+        now_unix,
+    )?;
     Ok(PreparedImport { bundle, undo })
+}
+
+// ---------- widget rebind queue (local file) ----------
+
+/// Largest grid dimension `GridSpec::validate` allows; a rebind
+/// spec whose rectangle cannot fit any legal grid is hostile or
+/// corrupt, whatever the current layout's grid is.
+const MAX_GRID_DIM: u16 = 12;
+
+/// Validate a pending-rebind list standalone (no layout at hand —
+/// after a restart the layout may have changed since the import,
+/// and the shell's restore flow already falls back to the first
+/// free rect / a new page when the exported rect no longer fits).
+/// What is checked here is what no legit queue can violate:
+/// count cap, per-spec validity, page/rectangle within the
+/// format's absolute bounds, and no duplicate or overlapping
+/// specs (import geometry validation guarantees both).
+fn validate_rebind_specs(specs: &[ExportedWidget]) -> Result<()> {
+    if specs.len() > MAX_REBIND_SPECS {
+        return Err(PersistError::Invalid("too many rebind specs".into()));
+    }
+    for (i, spec) in specs.iter().enumerate() {
+        spec.validate()
+            .map_err(|e| PersistError::Invalid(e.to_string()))?;
+        if spec.page >= MAX_PAGES {
+            return Err(PersistError::Invalid("rebind page out of range".into()));
+        }
+        if spec.col as u16 + spec.span_cols as u16 > MAX_GRID_DIM
+            || spec.row as u16 + spec.span_rows as u16 > MAX_GRID_DIM
+        {
+            return Err(PersistError::Invalid("rebind rect out of bounds".into()));
+        }
+        if specs[..i].contains(spec) {
+            return Err(PersistError::Invalid("duplicate rebind spec".into()));
+        }
+        if specs[..i].iter().any(|other| other.overlaps(spec)) {
+            return Err(PersistError::Invalid("rebind specs overlap".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Pending widget-rebind specs, persisted so a restart no longer
+/// drops the restore queue (0.4.0 kept it in memory only).
+///
+/// Local-only file (suggested name `widget-rebind.json` next to
+/// `layout.json`), app-private storage, excluded from cloud
+/// backup like every other rustyhome file, never exported or
+/// shared: it can name Private Space providers when the import
+/// that produced it did. Specs are portable
+/// ([`ExportedWidget`]): **no `app_widget_id` ever** — a queue
+/// file carrying one is refused whole, never stripped-and-trusted,
+/// because a local file claiming a host id is corrupt or forged
+/// and the safe failure is dropping the queue, layout untouched.
+///
+/// Canonical form:
+///
+/// ```json
+/// {"format":"rustyhome-widget-rebind","version":1,
+///  "saved_at_unix":1766000000,
+///  "widgets":[{"provider_package":"…","provider_class":"…",
+///              "profile":0,"page":0,"col":0,"row":1,
+///              "span_cols":4,"span_rows":2}]}
+/// ```
+///
+/// Shell wiring contract:
+///
+/// - On import apply, save the queue (`bundle.widgets`) *before*
+///   prompting; on every queue mutation (restore started/skipped/
+///   finished, skip-all, undo, reset) re-save or
+///   [`clear_rebind_queue`] when empty.
+/// - Include the in-flight spec when saving during a bind
+///   ([`WidgetRebindQueue::from_pending`]): if the process dies
+///   mid-bind/configure, restart re-prompts that widget instead
+///   of losing it. Delivery is therefore at-least-once — a widget
+///   bound just before a crash may be prompted again; the user
+///   can skip it. Never silently dropped is the guarantee.
+/// - On startup, [`load_rebind_queue`]: `Ok(Some(queue))` restores
+///   `pending_rebind` (prompt reopened from Settings / the usual
+///   prompt, placeholders shown); `Ok(None)` is no queue; `Err`
+///   is a corrupt/hostile/future-version file — drop it (clear
+///   the file, tell the user widgets could not be restored),
+///   never partially apply it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WidgetRebindQueue {
+    /// Specs in prompt order (head = next to restore).
+    pub widgets: Vec<ExportedWidget>,
+    pub saved_at_unix: i64,
+}
+
+impl WidgetRebindQueue {
+    pub fn new(widgets: Vec<ExportedWidget>, saved_at_unix: i64) -> Result<WidgetRebindQueue> {
+        let queue = WidgetRebindQueue {
+            widgets,
+            saved_at_unix,
+        };
+        queue.validate()?;
+        Ok(queue)
+    }
+
+    /// Build the queue to persist from the shell's live state:
+    /// the in-flight spec (already removed from `pending` when
+    /// its bind started) goes back at the head unless it is
+    /// already queued, so a crash mid-bind re-prompts it.
+    pub fn from_pending(
+        pending: &[ExportedWidget],
+        in_flight: Option<&ExportedWidget>,
+        saved_at_unix: i64,
+    ) -> Result<WidgetRebindQueue> {
+        let mut widgets = Vec::with_capacity(pending.len() + 1);
+        if let Some(spec) = in_flight {
+            if !pending.contains(spec) {
+                widgets.push(spec.clone());
+            }
+        }
+        widgets.extend(pending.iter().cloned());
+        WidgetRebindQueue::new(widgets, saved_at_unix)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.widgets.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        check_timestamp(self.saved_at_unix, "saved_at_unix")?;
+        validate_rebind_specs(&self.widgets)
+    }
+
+    /// Encode, validating first: the fields are public (the shell
+    /// mutates the queue), so a hand-built invalid queue is an
+    /// error here, not a bad file on disk.
+    pub fn encode(&self) -> Result<String> {
+        self.validate()?;
+        let mut out = String::new();
+        Json::Obj(vec![
+            ("format".into(), Json::Str(REBIND_FORMAT.into())),
+            ("version".into(), Json::Int(REBIND_FORMAT_VERSION)),
+            ("saved_at_unix".into(), Json::Int(self.saved_at_unix)),
+            (
+                "widgets".into(),
+                Json::Arr(self.widgets.iter().map(exported_widget_json).collect()),
+            ),
+        ])
+        .write(&mut out);
+        out.push('\n');
+        if out.len() > MAX_EXPORT_BYTES {
+            return Err(PersistError::Invalid("rebind queue too large".into()));
+        }
+        Ok(out)
+    }
+
+    /// Decode and fully validate. All-or-nothing: any hostile or
+    /// corrupt content (wrong format, future version, host ids,
+    /// forbidden history keys, duplicate/overlapping/out-of-bounds
+    /// specs, oversize input) is an `Err` and no partial queue is
+    /// returned. Unknown fields are ignored within the version,
+    /// as elsewhere in the format.
+    pub fn decode(text: &str) -> Result<WidgetRebindQueue> {
+        if text.len() > MAX_IMPORT_BYTES {
+            return Err(PersistError::Parse("input too large".into()));
+        }
+        let json = Parser::parse(text)?;
+        json.as_obj()?;
+        reject_forbidden_keys(&json, "rebind queue")?;
+        let format = json
+            .get("format")
+            .map(|f| f.as_str())
+            .transpose()?
+            .unwrap_or("");
+        if format != REBIND_FORMAT {
+            return Err(PersistError::WrongFormat(format.to_string()));
+        }
+        let version = json
+            .get("version")
+            .ok_or_else(|| PersistError::Parse("version missing".into()))?
+            .as_int()?;
+        if version != REBIND_FORMAT_VERSION {
+            return Err(PersistError::UnsupportedVersion(version));
+        }
+        let saved_at_unix = check_timestamp(
+            json.get("saved_at_unix")
+                .ok_or_else(|| PersistError::Parse("saved_at_unix missing".into()))?
+                .as_int()?,
+            "saved_at_unix",
+        )?;
+        let widgets_json = json
+            .get("widgets")
+            .ok_or_else(|| PersistError::Parse("widgets missing".into()))?
+            .as_arr()?;
+        if widgets_json.len() > MAX_REBIND_SPECS {
+            return Err(PersistError::Invalid("too many rebind specs".into()));
+        }
+        let mut widgets = Vec::with_capacity(widgets_json.len());
+        for widget_json in widgets_json {
+            widget_json.as_obj()?;
+            reject_forbidden_keys(widget_json, "rebind spec")?;
+            let (spec, app_widget_id) = widget_spec_from_json(widget_json)?;
+            if app_widget_id.is_some() {
+                return Err(PersistError::Invalid(
+                    "rebind spec carries app_widget_id".into(),
+                ));
+            }
+            widgets.push(spec);
+        }
+        WidgetRebindQueue::new(widgets, saved_at_unix)
+    }
+}
+
+/// Persist the rebind queue atomically (tmp + fsync + rename, via
+/// [`atomic_write`]). An empty queue encodes fine, but the shell
+/// should [`clear_rebind_queue`] instead so "no file" stays the
+/// single representation of "nothing pending".
+pub fn save_rebind_queue(path: &Path, queue: &WidgetRebindQueue) -> Result<()> {
+    atomic_write(path, queue.encode()?.as_bytes())
+}
+
+/// Load the rebind queue: `Ok(None)` when no file exists (nothing
+/// pending), `Err` when the file exists but is corrupt, hostile
+/// or from a future version — the shell drops and clears it then,
+/// layout untouched. A present-but-empty queue decodes as
+/// `Ok(Some(empty))`; treat it as nothing pending and clear it.
+pub fn load_rebind_queue(path: &Path) -> Result<Option<WidgetRebindQueue>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(WidgetRebindQueue::decode(&text)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(PersistError::Io(e)),
+    }
+}
+
+/// Delete the rebind queue file. Idempotent: clearing a queue
+/// that was never saved is not an error.
+pub fn clear_rebind_queue(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(PersistError::Io(e)),
+    }
 }
 
 // ---------- files ----------

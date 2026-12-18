@@ -3,9 +3,14 @@
 Status: describes the format as wired in the M3 integration
 increment (`crates/rustyhome-core/src/persist.rs`, ZIP spec codec in
 `crates/rustyhome-platform`, SAF flow in the shell and
-`WidgetBridge`). Device verification of the SAF flows is still
-pending (see [M3-PLAN.md](M3-PLAN.md)); the format rules below are
-enforced by core/platform tests.
+`WidgetBridge`). Gesture settings in the envelope and the persisted
+widget-rebind queue are implemented and tested in core
+(`crates/rustyhome-core/src/gestures.rs`, `persist::WidgetRebindQueue`);
+shell wiring for both is the next increment, so a 0.4.0 shell does
+not yet write the `gestures` field or `widget-rebind.json`. Device
+verification of the SAF flows is still pending (see
+[M3-PLAN.md](M3-PLAN.md)); the format rules below are enforced by
+core/platform tests.
 
 There is no cloud backup: `android:allowBackup="false"`, no
 device-to-device transfer by default (PLAN D5). A user-initiated
@@ -48,6 +53,9 @@ insignificant whitespace, trailing newline):
                            "launch_history","log_data",
                            "search_data","widget_host_ids"]},
  "layout":{ "...": "layout object, see below" },
+ "gestures":{"swipe_up":"drawer","swipe_down":"notifications",
+             "double_tap_empty":"none",
+             "long_press_empty":"home-options"},
  "aliases":[{"app":{ "...": "app reference" },
              "aliases":["mail","inbox"]}]}
 ```
@@ -58,9 +66,24 @@ insignificant whitespace, trailing newline):
   (including 0.2.0 exports) still import. A higher version is
   refused, never guessed at. Aliases only exist in v3; their
   presence in an older envelope is refused.
+- `gestures` is an **optional** v3 field (no version bump): an
+  export without it — every pre-gesture export — imports with
+  `gestures: None` and the current gesture settings are left
+  untouched, never reset to defaults. A 0.4.0 build importing an
+  export with it ignores the unknown field and imports the rest.
+  Its presence in a pre-v3 envelope is refused. Values are a
+  closed set (`none`, `drawer`, `notifications`, `settings`,
+  `home-options`, `widgets`, `next-page`, `previous-page`; legacy
+  `search` means `drawer`): an unknown action string (e.g. from a
+  newer build) or a missing field falls back to that gesture's
+  default, while structural hostility — non-object, non-string
+  value, overlong/control-char string, forbidden key inside —
+  refuses the whole import. No gesture can name an app.
 - Forbidden keys (`frequency`, badge counts, logs, diagnostics,
-  …) anywhere in the envelope/manifest/layout/settings refuse the
-  import: history data has no representation in a backup.
+  …) anywhere in the envelope/manifest/layout/settings/`gestures`
+  refuse the import: history data has no representation in a
+  backup. Frequency data in particular is never exported, with
+  or without gestures.
 
 ## Layout object
 
@@ -109,7 +132,10 @@ Version rules:
 
 Included: grid, pages, dock, folders, shortcut placements, widget
 specs (provider + profile + page + cell + span), settings,
-icon-pack choice, per-icon overrides, and user search aliases.
+icon-pack choice, per-icon overrides, user search aliases, and
+(when the shell supplies them) gesture settings. Gestures name no
+profile or package, so Private Space exclusion never filters
+them.
 Work and clone profile placements travel — their layout is
 legitimate backup content.
 
@@ -139,10 +165,11 @@ Never included, by design:
 
 ## Import behaviour
 
-1. The file is validated end-to-end first (`prepare_import`); on
-   any error nothing changes.
+1. The file is validated end-to-end first
+   (`prepare_import_with_gestures`); on any error nothing changes.
 2. An **undo snapshot** of the pre-import state (layout including
-   widget host ids, settings, aliases) is written atomically to
+   widget host ids, settings, aliases, gestures) is written
+   atomically to
    app-private storage (`import-undo.json`) before anything is
    replaced. If it cannot be written, the import aborts. Settings
    offers "Undo last import" and "Dismiss import undo" until
@@ -150,7 +177,10 @@ Never included, by design:
    Pre-import widget host ids stay bound (views un-synced) while
    undo is available so undo restores live widgets; they are
    deleted when undo is dismissed or superseded by a new import.
-3. Layout, settings and aliases are replaced; the result is saved
+3. Layout, settings and aliases are replaced, and gestures too
+   when the envelope carries them (`gestures: Some`); an envelope
+   without gestures leaves the current ones in place. The result
+   is saved
    and pruned with the usual discipline (apps missing from a
    present profile are removed; placements in profiles absent from
    this device are kept).
@@ -164,8 +194,21 @@ Never included, by design:
    flow and places the widget at its exported rect when it fits,
    else the first free rect on that page, else a new page. A spec
    whose profile is not on this device is reported and dropped.
-   The queue is in-memory: restarting the app before restoring
-   drops the queue (the undo snapshot still persists).
+   The queue **persists** in `widget-rebind.json` (core format
+   `rustyhome-widget-rebind` v1: `saved_at_unix` + the specs in
+   prompt order, never `app_widget_id`s): it is saved before the
+   first prompt and on every queue mutation — including the
+   in-flight spec while a bind is running, so a crash mid-bind
+   re-prompts that widget (at-least-once; the user can skip a
+   duplicate) — and cleared when empty, on undo, and on reset.
+   Restarting the app restores the queue and its placeholders
+   instead of dropping it. A corrupt, hostile or future-version
+   queue file (host ids present, duplicate/overlapping/
+   out-of-bounds specs, forbidden keys, over the 1024-spec cap)
+   is refused whole and dropped with the layout untouched; it is
+   never partially applied. The queue file is local-only, like
+   the undo snapshot: it can name Private Space providers when
+   the import that produced it did, and is never exported.
 
 ## On-device storage (for reference)
 
@@ -178,5 +221,11 @@ transfer; uninstalling removes them. Export is the backup.
 - `aliases.json` — live copy of the search aliases.
 - `frequency.json` — opt-in launch counts; absent while the
   opt-in is off.
-- `import-undo.json` — pre-import undo snapshot, until dismissed.
-- `gestures.txt` — gesture configuration (not yet part of export).
+- `import-undo.json` — pre-import undo snapshot (including
+  gestures when captured with them), until dismissed.
+- `widget-rebind.json` — pending widget-rebind queue
+  (`rustyhome-widget-rebind` v1, specs only, no host ids); absent
+  when nothing is pending.
+- `gestures.txt` — live gesture configuration; also carried in
+  the export envelope's optional `gestures` object (same wire
+  strings).
