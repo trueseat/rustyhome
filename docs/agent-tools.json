@@ -1,0 +1,521 @@
+{
+    "tools": [
+        {
+            "name": "agent.describe",
+            "description": "[no capability required] Describe the agent protocol: version, capabilities, methods and card components. No capability required.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "launcher.observe",
+            "description": "[capability: observe] Snapshot of launcher state: screen, current page, grid, layout, settings, gestures and cards. Locked-profile placements are redacted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "apps.list",
+            "description": "[capability: observe] List launchable apps visible to the caller (label, package, class, profile).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "layout.get",
+            "description": "[capability: observe] Home pages and dock with placements (apps, folders, shortcuts, widgets). Locked-profile placements/widgets are {\"redacted\":true}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "settings.get",
+            "description": "[capability: observe] Current launcher settings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "gestures.get",
+            "description": "[capability: observe] Current home-screen gesture bindings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "widgets.list",
+            "description": "[capability: observe] Hosted widgets with provider and rectangle. Locked-profile widgets are {\"redacted\":true}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "card.list",
+            "description": "[capability: observe] Cards currently presented on the home screen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "card.upsert",
+            "description": "[capability: present] Present or replace one of the caller's own cards. Components: heading, text, divider, key_value, progress, checklist, button.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Card id, unique per owner: 1-64 chars of [A-Za-z0-9._:-]."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Card title, 1-120 chars, no control characters."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Optional body text, up to 2000 chars."
+                    },
+                    "components": {
+                        "type": "array",
+                        "description": "Up to 16 components: {\"type\":\"heading\"|\"text\",\"text\":...}, {\"type\":\"divider\"}, {\"type\":\"key_value\",\"key\":...,\"value\":...}, {\"type\":\"progress\",\"label\":...,\"value\":0..1}, {\"type\":\"checklist\",\"items\":[{\"label\":...,\"done\":bool}]}, {\"type\":\"button\",\"label\":...,\"action\":{\"type\":\"launch\",\"package\":...,\"class\":...,\"profile\":0}|{\"type\":\"open_drawer\"|\"go_home\"|\"open_settings\"|\"dismiss\"}}."
+                    }
+                },
+                "required": [
+                    "id",
+                    "title"
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "card.remove",
+            "description": "[capability: present] Remove one of the caller's own cards.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Card id to remove."
+                    }
+                },
+                "required": [
+                    "id"
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "layout.move",
+            "description": "[capability: rearrange] Move a placement to another cell/slot; swaps with the occupant if the target is taken.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": {
+                        "type": "object",
+                        "description": "Location object: {\"area\":\"home\",\"page\":0,\"col\":0,\"row\":0} (page defaults to the current page) or {\"area\":\"dock\",\"index\":0}."
+                    },
+                    "to": {
+                        "type": "object",
+                        "description": "Location object: {\"area\":\"home\",\"page\":0,\"col\":0,\"row\":0} (page defaults to the current page) or {\"area\":\"dock\",\"index\":0}."
+                    }
+                },
+                "required": [
+                    "from",
+                    "to"
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "layout.place_app",
+            "description": "[capability: rearrange] Place a visible app on the home screen or dock. Without loc, uses the first free home cell (adding a page if needed).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "package": {
+                        "type": "string",
+                        "description": "App package name."
+                    },
+                    "class": {
+                        "type": "string",
+                        "description": "Fully-qualified activity class name."
+                    },
+                    "profile": {
+                        "type": "integer",
+                        "description": "Android profile/user id (default 0)."
+                    },
+                    "loc": {
+                        "type": "object",
+                        "description": "Location object: {\"area\":\"home\",\"page\":0,\"col\":0,\"row\":0} (page defaults to the current page) or {\"area\":\"dock\",\"index\":0}."
+                    }
+                },
+                "required": [
+                    "package",
+                    "class"
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "layout.remove",
+            "description": "[capability: rearrange] Remove the placement at a location (removing a folder deletes the folder; its apps stay in the drawer).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "loc": {
+                        "type": "object",
+                        "description": "Location object: {\"area\":\"home\",\"page\":0,\"col\":0,\"row\":0} (page defaults to the current page) or {\"area\":\"dock\",\"index\":0}."
+                    }
+                },
+                "required": [
+                    "loc"
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "folder.create",
+            "description": "[capability: rearrange] Create a folder at loc. With other, folders the two app placements together (folder takes loc, other is freed); without other, wraps the single app at loc in a new folder.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "loc": {
+                        "type": "object",
+                        "description": "Location object: {\"area\":\"home\",\"page\":0,\"col\":0,\"row\":0} (page defaults to the current page) or {\"area\":\"dock\",\"index\":0}."
+                    },
+                    "other": {
+                        "type": "object",
+                        "description": "Location object: {\"area\":\"home\",\"page\":0,\"col\":0,\"row\":0} (page defaults to the current page) or {\"area\":\"dock\",\"index\":0}."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Folder name, 1-64 chars (default \"Folder\")."
+                    }
+                },
+                "required": [
+                    "loc"
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "folder.rename",
+            "description": "[capability: rearrange] Rename a folder.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "folder_id": {
+                        "type": "integer",
+                        "description": "Folder id from layout.get."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "New name, 1-64 chars."
+                    }
+                },
+                "required": [
+                    "folder_id",
+                    "name"
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "folder.add",
+            "description": "[capability: rearrange] Add a visible app to a folder.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "folder_id": {
+                        "type": "integer",
+                        "description": "Folder id from layout.get."
+                    },
+                    "package": {
+                        "type": "string",
+                        "description": "App package name."
+                    },
+                    "class": {
+                        "type": "string",
+                        "description": "Fully-qualified activity class name."
+                    },
+                    "profile": {
+                        "type": "integer",
+                        "description": "Android profile/user id (default 0)."
+                    }
+                },
+                "required": [
+                    "folder_id",
+                    "package",
+                    "class"
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "folder.remove_item",
+            "description": "[capability: rearrange] Move a folder item back to the first free home cell. Dissolves the folder if one item remains.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "folder_id": {
+                        "type": "integer",
+                        "description": "Folder id from layout.get."
+                    },
+                    "index": {
+                        "type": "integer",
+                        "description": "Item index inside the folder."
+                    }
+                },
+                "required": [
+                    "folder_id",
+                    "index"
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "page.add",
+            "description": "[capability: rearrange] Append an empty home page.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "page.remove",
+            "description": "[capability: rearrange] Remove an empty home page (refused for the last page or a page with placements/widgets).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page": {
+                        "type": "integer",
+                        "description": "Page index."
+                    }
+                },
+                "required": [
+                    "page"
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "widget.move",
+            "description": "[capability: rearrange] Move a widget to a page/col/row, keeping its span.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app_widget_id": {
+                        "type": "integer",
+                        "description": "Widget id from widgets.list."
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Target page index."
+                    },
+                    "col": {
+                        "type": "integer",
+                        "description": "Target column."
+                    },
+                    "row": {
+                        "type": "integer",
+                        "description": "Target row."
+                    }
+                },
+                "required": [
+                    "app_widget_id",
+                    "page",
+                    "col",
+                    "row"
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "widget.resize",
+            "description": "[capability: rearrange] Resize a widget's span in cells.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app_widget_id": {
+                        "type": "integer",
+                        "description": "Widget id from widgets.list."
+                    },
+                    "span_cols": {
+                        "type": "integer",
+                        "description": "New span in columns (>= 1)."
+                    },
+                    "span_rows": {
+                        "type": "integer",
+                        "description": "New span in rows (>= 1)."
+                    }
+                },
+                "required": [
+                    "app_widget_id",
+                    "span_cols",
+                    "span_rows"
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "widget.remove",
+            "description": "[capability: rearrange] Remove a widget from the layout and delete its host id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app_widget_id": {
+                        "type": "integer",
+                        "description": "Widget id from widgets.list."
+                    }
+                },
+                "required": [
+                    "app_widget_id"
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "settings.set",
+            "description": "[capability: rearrange] Update a subset of launcher settings. At least one field; unknown fields are rejected.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "show_home_labels": {
+                        "type": "boolean",
+                        "description": "Show labels under home/dock icons."
+                    },
+                    "show_drawer_labels": {
+                        "type": "boolean",
+                        "description": "Show labels in the app drawer."
+                    },
+                    "themed_icons": {
+                        "type": "boolean",
+                        "description": "Use themed (monochrome) icons where available."
+                    },
+                    "badge_numbers": {
+                        "type": "boolean",
+                        "description": "Show counts on notification badges."
+                    },
+                    "show_options_buttons": {
+                        "type": "boolean",
+                        "description": "Show a visible options button on each cell."
+                    },
+                    "icon_shape": {
+                        "type": "string",
+                        "description": "One of circle, rounded_square, squircle, square, teardrop."
+                    }
+                },
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "gestures.set",
+            "description": "[capability: rearrange] Update a subset of gesture bindings. Values: none, drawer, notifications, settings, home-options, widgets, next-page, previous-page.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "swipe_up": {
+                        "type": "string",
+                        "description": "Gesture action for swipe up."
+                    },
+                    "swipe_down": {
+                        "type": "string",
+                        "description": "Gesture action for swipe down."
+                    },
+                    "double_tap_empty": {
+                        "type": "string",
+                        "description": "Gesture action for double-tap on empty space."
+                    },
+                    "long_press_empty": {
+                        "type": "string",
+                        "description": "Gesture action for long-press on empty space."
+                    }
+                },
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "apps.launch",
+            "description": "[capability: launch] Launch a visible app.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "package": {
+                        "type": "string",
+                        "description": "App package name."
+                    },
+                    "class": {
+                        "type": "string",
+                        "description": "Fully-qualified activity class name."
+                    },
+                    "profile": {
+                        "type": "integer",
+                        "description": "Android profile/user id (default 0, personal)."
+                    }
+                },
+                "required": [
+                    "package",
+                    "class"
+                ],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "apps.open_drawer",
+            "description": "[capability: launch] Open the app drawer (apps/search surface).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "launcher.home",
+            "description": "[capability: launch] Return to the home screen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "launcher.open_settings",
+            "description": "[capability: launch] Open rustyhome settings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }
+        }
+    ]
+}

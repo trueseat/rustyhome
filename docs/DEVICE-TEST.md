@@ -109,7 +109,7 @@ dragged / menu opened / page changed / app launched.
 | G1 | Swipe **up** starting on **empty** home space (not an icon, widget, dock, or the status bar) | Apps surface opens: search field on top, all-apps list below |
 | G2 | Quick swipe **up** starting **on an app icon** (flick, do not hold) | Apps opens; the icon does not drag and no menu opens |
 | G3 | Swipe **down** starting **mid-screen on empty space** (not from the very top edge — that is the system shade swipe and does not count) | Notification shade expands. FAIL variants to distinguish: (a) toast `Notifications unavailable: <exact text>` = gesture recognised, hidden shade API blocked on this OEM/Android; (b) absolutely nothing = gesture not recognised; (c) rustyhome Settings opens = old pre-0.4.0 behaviour, wrong build/config |
-| G4 | Swipe **left**, then **right**, on empty space | Page changes each way, page indicator moves. Note: swiping left past the last page adds a page by design |
+| G4 | Swipe **left**, then **right**, on empty space | Page changes each way, page indicator moves. Note: swiping left past the last page shows a hint and does NOT add a page (0.7.0); + adds one explicitly |
 | G5 | **Long-press empty space**: touch and hold still ~1 s | "Home — screen n of m" panel with: Apps, Add screen, Remove this screen, Add widget…, Wallpaper…, rustyhome Settings, Close |
 | G6 | **Long-press an app icon** ~1 s, release; then long-press again and drag | Menu for that app (shortcuts / app info / remove / move…); on drag, icon follows finger and stays where dropped |
 | G7 | Double-tap: first set Settings → Gestures → Double-tap to e.g. `Open settings` (default `Nothing` correctly does nothing). Back home, **double-tap empty space** fast, same spot | rustyhome Settings opens. Afterwards set it back to `Nothing` if you prefer |
@@ -122,6 +122,19 @@ Isolation note: if G1/G5 fail, Apps/Settings/widgets/wallpaper are
 still reachable without gestures (seeded icons; Settings rows) —
 use those paths in Parts 2–3 so a gesture failure does not mask a
 widget/wallpaper failure.
+
+## Part 1b — 0.7.0 feedback fixes
+
+| # | Exact steps | PASS looks like |
+|---|---|---|
+| F1 | Open Apps, swipe up/down through the list, flick for momentum | List scrolls and coasts; pull down at top closes Apps |
+| F2 | Back button and back gesture from Apps, Settings, folder, menu; Back on home | Goes back a layer each time, never closes rustyhome; home Back does nothing |
+| F3 | Long-press icon, drag to another cell/page edge/dock, drop; drag from Apps to home; Back mid-drag | Icon follows finger, target highlights, drop applies; Back cancels |
+| F4 | Widget picker search field: type part of a widget/app name | List filters; clear restores; empty state when no match |
+| F5 | Settings: icons on sections/rows; toggle icons off/on | Icons visible by default; toggle hides/shows, persists |
+| F6 | Force-stop, reopen rustyhome, time to usable home | Home appears quickly, apps/icons fill in after |
+| F7 | Swipe past last screen repeatedly | Hint toast each time, no new screen created; + creates one |
+| F8 | Agent access in Settings | Section explains local API; no grants listed initially |
 
 ## Part 2 — Widgets (W)
 

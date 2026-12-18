@@ -1,7 +1,6 @@
 # rustyhome — privacy
 
-Updated 2026-12-18 for the shipped 0.4.0 release (2026-12-17,
-main `dfb6f01`). Claims below describe 0.4.0;
+Updated 2026-12-18 for 0.7.0. Claims below describe 0.7.0;
 0.3.0 and earlier declared only the two signature-level
 permissions and had no notification-shade gesture. Re-check every
 claim at each release; any feature that changes a claim here
@@ -35,6 +34,16 @@ Feature notes:
   enforces that the code path does not touch them.
 - Widgets use `AppWidgetHost`; binding goes through the standard
   user-consent flow (`ACTION_APPWIDGET_BIND`).
+- Agent-native API (0.7.0, [AGENT.md](AGENT.md)): an exported
+  local service other on-device apps can call. It grants nothing
+  by itself: every capability (observe/present/rearrange/launch)
+  needs the owner's in-launcher approval, caller identity comes
+  from Binder, locked Private Space content is redacted, grants
+  are revocable in Settings, and every request is audit-logged
+  on device only. No network is involved; an agent app the owner
+  approves could itself send what it observes elsewhere — that
+  is the owner's choice of agent, exactly as with any app given
+  data. rustyhome itself still cannot send anything anywhere.
 - Icon packs are discovered through narrow `<queries>` intents and
   read as resources only — pack code is never executed, and no
   storage permission is requested.

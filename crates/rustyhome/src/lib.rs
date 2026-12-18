@@ -220,7 +220,7 @@ enum AgentCardActionView {
 }
 
 fn agent_parse_request(text: &str, caller: &str) -> Result<AgentRequest, String> {
-    agent_core::AgentRequest::parse_request(text, caller)
+    agent_core::parse_request(text, caller)
 }
 
 fn agent_request_id(request: &AgentRequest) -> String {
@@ -270,11 +270,21 @@ fn agent_describe_result_json() -> String {
 }
 
 fn agent_success_json(id: &str, result_json: &str) -> String {
-    agent_core::success_response(id, result_json)
+    let result = agent_core::JsonValue::parse(result_json).unwrap_or(agent_core::JsonValue::Null);
+    agent_core::success_response(id, result)
 }
 
 fn agent_error_json(id: &str, code: &str, message: &str) -> String {
-    agent_core::error_response(id, code, message)
+    // JSON-RPC numeric codes; the string code rides in the message
+    // prefix so agents can branch on it.
+    let numeric = match code {
+        "method_not_found" => -32601,
+        "invalid_params" => -32602,
+        "denied" => -32001,
+        "busy" => -32002,
+        _ => -32000,
+    };
+    agent_core::error_response(id, numeric, &format!("{code}: {message}"))
 }
 
 fn agent_platform_respond(req_id: &str, json: &str) {
@@ -295,11 +305,11 @@ fn agent_grants_grant(
     capability: &AgentCapability,
     now: i64,
 ) {
-    grants.grant(caller, *capability, now);
+    let _ = grants.grant(caller, *capability, now);
 }
 
 fn agent_grants_revoke(grants: &mut AgentGrants, caller: &str, capability: &AgentCapability) {
-    grants.revoke(caller, *capability);
+    grants.revoke(caller, Some(*capability));
 }
 
 fn agent_grants_touch(
@@ -308,20 +318,19 @@ fn agent_grants_touch(
     capability: &AgentCapability,
     now: i64,
 ) {
-    grants.touch(caller, *capability, now);
+    let _ = capability;
+    grants.touch(caller, now);
 }
 
 /// Grants as `(caller, capabilities)` rows, sorted by caller for a
 /// stable Settings list.
 fn agent_grant_rows(grants: &AgentGrants) -> Vec<(String, Vec<AgentCapability>)> {
     let mut rows: Vec<(String, Vec<AgentCapability>)> = grants
-        .grants
-        .iter()
-        .map(|(caller, capabilities)| {
-            (
-                caller.clone(),
-                capabilities.iter().copied().collect::<Vec<_>>(),
-            )
+        .callers()
+        .filter_map(|caller| {
+            grants
+                .get(caller)
+                .map(|grant| (caller.to_string(), grant.capabilities.clone()))
         })
         .collect();
     rows.retain(|(_, capabilities)| !capabilities.is_empty());
@@ -367,13 +376,19 @@ fn agent_audit_push(
     ok: bool,
     detail: &str,
 ) {
-    audit.push(now, caller, method, ok, detail);
+    audit.push(agent_core::AuditEntry {
+        at: now,
+        caller: caller.to_string(),
+        method: method.to_string(),
+        ok,
+        detail: detail.to_string(),
+    });
 }
 
 /// Newest-first audit lines for Settings/diagnostics.
 fn agent_audit_lines(audit: &AgentAudit, limit: usize) -> Vec<String> {
     audit
-        .entries
+        .entries()
         .iter()
         .rev()
         .take(limit)
@@ -406,16 +421,23 @@ fn agent_decode_cards(text: &str) -> AgentCards {
 }
 
 fn agent_cards_len(cards: &AgentCards) -> usize {
-    cards.cards.len()
+    cards.cards().len()
 }
 
 fn agent_cards_remove(cards: &mut AgentCards, id: &str) {
-    let _ = cards.remove(id);
+    // User-initiated removal from Settings/home: owner "" may
+    // remove any card only if core allows; fall back to the
+    // card's own owner (the user is the device owner).
+    let owner = cards
+        .get(id)
+        .map(|card| card.owner.clone())
+        .unwrap_or_default();
+    let _ = cards.remove(id, &owner);
 }
 
 fn agent_card_views(cards: &AgentCards) -> Vec<AgentCardView> {
     cards
-        .cards
+        .cards()
         .iter()
         .map(|card| AgentCardView {
             id: card.id.clone(),
@@ -440,7 +462,7 @@ fn agent_card_views(cards: &AgentCards) -> Vec<AgentCardView> {
                     agent_core::CardComponent::Progress { label, value } => {
                         AgentComponentView::Progress {
                             label: label.clone(),
-                            value: *value,
+                            value: *value as f32,
                         }
                     }
                     agent_core::CardComponent::Checklist { items } => {
@@ -452,15 +474,13 @@ fn agent_card_views(cards: &AgentCards) -> Vec<AgentCardView> {
                         AgentComponentView::Button {
                             label: label.clone(),
                             action: match action {
-                                agent_core::CardAction::Launch {
-                                    package,
-                                    class,
-                                    profile,
-                                } => AgentCardActionView::Launch {
-                                    package: package.clone(),
-                                    class: class.clone(),
-                                    profile: *profile,
-                                },
+                                agent_core::CardAction::Launch(app) => {
+                                    AgentCardActionView::Launch {
+                                        package: app.package.clone(),
+                                        class: app.class.clone(),
+                                        profile: app.profile.0,
+                                    }
+                                }
                                 agent_core::CardAction::OpenDrawer => {
                                     AgentCardActionView::OpenDrawer
                                 }
@@ -504,7 +524,7 @@ fn agent_apply(
         locked_profiles,
     )?;
     Ok(AgentApplied {
-        result_json: outcome.result,
+        result_json: outcome.result.to_string(),
         effect: outcome.effect.map(|effect| match effect {
             agent_core::AgentEffect::Launch(app) => AgentEffectView::Launch(app),
             agent_core::AgentEffect::OpenDrawer => AgentEffectView::OpenDrawer,
@@ -1634,6 +1654,9 @@ pub struct Home {
     pending_widget: Option<(i32, platform::WidgetProvider)>,
     pending_pin_widget: bool,
     widget_menu: Option<i32>,
+    /// Last native widget error per id (widget_error events):
+    /// shown on the placeholder instead of a bare package name.
+    widget_errors: HashMap<i32, String>,
     last_widget_spec: String,
     pin_prompt: Option<String>,
     icon_packs: Vec<platform::IconPack>,
@@ -2035,6 +2058,7 @@ impl Home {
             pending_widget: None,
             pending_pin_widget: false,
             widget_menu: None,
+            widget_errors: HashMap::new(),
             last_widget_spec: String::new(),
             pin_prompt: None,
             icon_packs: Vec::new(),
@@ -2915,7 +2939,7 @@ impl Home {
             GestureAction::AddWidget => {
                 self.open_widgets();
             }
-            GestureAction::NextPage => self.next_page_or_add(),
+            GestureAction::NextPage => self.next_page_or_hint(),
             GestureAction::PreviousPage => {
                 if self.page > 0 {
                     let prev = self.page - 1;
@@ -3692,21 +3716,17 @@ impl Home {
         }
     }
 
-    /// Swipe/gesture to the next screen; past the last screen a
-    /// new empty screen is added (discoverable screens support).
-    fn next_page_or_add(&mut self) {
+    /// Swipe/gesture to the next screen. Past the last screen
+    /// NO screen is created automatically (owner feedback
+    /// 2026-12-18): a transient hint says how to create one,
+    /// and creation stays explicit (+ button / home options).
+    fn next_page_or_hint(&mut self) {
         if self.page + 1 < self.layout.pages.len() {
             let next = self.page + 1;
             self.set_page(next);
         } else {
-            let page = self.layout.add_page();
-            self.page = page;
-            self.save();
-            self.sync_wallpaper_offset();
-            self.set_status(format!(
-                "Screen {} added — long-press empty space to remove it",
-                page + 1
-            ));
+            self.diag("next-page at last screen: hint shown, no screen created".into());
+            self.set_status("Last screen — swipe right / tap + to create a new screen");
         }
     }
 
@@ -4151,6 +4171,24 @@ impl Home {
                         changed = true;
                     }
                 }
+                Some("widget_error") => {
+                    // Native host failure (create/recreate/size/
+                    // awaiting-views): placement is kept, the
+                    // placeholder shows the stage, diagnostics
+                    // carry the detail. Never removes the widget.
+                    if let Some(id) = parts.next().and_then(|v| v.parse::<i32>().ok()) {
+                        let stage = parts.next().unwrap_or("error").to_string();
+                        let detail: Vec<&str> = parts.collect();
+                        let msg = if detail.is_empty() {
+                            stage.clone()
+                        } else {
+                            format!("{stage} {}", detail.join(" "))
+                        };
+                        self.diag(format!("widget_error id={id} {msg}"));
+                        self.widget_errors.insert(id, msg);
+                        changed = true;
+                    }
+                }
                 Some("pin_widget") => {
                     self.pin_prompt = Some("widget".into());
                     self.screen = Screen::Home;
@@ -4565,7 +4603,7 @@ impl Home {
                     }
                     PanAction::NextPage => {
                         self.diag(format!("pan fired next-page dx={dx:.0} dy={dy:.0} {ms}ms"));
-                        self.next_page_or_add();
+                        self.next_page_or_hint();
                     }
                     PanAction::PreviousPage => {
                         if self.page > 0 {
@@ -4948,7 +4986,7 @@ impl Home {
             && press.at.elapsed().as_millis() < 700
         {
             if dx < 0.0 {
-                self.next_page_or_add();
+                self.next_page_or_hint();
             } else if self.page > 0 {
                 let prev = self.page - 1;
                 self.set_page(prev);
@@ -4991,7 +5029,7 @@ impl Home {
                 && at.elapsed().as_millis() < 700
             {
                 if dx < 0.0 {
-                    self.next_page_or_add();
+                    self.next_page_or_hint();
                 } else if self.page > 0 {
                     let prev = self.page - 1;
                     self.set_page(prev);
@@ -10379,7 +10417,13 @@ impl Render for Home {
                         .justify_center()
                         .text_xs()
                         .text_color(rgb(0xd0d0d0))
-                        .child(w.provider_package.clone())
+                        .child(match self.widget_errors.get(&widget_id) {
+                            Some(err) => format!(
+                                "Widget not loading ({err}) — tap for options\n{}",
+                                w.provider_package
+                            ),
+                            None => format!("Loading widget…\n{}", w.provider_package),
+                        })
                         // Reachable only when the native host view
                         // is absent/hidden (it composites above
                         // and takes the touch otherwise, reporting

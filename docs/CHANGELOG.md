@@ -6,6 +6,65 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
+## [0.7.0] — 2026-12-18 (versionCode 700)
+
+Agent-native support plus the owner's 0.6.0 device-feedback round:
+"Widgets are not loading still", "Scrolling in apps is not
+working", "Back button/gesture should go back not close app",
+"Search should exist in widget and other elements", settings
+icons, "Drag and drop should work", slow first load, and no
+auto-created screens. Not device-verified yet. No permission
+change (exactly three, no `INTERNET`).
+
+### Added
+
+- Agent-native local API ([AGENT.md](AGENT.md)): exported
+  Messenger service `dev.rustyhome.action.AGENT_SERVICE`,
+  JSON-RPC methods to observe (screens/layout/apps/widgets/
+  settings), rearrange (move/folders/pages/widgets/settings/
+  gestures, validated + undoable), present declarative home
+  cards (closed component catalog), and launch. Capability
+  grants observe/present/rearrange/launch with in-launcher
+  prompt (allow once / always / deny), revocation and audit log
+  in Settings -> Agent access, agent actions marked, locked
+  Private Space redacted. MCP-style tool schema in
+  [agent-tools.json](agent-tools.json). AppFunctions not adopted:
+  callers need privileged `EXECUTE_APP_FUNCTIONS` (system
+  assistants only) and Kotlin/KSP + compileSdk 37.
+- Search/filter in the widget picker, icon picker, Settings
+  sections, and large folders.
+- Icons on Settings sections/rows by default, with a Settings
+  toggle to disable them.
+
+### Fixed
+
+- Widgets not loading: host now listens from activity create
+  and never stops on pause (bind/configure pausing dropped the
+  provider's first RemoteViews); create/recreate/resume trigger
+  a stop/start replay of stored views plus a provider update
+  nudge; blank views are recreated with backoff; create
+  failures keep the placement and show the failing stage on the
+  placeholder instead of deleting the widget. Per-stage widget
+  diagnostics (spec/info/create/attach/views/rect/errors).
+- Apps scrolling: GPUI overflow containers do not consume touch
+  pans (mouse hit test), so the root pan now drives the visible
+  list offset directly, with momentum and overscroll-only
+  pull-down-to-close. Same for Settings/widgets/icon lists.
+- Back button/gesture: Android back callback queues a `back`
+  event and never finishes the activity; shell pops the layer
+  stack (prompt/menu/folder/Apps/Settings -> home), home root
+  is a no-op.
+- Drag and drop: pan events start/move/drop drags when
+  long-press move phases do not stream; target highlight, edge
+  page turn, Back cancels.
+- First load: layout/shell render first; app enumeration, icon
+  decode and shortcut sweep run as timed stages after the first
+  frame, with a startup timing breakdown in diagnostics.
+- Swiping past the last screen no longer creates a screen; a
+  transient hint ("Last screen — swipe right / tap + to create
+  a new screen") shows instead. Creation is explicit (+ / home
+  options).
+
 ## [0.6.0] — 2026-12-18 (versionCode 600)
 
 Owner device report on 0.5.0: "Gausters, widgets and wallpaper
