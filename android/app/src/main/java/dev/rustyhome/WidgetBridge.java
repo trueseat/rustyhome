@@ -19,6 +19,10 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.widget.RemoteViews;
 import android.os.Process;
 import android.os.UserHandle;
 import android.os.UserManager;
@@ -34,6 +38,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -81,6 +86,12 @@ import java.util.zip.ZipOutputStream;
  *       &lt;providerKey&gt;", "widget_cancelled &lt;id&gt;",
  *       "widget_gone &lt;id&gt;" (sync spec named an id the system no
  *       longer knows; once per id until it leaves the spec),
+ *       "widget_error &lt;id&gt; &lt;stage&gt; &lt;message_token&gt;"
+ *       (info_missing/create_failed/recreate_failed/size_failed;
+ *       message has spaces as underscores; de-duplicated per
+ *       id+stage+message until views arrive — the shell should show
+ *       an error placeholder, and create_failed does NOT remove the
+ *       placement: creation is retried),
  *       "widget_longpress &lt;id&gt;", "pin_widget", "pin_shortcut",
  *       "export_done", "export_failed", "import_ready",
  *       "import_failed", "import_zip_ready",
@@ -99,6 +110,19 @@ import java.util.zip.ZipOutputStream;
  *       widget_ready event; widget_cancelled means it was deleted).
  *       Other String returns are "ok" / "error:..." unless noted.</li>
  * </ul>
+ *
+ * <p>Host listening runs for the process lifetime (Launcher3
+ * pattern): it starts in {@link #attach(Activity)} and is NOT
+ * stopped on pause, because the bind-consent / configure activities
+ * pause us exactly while the provider sends its first RemoteViews,
+ * and a provider may not resend until its next periodic update.
+ * Views created after listening started additionally get a
+ * debounced stop/start "replay" (startListening returns the
+ * service's stored RemoteViews for every bound id) plus an
+ * ACTION_APPWIDGET_UPDATE nudge to the provider; a view that still
+ * has received no RemoteViews after a grace period is recreated
+ * (bounded, spaced) with another replay + nudge. See
+ * {@link #diagnostics()} for the stage/error trail this leaves.
  *
  * <p>Pin-widget flow: pinInfo gives the provider key; call startBind
  * with it, wait for widget_ready, then acceptPin(id). Accepting
@@ -145,6 +169,158 @@ public final class WidgetBridge {
     private static final Set<Integer> GONE_NOTIFIED = new HashSet<>();
     /** Last synced rect per id: {x, y, w, h, visible} in dp. UI thread only. */
     private static final Map<Integer, float[]> RECTS = new HashMap<>();
+
+    /** Tag on the overlay layer so MainActivity traversals skip it. */
+    public static final String LAYER_TAG = "rustyhome_widget_layer";
+
+    // ---- diagnostics + blank-widget recovery state ----------------------
+    // STATES and the diag scalars are guarded by WidgetBridge.class so
+    // diagnostics() (called from the Rust/JNI thread) reads a coherent
+    // snapshot; view-derived fields (childCount/visibility/rect/layer)
+    // are snapshotted into them on the UI thread at sync / update /
+    // attach / resume time rather than read off-thread.
+    private static final long RECOVERY_GRACE_MS = 3000;
+    private static final long RECOVERY_INTERVAL_MS = 5000;
+    private static final int RECOVERY_MAX_RECREATES = 8;
+    private static final long REPLAY_DELAY_MS = 250;
+    private static final int MAX_DIAG_ERRORS = 32;
+    private static final Handler UI_HANDLER = new Handler(Looper.getMainLooper());
+
+    private static final class WidgetState {
+        String stage = "view_created";
+        String provider = "";
+        long createdMs;
+        long lastRecoveryMs;
+        long viewsMs;
+        int recreated;
+        boolean receivedViews;
+        int childCount;
+        int visibility = View.VISIBLE;
+        String rect = "";
+        String lastError = "";
+        // Spec/view-attachment snapshot (see diagnostics()).
+        boolean specReceived;
+        long lastSpecMs;
+        long lastCreateAttemptMs;
+        boolean attached;
+        boolean parentIsLayer;
+        int layerIndex = -1;
+        String rectPx = "";
+        String errorNotified = "";
+    }
+
+    private static final Map<Integer, WidgetState> STATES = new HashMap<>();
+    private static final ArrayDeque<String> DIAG_ERRORS = new ArrayDeque<>();
+    private static boolean listening;
+    private static long listeningSinceMs;
+    private static String lastListenError = "";
+    private static String pendingStage = "none";
+    private static boolean layerAttachedSnapshot;
+    private static int layerChildrenSnapshot;
+    private static int layerVisibilitySnapshot = View.GONE;
+    private static float layerAlphaSnapshot = 1f;
+    private static float layerElevationSnapshot;
+    private static boolean replayScheduled;
+    private static WeakReference<Activity> lastActivity;
+    private static long syncCount;
+    private static long lastSyncMs;
+    private static String lastSpecIds = "";
+    private static String lastSpec;
+    private static int layerIndexInParentSnapshot = -1;
+    private static String layerParentSnapshot = "";
+
+    private static long nowMs() {
+        return SystemClock.elapsedRealtime();
+    }
+
+    /** Stage-tagged diagnostic ring (picker/bind/consent/configure/ready/sync/create/size/...). */
+    private static void recordDiag(String stage, String message) {
+        synchronized (WidgetBridge.class) {
+            while (DIAG_ERRORS.size() >= MAX_DIAG_ERRORS) DIAG_ERRORS.pollFirst();
+            DIAG_ERRORS.addLast(nowMs() + " [" + stage + "] " + sanitize(message));
+        }
+    }
+
+    private static void recordError(String stage, Exception e) {
+        recordDiag(stage, errorString(e));
+    }
+
+    private static void setPendingStage(String stage) {
+        synchronized (WidgetBridge.class) {
+            pendingStage = stage;
+        }
+        recordDiag(stage, "pending_stage=" + stage);
+    }
+
+    private static WidgetState stateFor(int id) {
+        synchronized (WidgetBridge.class) {
+            WidgetState st = STATES.get(id);
+            if (st == null) {
+                st = new WidgetState();
+                st.createdMs = nowMs();
+                STATES.put(id, st);
+            }
+            return st;
+        }
+    }
+
+    private static void snapshotLayer() {
+        FrameLayout l = layer;
+        synchronized (WidgetBridge.class) {
+            layerAttachedSnapshot = l != null && l.getParent() != null;
+            layerParentSnapshot = l != null && l.getParent() != null
+                    ? l.getParent().getClass().getSimpleName() : "";
+            layerIndexInParentSnapshot = -1;
+            if (l != null && l.getParent() instanceof android.view.ViewGroup) {
+                layerIndexInParentSnapshot =
+                        ((android.view.ViewGroup) l.getParent()).indexOfChild(l);
+            }
+            layerChildrenSnapshot = l != null ? l.getChildCount() : 0;
+            layerVisibilitySnapshot = l != null ? l.getVisibility() : View.GONE;
+            layerAlphaSnapshot = l != null ? l.getAlpha() : 0f;
+            layerElevationSnapshot = l != null ? l.getElevation() : 0f;
+        }
+    }
+
+    /** Snapshot a host view's attachment/z-order/px rect. UI thread. */
+    private static void snapshotView(int id, AppWidgetHostView view) {
+        if (view == null) return;
+        WidgetState st = stateFor(id);
+        android.view.ViewGroup.LayoutParams lp = view.getLayoutParams();
+        String px = "";
+        if (lp instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) lp;
+            px = flp.leftMargin + "," + flp.topMargin + ","
+                    + flp.width + "," + flp.height;
+        }
+        synchronized (WidgetBridge.class) {
+            st.attached = view.isAttachedToWindow();
+            st.parentIsLayer = view.getParent() == layer;
+            st.layerIndex = layer != null ? layer.indexOfChild(view) : -1;
+            st.childCount = view.getChildCount();
+            st.visibility = view.getVisibility();
+            if (!px.isEmpty()) st.rectPx = px;
+        }
+    }
+
+    /**
+     * Record + queue a widget_error event, de-duplicated per
+     * id+stage+message until RemoteViews arrive. Never swallowed:
+     * diagnostics() keeps last_error and the stage-tagged ring.
+     */
+    private static void notifyWidgetError(int id, String stage, String message) {
+        String token = sanitize(message).replace(' ', '_');
+        if (token.length() > 120) token = token.substring(0, 120);
+        WidgetState st = stateFor(id);
+        synchronized (WidgetBridge.class) {
+            st.lastError = sanitize(message);
+            String key = stage + " " + token;
+            if (key.equals(st.errorNotified)) return;
+            st.errorNotified = key;
+        }
+        recordDiag(stage, "widget_error id=" + id + " " + sanitize(message));
+        LauncherBridge.queueEvent("widget_error " + id + " " + stage + " " + token);
+    }
 
     // ---- widget editor (native move/resize frame) state, UI thread only ----
     private static final int DIR_MOVE = 0;
@@ -246,6 +422,25 @@ public final class WidgetBridge {
             detector.onTouchEvent(ev);
             return longPressFired || super.onTouchEvent(ev);
         }
+
+        @Override
+        public void updateAppWidget(RemoteViews views) {
+            super.updateAppWidget(views);
+            int id = getAppWidgetId();
+            if (id < 0) return;
+            WidgetState st = stateFor(id);
+            synchronized (WidgetBridge.class) {
+                st.receivedViews = true;
+                st.viewsMs = nowMs();
+                st.stage = "views_attached";
+                st.childCount = getChildCount();
+                st.visibility = getVisibility();
+                st.errorNotified = "";
+            }
+            snapshotView(id, this);
+            recordDiag("sync", "views_attached id=" + id
+                    + " children=" + getChildCount());
+        }
     }
 
     private static void queueLongPress(int appWidgetId) {
@@ -267,29 +462,142 @@ public final class WidgetBridge {
     }
 
     /**
+     * Start receiving widget updates, once. Listening then runs for
+     * the process lifetime (see class doc): never stopped on pause.
+     * Idempotent; failures are recorded for diagnostics().
+     */
+    private static void ensureListening(Activity activity) {
+        AppWidgetHost h = ensureHost(activity);
+        synchronized (WidgetBridge.class) {
+            if (listening) return;
+        }
+        try {
+            h.startListening();
+            synchronized (WidgetBridge.class) {
+                listening = true;
+                listeningSinceMs = nowMs();
+                lastListenError = "";
+            }
+            recordDiag("sync", "startListening ok");
+        } catch (Exception e) {
+            synchronized (WidgetBridge.class) {
+                listening = false;
+                lastListenError = errorString(e);
+            }
+            recordError("sync", e);
+        }
+    }
+
+    /**
+     * Debounced stop/start of listening. startListening makes the
+     * service replay its stored RemoteViews for every bound id to
+     * the views currently in the host map, which is the reliable way
+     * to fill a view created after listening first started (the
+     * initial replay found no view and was dropped; the provider
+     * may not resend for a long time). Updates arriving during the
+     * brief stop are stored by the service and replayed on start.
+     */
+    private static void scheduleReplay(final Activity activity, final String reason) {
+        synchronized (WidgetBridge.class) {
+            if (replayScheduled) return;
+            replayScheduled = true;
+        }
+        UI_HANDLER.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                synchronized (WidgetBridge.class) {
+                    replayScheduled = false;
+                }
+                Activity a = activity;
+                if (a == null && lastActivity != null) a = lastActivity.get();
+                if (a == null) {
+                    recordDiag("sync", "replay skipped: no activity (" + reason + ")");
+                    return;
+                }
+                AppWidgetHost h = ensureHost(a);
+                try {
+                    h.stopListening();
+                } catch (Exception e) {
+                    recordError("sync", e);
+                }
+                synchronized (WidgetBridge.class) {
+                    listening = false;
+                }
+                ensureListening(a);
+                recordDiag("sync", "replay restart (" + reason + ")");
+            }
+        }, REPLAY_DELAY_MS);
+    }
+
+    /** Ask the provider to send fresh RemoteViews for one id. UI thread. */
+    private static void nudgeProvider(Activity activity, int id,
+                                      AppWidgetProviderInfo info) {
+        if (info == null || info.provider == null) return;
+        try {
+            Intent intent = new Intent(AppWidgetManager.ACTION_APPWIDGET_UPDATE);
+            intent.setComponent(info.provider);
+            intent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, new int[]{id});
+            // Same-profile providers receive this; a cross-profile
+            // provider may not (no INTERACT_ACROSS_USERS, by design),
+            // in which case the listening replay is what fills it.
+            activity.sendBroadcast(intent);
+            recordDiag("sync", "nudge id=" + id + " provider="
+                    + info.provider.flattenToShortString());
+        } catch (Exception e) {
+            WidgetState st = stateFor(id);
+            synchronized (WidgetBridge.class) {
+                st.lastError = errorString(e);
+            }
+            recordError("sync", e);
+        }
+    }
+
+    /** Layer above the GPUI surface, visible and opaque. UI thread. */
+    private static void bringLayerToFront() {
+        FrameLayout l = layer;
+        if (l == null) return;
+        l.setVisibility(View.VISIBLE);
+        l.setAlpha(1f);
+        if (l.getParent() != null) l.bringToFront();
+        if (editor != null) editor.bringToFront();
+        snapshotLayer();
+    }
+
+    /**
      * Create the host and the overlay layer above the GPUI surface.
      * Call from MainActivity.onCreate after super.onCreate. Safe to
      * call again after activity recreation: existing host views are
-     * re-parented into the new layer.
+     * re-parented into the new layer. Listening starts here (not on
+     * resume) so the provider's first update is never missed.
      */
     public static void attach(Activity activity) {
         ensureHost(activity);
+        ensureListening(activity);
+        lastActivity = new WeakReference<>(activity);
         if (layer != null && layerActivity != null
                 && layerActivity.get() == activity && layer.getParent() != null) {
+            bringLayerToFront();
             return;
         }
         FrameLayout newLayer = new FrameLayout(activity);
+        newLayer.setTag(LAYER_TAG);
         newLayer.setClickable(false);
         newLayer.setFocusable(false);
         newLayer.setFocusableInTouchMode(false);
         // Editor handles may extend past the widget (and screen) edge.
         newLayer.setClipChildren(false);
         newLayer.setClipToPadding(false);
+        float density = activity.getResources().getDisplayMetrics().density;
+        // Above sibling content (the GPUI surface) in z-order; the
+        // layer has no background, so this casts no shadow itself.
+        newLayer.setElevation(4f * density);
         // Re-parent surviving host views (activity recreation).
         for (AppWidgetHostView view : VIEWS.values()) {
             if (view.getParent() instanceof FrameLayout) {
                 ((FrameLayout) view.getParent()).removeView(view);
             }
+            view.setVisibility(view.getVisibility());
+            view.setAlpha(1f);
             newLayer.addView(view);
         }
         // Editor frame stays above every host view.
@@ -304,28 +612,288 @@ public final class WidgetBridge {
         activity.addContentView(newLayer, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
-    }
-
-    /** MainActivity.onResume hook: widget updates flow while visible. */
-    public static void onResume(Activity activity) {
-        try {
-            ensureHost(activity).startListening();
-        } catch (Exception e) {
-            // Host listening is best-effort; syncWidgets still places views.
-        }
-    }
-
-    /** MainActivity.onPause hook. */
-    public static void onPause(Activity activity) {
-        try {
-            AppWidgetHost h;
-            synchronized (WidgetBridge.class) {
-                h = host;
+        bringLayerToFront();
+        // Re-parented views that never got RemoteViews: replay the
+        // service's stored views into them and re-check shortly.
+        boolean anyAwaiting = false;
+        synchronized (WidgetBridge.class) {
+            for (WidgetState st : STATES.values()) {
+                if (!st.receivedViews) anyAwaiting = true;
             }
-            if (h != null) h.stopListening();
-        } catch (Exception e) {
-            // ignore
         }
+        if (anyAwaiting) {
+            scheduleReplay(activity, "attach awaiting");
+            for (Integer id : new ArrayList<>(VIEWS.keySet())) {
+                scheduleRecoveryCheck(id, RECOVERY_GRACE_MS);
+            }
+        }
+        recordDiag("sync", "attach layer_children=" + newLayer.getChildCount());
+    }
+
+    /**
+     * MainActivity.onResume hook. Re-asserts the layer (surface
+     * recreation can restack siblings) and, for widgets still
+     * awaiting RemoteViews, replays stored views + re-checks.
+     * Listening is already running; it is never stopped on pause.
+     */
+    public static void onResume(Activity activity) {
+        lastActivity = new WeakReference<>(activity);
+        attach(activity);
+        ensureListening(activity);
+        bringLayerToFront();
+        boolean anyAwaiting = false;
+        synchronized (WidgetBridge.class) {
+            for (Map.Entry<Integer, WidgetState> e : STATES.entrySet()) {
+                if (!e.getValue().receivedViews && VIEWS.containsKey(e.getKey())) {
+                    anyAwaiting = true;
+                }
+            }
+        }
+        if (anyAwaiting) {
+            scheduleReplay(activity, "resume awaiting");
+            for (Integer id : new ArrayList<>(VIEWS.keySet())) {
+                scheduleRecoveryCheck(id, 1500);
+            }
+        }
+        recordDiag("sync", "resume awaiting=" + anyAwaiting);
+    }
+
+    /**
+     * MainActivity.onPause hook. Deliberately does NOT stop
+     * listening: the bind-consent and configure activities pause us
+     * exactly while the provider sends its first RemoteViews, and
+     * dropping that update leaves a blank widget until the
+     * provider's next periodic update (Launcher3 keeps listening
+     * for the process lifetime for the same reason).
+     */
+    public static void onPause(Activity activity) {
+        recordDiag("sync", "pause (listening kept)");
+    }
+
+    // ---- blank-widget recovery + diagnostics ------------------------------
+
+    private static void scheduleRecoveryCheck(final int id, long delayMs) {
+        UI_HANDLER.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                checkWidgetViews(id);
+            }
+        }, delayMs);
+    }
+
+    /**
+     * UI thread. A view that has received no RemoteViews after the
+     * grace period is recreated (host.createView again) and the
+     * provider nudged, at most every RECOVERY_INTERVAL_MS and
+     * RECOVERY_MAX_RECREATES times per placement; a listening replay
+     * follows each recreate. Also invoked from syncWidgets.
+     */
+    private static void checkWidgetViews(int id) {
+        AppWidgetHostView view = VIEWS.get(id);
+        if (view == null) return;
+        snapshotView(id, view);
+        WidgetState st = stateFor(id);
+        long now = nowMs();
+        synchronized (WidgetBridge.class) {
+            st.childCount = view.getChildCount();
+            st.visibility = view.getVisibility();
+            if (st.receivedViews || view.getChildCount() > 0 && st.viewsMs > 0) {
+                st.stage = "views_attached";
+                return;
+            }
+            if (now - st.createdMs < RECOVERY_GRACE_MS) {
+                scheduleRecoveryCheck(id, RECOVERY_GRACE_MS - (now - st.createdMs));
+                return;
+            }
+            if (st.recreated >= RECOVERY_MAX_RECREATES) {
+                if (!"awaiting_views_exhausted".equals(st.stage)) {
+                    st.stage = "awaiting_views_exhausted";
+                    recordDiag("create", "awaiting_views_exhausted id=" + id);
+                    notifyWidgetError(id, "awaiting_views_exhausted",
+                            "no RemoteViews after " + st.recreated
+                                    + " recreates");
+                }
+                return;
+            }
+            if (now - st.lastRecoveryMs < RECOVERY_INTERVAL_MS && st.lastRecoveryMs != 0) {
+                scheduleRecoveryCheck(id,
+                        RECOVERY_INTERVAL_MS - (now - st.lastRecoveryMs));
+                return;
+            }
+        }
+        if (id == editorId) {
+            // Never swap the view out from under the editor/drag.
+            scheduleRecoveryCheck(id, RECOVERY_INTERVAL_MS);
+            return;
+        }
+        Activity activity = lastActivity != null ? lastActivity.get() : null;
+        if (activity == null) {
+            recordDiag("create", "recovery skipped id=" + id + ": no activity");
+            scheduleRecoveryCheck(id, RECOVERY_INTERVAL_MS);
+            return;
+        }
+        recreateView(activity, id);
+        scheduleRecoveryCheck(id, RECOVERY_INTERVAL_MS);
+    }
+
+    /** Replace a blank host view with a fresh one at the same rect. UI thread. */
+    private static void recreateView(Activity activity, int id) {
+        float[] rect = RECTS.get(id);
+        AppWidgetHostView old = VIEWS.get(id);
+        if (rect == null || old == null || layer == null) return;
+        AppWidgetManager manager = AppWidgetManager.getInstance(activity);
+        AppWidgetProviderInfo info = null;
+        try {
+            info = manager != null ? manager.getAppWidgetInfo(id) : null;
+        } catch (Exception e) {
+            recordError("create", e);
+        }
+        WidgetState st = stateFor(id);
+        if (info == null) {
+            synchronized (WidgetBridge.class) {
+                st.stage = "info_missing";
+            }
+            notifyWidgetError(id, "info_missing",
+                    "getAppWidgetInfo null on recreate");
+            return;
+        }
+        AppWidgetHostView view;
+        try {
+            view = ensureHost(activity).createView(activity, id, info);
+        } catch (Exception e) {
+            synchronized (WidgetBridge.class) {
+                st.lastRecoveryMs = nowMs();
+            }
+            notifyWidgetError(id, "recreate_failed", errorString(e));
+            return;
+        }
+        final int viewId = id;
+        view.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View v) {
+                queueLongPress(viewId);
+                return true;
+            }
+        });
+        float density = activity.getResources().getDisplayMetrics().density;
+        // Position/visibility before addView so the first layout is
+        // already at the final rect.
+        positionView(view, rect[0], rect[1], rect[2], rect[3], density);
+        view.setVisibility(rect[4] == 0f ? View.GONE : View.VISIBLE);
+        view.setAlpha(1f);
+        layer.addView(view);
+        VIEWS.put(id, view);
+        layer.removeView(old);
+        LAST_SIZES.remove(id);
+        synchronized (WidgetBridge.class) {
+            st.recreated++;
+            st.createdMs = nowMs();
+            st.lastRecoveryMs = nowMs();
+            st.receivedViews = false;
+            st.viewsMs = 0;
+            st.stage = "awaiting_views";
+            st.childCount = view.getChildCount();
+            st.visibility = view.getVisibility();
+            st.provider = info.provider != null
+                    ? info.provider.flattenToShortString() : "";
+        }
+        recordDiag("create", "recreated id=" + id + " attempt=" + st.recreated);
+        snapshotView(id, view);
+        bringLayerToFront();
+        reportSize(id, view, Math.round(rect[2]), Math.round(rect[3]));
+        scheduleReplay(activity, "recreate id=" + id);
+        nudgeProvider(activity, id, info);
+    }
+
+    /**
+     * Multi-line widget diagnostics for the shell's diagnostics
+     * surface. Snapshot-based (see STATES note), safe from any
+     * thread. Format:
+     * <pre>
+     * widget_diagnostics v1
+     * listening=1 listening_age_ms=.. last_listen_error=..
+     * host_id=1024 layer_attached=1 layer_children=.. layer_visibility=..
+     *   layer_alpha=.. layer_elevation=.. layer_parent=..
+     *   layer_index_in_parent=..
+     * sync_count=.. last_sync_age_ms=.. last_spec_ids=1,2,3
+     * pending_bind_id=.. pending_stage=.. pending_provider=..
+     * widgets=N
+     * widget id=.. stage=.. provider=.. spec_received=0/1
+     *   last_spec_age_ms=.. received=0/1 child_count=..
+     *   visibility=.. attached=0/1 parent_is_layer=0/1 layer_index=..
+     *   rect=x,y,w,h,visible rect_px=x,y,w,h recreated=.. age_ms=..
+     *   views_age_ms=.. last_error=..
+     * errors:
+     * &lt;elapsedMs&gt; [stage] message   (ring, oldest first)
+     * </pre>
+     * Stages: info_missing / view_created / awaiting_views /
+     * views_attached / awaiting_views_exhausted per widget;
+     * picker/bind/consent/configure/ready/cancelled for the pending
+     * bind flow.
+     */
+    public static String diagnostics() {
+        long now = nowMs();
+        StringBuilder sb = new StringBuilder();
+        synchronized (WidgetBridge.class) {
+            sb.append("widget_diagnostics v1\n");
+            sb.append("listening=").append(listening ? 1 : 0)
+                    .append(" listening_age_ms=")
+                    .append(listening ? now - listeningSinceMs : -1)
+                    .append(" last_listen_error=").append(lastListenError)
+                    .append('\n');
+            sb.append("host_id=").append(HOST_ID)
+                    .append(" layer_attached=").append(layerAttachedSnapshot ? 1 : 0)
+                    .append(" layer_children=").append(layerChildrenSnapshot)
+                    .append(" layer_visibility=").append(layerVisibilitySnapshot)
+                    .append(" layer_alpha=").append(layerAlphaSnapshot)
+                    .append(" layer_elevation=").append(layerElevationSnapshot)
+                    .append(" layer_parent=").append(layerParentSnapshot)
+                    .append(" layer_index_in_parent=")
+                    .append(layerIndexInParentSnapshot)
+                    .append('\n');
+            sb.append("sync_count=").append(syncCount)
+                    .append(" last_sync_age_ms=")
+                    .append(lastSyncMs > 0 ? now - lastSyncMs : -1)
+                    .append(" last_spec_ids=").append(lastSpecIds)
+                    .append('\n');
+            sb.append("pending_bind_id=").append(pendingBindId)
+                    .append(" pending_stage=").append(pendingStage)
+                    .append(" pending_provider=")
+                    .append(pendingProviderKey != null ? pendingProviderKey : "")
+                    .append('\n');
+            List<Integer> ids = new ArrayList<>(STATES.keySet());
+            Collections.sort(ids);
+            sb.append("widgets=").append(ids.size()).append('\n');
+            for (Integer id : ids) {
+                WidgetState st = STATES.get(id);
+                sb.append("widget id=").append(id)
+                        .append(" stage=").append(st.stage)
+                        .append(" provider=").append(st.provider)
+                        .append(" spec_received=").append(st.specReceived ? 1 : 0)
+                        .append(" last_spec_age_ms=")
+                        .append(st.lastSpecMs > 0 ? now - st.lastSpecMs : -1)
+                        .append(" received=").append(st.receivedViews ? 1 : 0)
+                        .append(" child_count=").append(st.childCount)
+                        .append(" visibility=").append(st.visibility)
+                        .append(" attached=").append(st.attached ? 1 : 0)
+                        .append(" parent_is_layer=")
+                        .append(st.parentIsLayer ? 1 : 0)
+                        .append(" layer_index=").append(st.layerIndex)
+                        .append(" rect=").append(st.rect)
+                        .append(" rect_px=").append(st.rectPx)
+                        .append(" recreated=").append(st.recreated)
+                        .append(" age_ms=").append(now - st.createdMs)
+                        .append(" views_age_ms=")
+                        .append(st.viewsMs > 0 ? now - st.viewsMs : -1)
+                        .append(" last_error=").append(st.lastError)
+                        .append('\n');
+            }
+            sb.append("errors:\n");
+            for (String line : DIAG_ERRORS) {
+                sb.append(line).append('\n');
+            }
+        }
+        return sb.toString();
     }
 
     // ---- small helpers ----------------------------------------------------
@@ -488,6 +1056,7 @@ public final class WidgetBridge {
      * doc for the wire format.
      */
     public static String listProviders(Activity activity) {
+        setPendingStage("picker");
         LauncherApps launcherApps =
                 (LauncherApps) activity.getSystemService(Context.LAUNCHER_APPS_SERVICE);
         AppWidgetManager manager = AppWidgetManager.getInstance(activity);
@@ -504,6 +1073,7 @@ public final class WidgetBridge {
             try {
                 providers = manager.getInstalledProvidersForProfile(profile);
             } catch (Exception e) {
+                recordError("picker", e);
                 continue;
             }
             if (providers == null) continue;
@@ -535,6 +1105,7 @@ public final class WidgetBridge {
         for (ProviderRow row : rows) {
             sb.append(row.line).append('\n');
         }
+        recordDiag("picker", "providers=" + rows.size());
         return sb.toString();
     }
 
@@ -569,6 +1140,12 @@ public final class WidgetBridge {
      * be pending at a time.
      */
     public static String startBind(Activity activity, String providerKey) {
+        setPendingStage("bind");
+        lastActivity = new WeakReference<>(activity);
+        // Listening must be running before the bind so the
+        // provider's first RemoteViews (sent while the consent /
+        // configure activity pauses us) are captured, not dropped.
+        ensureListening(activity);
         if (providerKey == null) return "error: null provider key";
         int slash = providerKey.indexOf('/');
         int at = providerKey.lastIndexOf('@');
@@ -605,9 +1182,13 @@ public final class WidgetBridge {
                 }
             }
         } catch (Exception e) {
+            recordError("bind", e);
             return errorString(e);
         }
-        if (info == null) return "error: unknown provider " + sanitize(providerKey);
+        if (info == null) {
+            recordDiag("bind", "unknown provider " + sanitize(providerKey));
+            return "error: unknown provider " + sanitize(providerKey);
+        }
 
         synchronized (WidgetBridge.class) {
             if (pendingBindId != -1) return "error: bind already in progress";
@@ -617,8 +1198,11 @@ public final class WidgetBridge {
         try {
             appWidgetId = h.allocateAppWidgetId();
         } catch (Exception e) {
+            recordError("bind", e);
             return errorString(e);
         }
+        recordDiag("bind", "allocated id=" + appWidgetId
+                + " provider=" + sanitize(providerKey));
         synchronized (WidgetBridge.class) {
             pendingBindId = appWidgetId;
             pendingProviderKey = providerKey;
@@ -630,8 +1214,11 @@ public final class WidgetBridge {
             allowed = manager.bindAppWidgetIdIfAllowed(appWidgetId, user, provider, null);
         } catch (Exception e) {
             // SecurityException etc.: fall through to the consent UI.
+            recordDiag("bind", "bindAppWidgetIdIfAllowed threw: "
+                    + errorString(e));
             allowed = false;
         }
+        recordDiag("bind", "bind_if_allowed=" + allowed + " id=" + appWidgetId);
         if (allowed) {
             maybeConfigure(activity);
             return String.valueOf(appWidgetId);
@@ -640,9 +1227,11 @@ public final class WidgetBridge {
         intent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId);
         intent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, provider);
         intent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER_PROFILE, user);
+        setPendingStage("consent");
         try {
             activity.startActivityForResult(intent, RC_BIND);
         } catch (Exception e) {
+            recordError("consent", e);
             cancelPending(activity);
             return errorString(e);
         }
@@ -668,10 +1257,14 @@ public final class WidgetBridge {
             finishReady();
             return;
         }
+        setPendingStage("configure");
+        recordDiag("configure", "launch id=" + appWidgetId
+                + " component=" + configure.flattenToShortString());
         try {
             ensureHost(activity).startAppWidgetConfigureActivityForResult(
                     activity, appWidgetId, 0, RC_CONFIGURE, null);
         } catch (Exception e) {
+            recordError("configure", e);
             finishReady();
         }
     }
@@ -687,6 +1280,14 @@ public final class WidgetBridge {
             pendingConfigure = null;
         }
         if (appWidgetId != -1) {
+            setPendingStage("ready");
+            recordDiag("ready", "widget_ready id=" + appWidgetId
+                    + " provider=" + (key != null ? key : ""));
+            WidgetState st = stateFor(appWidgetId);
+            synchronized (WidgetBridge.class) {
+                if (!st.receivedViews) st.stage = "awaiting_views";
+                if (key != null) st.provider = key;
+            }
             LauncherBridge.queueEvent("widget_ready " + appWidgetId
                     + (key != null ? " " + key : ""));
         }
@@ -701,9 +1302,15 @@ public final class WidgetBridge {
             pendingConfigure = null;
         }
         if (appWidgetId == -1) return;
+        setPendingStage("cancelled");
+        recordDiag("cancelled", "widget_cancelled id=" + appWidgetId);
+        synchronized (WidgetBridge.class) {
+            STATES.remove(appWidgetId);
+        }
         try {
             ensureHost(activity).deleteAppWidgetId(appWidgetId);
         } catch (Exception e) {
+            recordError("cancelled", e);
             // Still report the cancellation below.
         }
         LauncherBridge.queueEvent("widget_cancelled " + appWidgetId);
@@ -752,6 +1359,7 @@ public final class WidgetBridge {
                                            int resultCode, Intent data) {
         switch (requestCode) {
             case RC_BIND:
+                recordDiag("consent", "result=" + resultCode);
                 recoverPending(activity, data);
                 if (resultCode == Activity.RESULT_OK) {
                     maybeConfigure(activity);
@@ -760,6 +1368,7 @@ public final class WidgetBridge {
                 }
                 return true;
             case RC_CONFIGURE:
+                recordDiag("configure", "result=" + resultCode);
                 recoverPending(activity, data);
                 if (resultCode == Activity.RESULT_OK) {
                     finishReady();
@@ -786,6 +1395,22 @@ public final class WidgetBridge {
 
     // ---- view sync ----------------------------------------------------------
 
+    /** Re-run the last sync spec after a create failure (retry). UI thread. */
+    private static void scheduleSyncRetry(final Activity activity) {
+        UI_HANDLER.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                String spec;
+                synchronized (WidgetBridge.class) {
+                    spec = lastSpec;
+                }
+                Activity a = activity;
+                if (a == null && lastActivity != null) a = lastActivity.get();
+                if (a != null && spec != null) syncWidgetsOnUi(a, spec);
+            }
+        }, RECOVERY_INTERVAL_MS);
+    }
+
     /**
      * Mirror Rust's widget layout into host views. Spec: one widget
      * per line, "id,x,y,w,h,visible" in dp (logical px); visible is
@@ -803,7 +1428,9 @@ public final class WidgetBridge {
     }
 
     private static void syncWidgetsOnUi(Activity activity, String spec) {
+        lastActivity = new WeakReference<>(activity);
         attach(activity);
+        ensureListening(activity);
         AppWidgetHost h = ensureHost(activity);
         AppWidgetManager manager = AppWidgetManager.getInstance(activity);
         float density = activity.getResources().getDisplayMetrics().density;
@@ -839,37 +1466,93 @@ public final class WidgetBridge {
             if (view != null && layer != null) layer.removeView(view);
             LAST_SIZES.remove(id);
             RECTS.remove(id);
+            synchronized (WidgetBridge.class) {
+                STATES.remove(id);
+            }
             // Rust removed the widget: editor goes away silently
             // (no cancel event; Rust initiated this).
             if (id == editorId) hideEditorOnUi();
         }
         GONE_NOTIFIED.retainAll(desired.keySet());
+        // Drop diagnostics state for ids Rust no longer places
+        // (info_missing ids stay while they are in the spec).
+        synchronized (WidgetBridge.class) {
+            STATES.keySet().retainAll(desired.keySet());
+            syncCount++;
+            lastSyncMs = nowMs();
+            lastSpec = spec;
+            StringBuilder ids = new StringBuilder();
+            List<Integer> sorted = new ArrayList<>(desired.keySet());
+            Collections.sort(sorted);
+            for (Integer id : sorted) {
+                if (ids.length() > 0) ids.append(',');
+                ids.append(id);
+            }
+            lastSpecIds = ids.toString();
+        }
 
         for (Map.Entry<Integer, float[]> entry : desired.entrySet()) {
             int id = entry.getKey();
             float[] rect = entry.getValue();
+            {
+                WidgetState st = stateFor(id);
+                synchronized (WidgetBridge.class) {
+                    st.specReceived = true;
+                    st.lastSpecMs = nowMs();
+                    st.rect = rectString(rect);
+                }
+            }
             AppWidgetHostView view = VIEWS.get(id);
+            boolean created = false;
             if (view == null) {
                 AppWidgetProviderInfo info = null;
                 try {
                     info = manager != null ? manager.getAppWidgetInfo(id) : null;
                 } catch (Exception e) {
+                    recordError("create", e);
                     info = null;
                 }
                 if (info == null) {
+                    WidgetState st = stateFor(id);
+                    synchronized (WidgetBridge.class) {
+                        st.stage = "info_missing";
+                        st.rect = rectString(rect);
+                    }
+                    notifyWidgetError(id, "info_missing",
+                            "getAppWidgetInfo null in sync");
                     if (GONE_NOTIFIED.add(id)) {
                         LauncherBridge.queueEvent("widget_gone " + id);
                     }
                     continue;
+                }
+                {
+                    // Throttle create retries: sync can run often,
+                    // and a throwing createView must not spin (or
+                    // delete the placement via widget_gone — the
+                    // provider exists, creation is retried instead).
+                    WidgetState st = stateFor(id);
+                    long now = nowMs();
+                    synchronized (WidgetBridge.class) {
+                        if ("create_failed".equals(st.stage)
+                                && now - st.lastCreateAttemptMs
+                                        < RECOVERY_INTERVAL_MS) {
+                            continue;
+                        }
+                        st.lastCreateAttemptMs = now;
+                    }
                 }
                 try {
                     view = h.createView(activity, id, info);
                 } catch (Exception e) {
-                    if (GONE_NOTIFIED.add(id)) {
-                        LauncherBridge.queueEvent("widget_gone " + id);
+                    WidgetState st = stateFor(id);
+                    synchronized (WidgetBridge.class) {
+                        st.stage = "create_failed";
                     }
+                    notifyWidgetError(id, "create_failed", errorString(e));
+                    scheduleSyncRetry(activity);
                     continue;
                 }
+                created = true;
                 final int viewId = id;
                 view.setOnLongClickListener(new View.OnLongClickListener() {
                     @Override
@@ -878,12 +1561,64 @@ public final class WidgetBridge {
                         return true;
                     }
                 });
+                // Layout params + visibility + alpha BEFORE addView,
+                // so the first layout pass is already final (a view
+                // added at 0x0 can make providers render empty).
+                positionView(view, rect[0], rect[1], rect[2], rect[3], density);
+                view.setVisibility(rect[4] == 0f ? View.GONE : View.VISIBLE);
+                view.setAlpha(1f);
                 VIEWS.put(id, view);
                 if (layer != null) layer.addView(view);
                 if (editor != null) editor.bringToFront();
                 LAST_SIZES.remove(id); // force a size report below
+                WidgetState st = stateFor(id);
+                synchronized (WidgetBridge.class) {
+                    st.stage = "awaiting_views";
+                    st.createdMs = nowMs();
+                    st.receivedViews = false;
+                    st.viewsMs = 0;
+                    st.childCount = view.getChildCount();
+                    st.visibility = view.getVisibility();
+                    st.provider = info.provider != null
+                            ? info.provider.flattenToShortString() : "";
+                    st.lastError = "";
+                }
+                recordDiag("create", "view_created id=" + id
+                        + " provider=" + st.provider
+                        + " children=" + view.getChildCount());
+                // The stored-RemoteViews replay from the original
+                // startListening predates this view, so replay again
+                // now that it is in the host map, and nudge the
+                // provider for a fresh update. Recovery check after
+                // the grace period if neither lands.
+                scheduleReplay(activity, "create id=" + id);
+                nudgeProvider(activity, id, info);
+                scheduleRecoveryCheck(id, RECOVERY_GRACE_MS);
             }
             RECTS.put(id, rect.clone());
+            {
+                WidgetState st = stateFor(id);
+                synchronized (WidgetBridge.class) {
+                    st.rect = rectString(rect);
+                    st.visibility = view.getVisibility();
+                    st.childCount = view.getChildCount();
+                    if (st.receivedViews) st.stage = "views_attached";
+                }
+            }
+            if (!created) {
+                // Blank-widget recovery also runs from sync (the
+                // scheduled checks cover the no-sync case). It may
+                // replace the view; re-fetch afterwards.
+                boolean received;
+                synchronized (WidgetBridge.class) {
+                    received = stateFor(id).receivedViews;
+                }
+                if (!received) {
+                    checkWidgetViews(id);
+                    AppWidgetHostView replaced = VIEWS.get(id);
+                    if (replaced != null) view = replaced;
+                }
+            }
 
             if (id == editorId && rect[4] == 0f) {
                 // Hidden under drawer/menu/etc.: editor must not float.
@@ -898,6 +1633,8 @@ public final class WidgetBridge {
             }
             positionView(view, rect[0], rect[1], rect[2], rect[3], density);
             view.setVisibility(rect[4] == 0f ? View.GONE : View.VISIBLE);
+            view.setAlpha(1f);
+            snapshotView(id, view);
             reportSize(id, view, Math.round(rect[2]), Math.round(rect[3]));
             if (id == editorId && editor != null) {
                 // Not dragging: frame follows Rust's (snapped) rect.
@@ -905,6 +1642,13 @@ public final class WidgetBridge {
                 layoutEditor(activity);
             }
         }
+        bringLayerToFront();
+    }
+
+    private static String rectString(float[] rect) {
+        return Math.round(rect[0]) + "," + Math.round(rect[1]) + ","
+                + Math.round(rect[2]) + "," + Math.round(rect[3]) + ","
+                + (rect[4] == 0f ? 0 : 1);
     }
 
     /** Place a host view at a dp rect in the overlay layer. UI thread. */
@@ -919,14 +1663,32 @@ public final class WidgetBridge {
         view.setLayoutParams(params);
     }
 
-    /** Report a dp size to the provider when it changed. UI thread. */
-    private static void reportSize(int id, AppWidgetHostView view,
+    /**
+     * Report a dp size to the provider when it changed. UI thread.
+     * Posted to the view so it runs after attach/layout: reporting
+     * size for a not-yet-attached 0x0 view can make a provider
+     * render (and cache) an empty layout. updateAppWidgetSize also
+     * writes the options bundle (min/max/host category) through
+     * AppWidgetManager, which triggers onAppWidgetOptionsChanged.
+     */
+    private static void reportSize(final int id, final AppWidgetHostView view,
                                    int widthDpIn, int heightDpIn) {
-        int widthDp = Math.max(1, widthDpIn);
-        int heightDp = Math.max(1, heightDpIn);
+        final int widthDp = Math.max(1, widthDpIn);
+        final int heightDp = Math.max(1, heightDpIn);
         int[] last = LAST_SIZES.get(id);
         if (last != null && last[0] == widthDp && last[1] == heightDp) return;
         LAST_SIZES.put(id, new int[]{widthDp, heightDp});
+        view.post(new Runnable() {
+            @Override
+            public void run() {
+                if (VIEWS.get(id) != view) return; // replaced/removed
+                reportSizeNow(id, view, widthDp, heightDp);
+            }
+        });
+    }
+
+    private static void reportSizeNow(int id, AppWidgetHostView view,
+                                      int widthDp, int heightDp) {
         try {
             Bundle options = new Bundle();
             options.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, widthDp);
@@ -944,6 +1706,7 @@ public final class WidgetBridge {
             }
         } catch (Exception e) {
             // Provider will still get its default size.
+            notifyWidgetError(id, "size_failed", errorString(e));
         }
     }
 
@@ -957,6 +1720,9 @@ public final class WidgetBridge {
                 LAST_SIZES.remove(appWidgetId);
                 GONE_NOTIFIED.remove(appWidgetId);
                 RECTS.remove(appWidgetId);
+                synchronized (WidgetBridge.class) {
+                    STATES.remove(appWidgetId);
+                }
                 if (appWidgetId == editorId) hideEditorOnUi();
             }
         });
@@ -1368,6 +2134,7 @@ public final class WidgetBridge {
             pendingPinIntent = intent;
             pendingPinRequest = request;
         }
+        recordDiag("picker", widget ? "pin_widget intent" : "pin_shortcut intent");
         LauncherBridge.queueEvent(widget ? "pin_widget" : "pin_shortcut");
         return true;
     }

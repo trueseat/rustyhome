@@ -78,8 +78,14 @@
         android:supportsRtl="true"
         android:theme="@style/RustyhomeTheme">
 
+        <!-- enableOnBackInvokedCallback (API 33+): predictive-back
+             gesture/button dispatch to MainActivity's
+             OnBackInvokedCallback, which queues a "back" event for
+             the shell instead of finishing the launcher. Ignored
+             below API 33, where onBackPressed is the path. -->
         <activity
             android:name=".MainActivity"
+            android:enableOnBackInvokedCallback="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density"
             android:excludeFromRecents="true"
             android:exported="true"
@@ -102,6 +108,26 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+
+        <!--
+          Agent request service (Messenger IPC, AgentBridge).
+          Exported with no permission by design: any app may ASK,
+          but nothing executes here — requests are queued to the
+          Rust shell, whose capability prompt (showing the caller
+          package derived from Binder/Message.sendingUid, which the
+          sender cannot spoof) gates any action. Size, rate,
+          pending-count and timeout caps live in AgentBridge. This
+          adds no uses-permission.
+        -->
+        <service
+            android:name=".AgentService"
+            android:exported="true"
+            android:label="rustyhome agent">
+            <intent-filter>
+                <action android:name="dev.rustyhome.action.AGENT_SERVICE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </service>
 
         <!--
           Notification listener for app badges. Inert until the user
