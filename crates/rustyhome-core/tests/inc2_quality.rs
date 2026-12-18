@@ -289,7 +289,6 @@ fn prune_profile_removes_exactly_that_profile_and_is_idempotent() {
 /// (it delegates). Ignored until the core fix lands (this track may
 /// only add tests); un-ignore it in the fixing change.
 #[test]
-#[ignore = "known bug: prune leaves dissolved survivor when all folder items are pruned"]
 fn regression_prune_folder_all_items_gone_leaves_nothing() {
     for mode in ["profile", "missing"] {
         let mut layout = Layout::new(GridSpec::default()).unwrap();

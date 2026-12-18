@@ -1812,15 +1812,40 @@ impl Layout {
         }
         let folder_ids: Vec<FolderId> = self.folders.keys().copied().collect();
         for id in folder_ids {
-            let gone: Vec<AppId> = match self.folders.get(&id) {
-                Some(folder) => folder
-                    .items
-                    .iter()
-                    .filter(|item| !installed.contains(item))
-                    .cloned()
-                    .collect(),
+            let (gone, total): (Vec<AppId>, usize) = match self.folders.get(&id) {
+                Some(folder) => (
+                    folder
+                        .items
+                        .iter()
+                        .filter(|item| !installed.contains(item))
+                        .cloned()
+                        .collect(),
+                    folder.items.len(),
+                ),
                 None => continue,
             };
+            if !gone.is_empty() && gone.len() == total {
+                // Every item is gone: removing them one by one would
+                // dissolve the folder into its last survivor and
+                // leave that (also gone) app placed. Remove the
+                // folder and its placement wholesale instead.
+                report.folder_items_removed += gone.len();
+                report.folders_dissolved += 1;
+                self.folders.remove(&id);
+                for page in &mut self.pages {
+                    let before = page.cells.len();
+                    page.cells
+                        .retain(|_, p| !matches!(p, Placement::Folder(f) if *f == id));
+                    report.placements_removed += before - page.cells.len();
+                }
+                for slot in &mut self.dock {
+                    if matches!(slot, Some(Placement::Folder(f)) if *f == id) {
+                        *slot = None;
+                        report.placements_removed += 1;
+                    }
+                }
+                continue;
+            }
             for app in gone {
                 report.folder_items_removed += 1;
                 if let Ok(after) = self.folder_remove(id, &app) {

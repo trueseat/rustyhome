@@ -95,6 +95,12 @@ public final class MainActivity extends GpuiInputActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        // Re-assert wallpaper transparency: surface recreation
+        // (return from picker/configure/another launcher) can reset
+        // the holder format to opaque, hiding the wallpaper again.
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER);
+        getWindow().setFormat(PixelFormat.TRANSLUCENT);
+        makeSurfaceTranslucent(getWindow().getDecorView());
         WidgetBridge.onResume(this);
         hideInputProxyFromAccessibility();
         LauncherBridge.queueEvent("resume");

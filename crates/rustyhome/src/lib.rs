@@ -5529,6 +5529,7 @@ impl Home {
     /// Display only — never logged, persisted, or exported.
     fn diagnostics_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        lines.push("rustyhome 0.6.0 (versionCode 600)".to_string());
         lines.push(format!(
             "Gestures: swipe up = {}, swipe down = {}, double-tap empty = {}, long-press empty = {}",
             self.gestures.swipe_up.label(),
@@ -7351,6 +7352,31 @@ impl Home {
                             this.menu = None;
                         },
                     ));
+                    for (row_id, label, delta) in [
+                        ("menu-folder-earlier", "Move earlier in folder", -1i32),
+                        ("menu-folder-later", "Move later in folder", 1i32),
+                    ] {
+                        let a = app.clone();
+                        panel = panel.child(self.menu_row(
+                            row_id.into(),
+                            label.into(),
+                            cx,
+                            move |this, _cx| {
+                                if let Some(index) = this
+                                    .layout
+                                    .folders
+                                    .get(&fid)
+                                    .and_then(|f| f.items.iter().position(|i| i == &a))
+                                {
+                                    match this.layout.folder_move_item_by(fid, index, delta) {
+                                        Ok(_) => this.after_layout_change(),
+                                        Err(e) => this.set_status(format!("Move failed: {e}")),
+                                    }
+                                }
+                                this.menu = None;
+                            },
+                        ));
+                    }
                     let a = app.clone();
                     panel = panel.child(self.menu_row(
                         "menu-folder-home".into(),
