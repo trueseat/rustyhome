@@ -2,11 +2,12 @@
 
 Status: first signed release **0.2.0 / versionCode 200** cut
 2026-12-15; **0.3.0 / versionCode 300** shipped 2026-12-17 (main
-`d0ad61d`); latest signed release **0.4.0 / versionCode 400**
+`d0ad61d`); **0.4.0 / versionCode 400**
 shipped 2026-12-17 (main `dfb6f01`, tag `v0.4.0`) — the
 owner-feedback release ([CHANGELOG.md](CHANGELOG.md)), including
 `EXPAND_STATUS_BAR` on the owner's standard-gestures request that
-day. Shipped is not device-verified: the
+day; latest signed release **0.5.0 / versionCode 500** shipped
+2026-12-18 (tag `v0.5.0`). Shipped is not device-verified: the
 [DEVICE-TEST.md](DEVICE-TEST.md) checklist is still unrun. Distribution decision D3 in [PLAN.md](PLAN.md):
 GitHub-first, dedicated signing key, cert fingerprint published and
 pinned, no in-app updater (no `INTERNET` permission, ever).
@@ -63,7 +64,7 @@ Pre-release debug builds used small codes (M0 = 1, M1 = 2,
 codes stay monotonic. First signed release: **0.2.0 / versionCode 200** (2026-12-15,
 after M2). Never reuse a code.
 
-Next release target: none set yet (0.4.0 shipped 2026-12-17);
+Next release target: none set yet (0.5.0 shipped 2026-12-18);
 entries accumulate in [CHANGELOG.md](CHANGELOG.md) and the notes
 follow [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 Version literals change only in the release change itself, on the

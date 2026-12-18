@@ -6,10 +6,10 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
-## [Unreleased]
+## [0.5.0] — 2026-12-18 (versionCode 500)
 
-Integration increment wiring the post-0.4.0 core/Android/quality
-tracks end-to-end in the shell. No version bump, no permission
+Post-0.4.0 increment: backup/rebind persistence, shortcut sweep,
+locked-profile hardening, accessibility and polish. No permission
 change (exactly three declared, still no `INTERNET`); not
 device-verified yet.
 
@@ -32,6 +32,17 @@ device-verified yet.
   event burst), replacing the previous set wholesale; pinned
   placements still included. A sweep-cap truncation shows a
   status note.
+
+- Accessibility/polish: only the topmost overlay is rendered and
+  TalkBack-traversable (modal layers), dialog roles/labels and
+  contextual close labels, Settings → Accessibility → Reduce
+  motion switch (gates page-swipe slide and wallpaper parallax;
+  system setting not exposed by the platform bridge yet),
+  Apps/Search section summary + empty states, drag-to-edge
+  page-turn affordance, page-indicator group label.
+- Hardening tests (structured fuzz over all decoders, caps,
+  unicode) and a host-only search perf harness
+  (`scripts/perf/search-host.sh`); no device numbers claimed.
 
 ### Changed
 
