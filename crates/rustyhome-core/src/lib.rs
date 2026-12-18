@@ -27,6 +27,13 @@
 //! invariant-preserving and atomic on error, like the drag
 //! operations they mirror.
 //!
+//! The agent-native protocol ([`agent`]) lets an external agent
+//! observe the launcher, present cards, rearrange the home screen
+//! and launch apps over JSON requests, gated by per-caller
+//! capability grants with an audit log and undo snapshots. It is
+//! pure core logic: the shell authenticates callers, filters
+//! locked-profile apps, persists mutations and performs effects.
+//!
 //! Gesture settings ([`gestures::GestureConfig`], formerly
 //! shell-only `gestures.txt`) now live in core and travel in the
 //! export envelope as an optional `gestures` object; the pending
@@ -34,6 +41,7 @@
 //! ([`persist::WidgetRebindQueue`]) so a restart no longer drops
 //! widgets awaiting restore.
 
+pub mod agent;
 pub mod badges;
 pub mod gestures;
 pub mod icon_cache;
@@ -42,6 +50,15 @@ pub mod model;
 pub mod persist;
 pub mod search;
 
+pub use agent::{
+    apply_agent_request, card_from_json, card_to_json, describe_json, error_response,
+    is_known_method, method_names, parse_request, required_capability, success_response,
+    tool_schema_json, valid_caller, AgentEffect, AgentOutcome, AgentRequest, AgentUndo, AuditEntry,
+    AuditLog, Capability, Card, CardAction, CardComponent, CardStore, Grant, GrantStore, JsonValue,
+    AGENT_PROTOCOL_VERSION, CARD_ACTION_TYPES, CARD_COMPONENT_TYPES, MAX_AGENT_PAGES,
+    MAX_AUDIT_ENTRIES, MAX_CARDS, MAX_GRANT_CALLERS, MAX_JSON_BYTES, MAX_JSON_DEPTH,
+    MAX_JSON_NODES,
+};
 pub use badges::BadgeCounts;
 pub use gestures::{GestureAction, GestureConfig};
 pub use icon_cache::{
