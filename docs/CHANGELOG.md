@@ -6,6 +6,44 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
+## [Unreleased]
+
+Owner's 0.8.0 device report: "Widget now disappear" (PV widget,
+previously stuck on "Loading widget…"). Root cause: 0.8.0 hid
+the placeholder as soon as a RemoteViews update produced any
+child — before attach/layout, without checking the child showed
+anything — and loaded/received state then latched forever on
+both sides, disabling recovery. A blank/transparent/empty/
+detached native view therefore left neither content nor
+placeholder nor a menu target. Not device-verified yet. No
+permission change (exactly three, no `INTERNET`).
+
+### Fixed
+
+- Widgets never disappear: the placeholder hides only when the
+  native view is verified visible with content (in the overlay
+  layer, attached, `VISIBLE`, alpha > 0, measured > 0,
+  childCount > 0 and at least one visible content descendant —
+  non-empty text, image, non-transparent background, …). Empty
+  or transparent provider layouts keep the placeholder.
+- Loaded state is reversible: views becoming empty/no-content/
+  detached/invisible/unmeasured, view removal/recreation,
+  refresh, repair, errors and stale-binding validation (now run
+  on every sync, not only at view creation) all restore the
+  placeholder via the new `widget_unloaded <id> <stage>` event
+  and re-arm replay/nudge/recreate recovery. Placements are
+  never pruned by any of this.
+- Overlay removal repair: sync/attach re-add host views that are
+  no longer in the overlay layer (previously sync only
+  repositioned a detached view), re-parenting removes from any
+  `ViewGroup` parent, and the shell force-resyncs periodically
+  even when every widget is verified.
+- A blank native view no longer swallows touches invisibly:
+  while unverified, tap/long-press opens the widget menu
+  (Refresh / Repair / Remove) instead of clicking through to
+  the provider. Diagnostics gain `verified=`, `content_count=`,
+  `desired_visible=`, `last_reported=` and the probe stage.
+
 ## [0.8.0] — 2026-12-18 (versionCode 800)
 
 Owner's 0.7.0 device report: "I'm still seeing loading widget,

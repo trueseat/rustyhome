@@ -149,6 +149,22 @@ and drop is not working."
 | D4 | Tap the stuck PV widget placeholder → **Repair / rebind widget**, accept any system dialog | Toast "Widget repaired: pl.codziennik.pvprognoza", same position/size, real content replaces placeholder |
 | D5 | If D4 still loading: Settings → diagnostics, copy the `widget id=… stage=… bound=… received=… child_count=… attached=… measured=…` line + placeholder exact text | — (evidence, not pass/fail) |
 
+## Part 1d — widget never-disappear fix (post-0.8.0)
+
+Owner report on 0.8.0: "Widget now disappear" (PV widget). Rule
+under test: a placed widget always shows either verified native
+content or its placeholder with a working menu — never blank
+space.
+
+| # | Exact steps | PASS looks like |
+|---|---|---|
+| N1 | Look at the PV widget rect on the home screen | Either real PV content, or a placeholder naming `pl.codziennik.pvprognoza` with a stage (e.g. `views_no_content`, `stale_binding`) — never empty wallpaper |
+| N2 | Tap the placeholder (or the blank rect); long-press it too | Widget menu opens both ways (Refresh / Repair / Remove reachable) |
+| N3 | Menu → **Refresh widget**, wait ~15 s | Placeholder shows during refresh; then content, or placeholder again with stage — never blank |
+| N4 | Menu → **Repair / rebind widget**, accept any dialog, wait | Same rect; content replaces placeholder, or placeholder with stage remains |
+| N5 | Add **rustyhome test widget**, then open/close Apps, switch pages away and back, lock/unlock | Test widget content returns each time (or placeholder with stage, never blank) |
+| N6 | If any step shows blank space: Settings → diagnostics, copy the `widget id=… stage=… verified=… content_count=… child_count=… attached=… parent_is_layer=… measured=… last_reported=…` line | — (evidence, not pass/fail) |
+
 ## Part 2 — Widgets (W)
 
 Use a simple, known-good widget first (e.g. a clock), then the one

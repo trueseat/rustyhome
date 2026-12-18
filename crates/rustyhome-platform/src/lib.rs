@@ -954,6 +954,14 @@ mod android_impl {
     /// (explicit MAIN+HOME / MAIN+LAUNCHER intent — HOME button or our
     /// own icon; reset to the home surface. Never sent on plain
     /// resume, and pin-confirmation intents never produce it), or
+    /// `widget_views <id> ...` (native view VERIFIED visible with
+    /// content: in overlay layer, attached, VISIBLE, measured > 0,
+    /// visible content descendant — only then may the placeholder
+    /// hide), `widget_unloaded <id> <stage>` (the reverse:
+    /// views_empty / views_no_content / view_detached /
+    /// view_not_in_layer / view_invisible / view_unmeasured /
+    /// removed / recreated / refresh — placeholder back, placement
+    /// kept; loaded state is reversible, never a latch),
     /// `widget_error <id> <stage> <message_token>` (info_missing /
     /// create_failed / recreate_failed / size_failed /
     /// awaiting_views_exhausted; show an error placeholder — a

@@ -66,8 +66,8 @@ use rustyhome_core::search::{
     AliasStore, FolderSearchEntry, FrequencyStore, SearchIndex, SearchTarget, ShortcutSearchEntry,
 };
 use rustyhome_core::{
-    ExportOptions, ExportedWidget, GestureAction, GestureConfig, ImportUndoSnapshot,
-    WidgetRebindQueue,
+    should_resync, ExportOptions, ExportedWidget, GestureAction, GestureConfig, ImportUndoSnapshot,
+    WidgetRebindQueue, WidgetVisibilityTracker,
 };
 use rustyhome_platform as platform;
 use std::cell::RefCell;
@@ -1680,12 +1680,14 @@ pub struct Home {
     /// Last native widget error per id (widget_error events):
     /// shown on the placeholder instead of a bare package name.
     widget_errors: HashMap<i32, String>,
-    /// Ids whose native view has received RemoteViews this
-    /// session (`widget_views` platform event): placeholder is
-    /// only drawn for ids not in here, so a loaded widget never
-    /// shows "Loading widget…" through a transparent provider
-    /// layout.
-    widget_loaded: HashSet<i32>,
+    /// Verified-visible widget state (fix09 never-disappear
+    /// rule): an id counts as loaded only between the bridge's
+    /// `widget_views` (native view verified visible with
+    /// content) and the next `widget_unloaded`/`widget_error`/
+    /// refresh/repair/removal for it. Every other placed widget
+    /// draws its placeholder, so a blank/transparent/empty/
+    /// detached native view can never make a widget disappear.
+    widget_visibility: WidgetVisibilityTracker,
     /// Old appWidgetId being repaired/rebound: on widget_ready
     /// the new id replaces this placement in place (same rect),
     /// then the old binding is deleted.
@@ -2093,7 +2095,7 @@ impl Home {
             pending_pin_widget: false,
             widget_menu: None,
             widget_errors: HashMap::new(),
-            widget_loaded: HashSet::new(),
+            widget_visibility: WidgetVisibilityTracker::new(),
             widget_repair_old: None,
             last_widget_spec: String::new(),
             pin_prompt: None,
@@ -2861,6 +2863,10 @@ impl Home {
         };
         let description = undo.description.clone();
         self.layout = undo.layout;
+        // Restored placements have not been verified against
+        // their native views in this state: placeholders first.
+        self.widget_visibility.clear();
+        self.widget_errors.clear();
         self.settings = undo.settings;
         self.gestures = undo.gestures;
         self.agent_cards = undo.cards;
@@ -3728,6 +3734,16 @@ impl Home {
     }
 
     fn after_layout_change(&mut self) {
+        // Verified state for placements that no longer exist is
+        // forgotten; placed widgets keep theirs.
+        let placed: HashSet<i32> = self
+            .layout
+            .widgets
+            .iter()
+            .map(|w| w.app_widget_id)
+            .collect();
+        self.widget_visibility.retain_placed(&placed);
+        self.widget_errors.retain(|id, _| placed.contains(id));
         // Empty pages persist until explicitly removed (home
         // options): a screen the user added must not vanish when
         // they arrange another page.
@@ -4180,10 +4196,47 @@ impl Home {
                     changed = true;
                 }
                 Some("widget_views") => {
+                    // Bridge verified the native view visible with
+                    // content (in layer, attached, VISIBLE,
+                    // measured > 0, visible content descendant).
+                    // Only now may the placeholder hide. Events
+                    // for ids no longer placed are ignored so a
+                    // stale report cannot resurrect loaded state.
                     if let Some(id) = parts.next().and_then(|v| v.parse::<i32>().ok()) {
-                        self.widget_loaded.insert(id);
-                        self.widget_errors.remove(&id);
-                        self.diag(format!("widget_views id={id} loaded"));
+                        if self.layout.widget(id).is_some() {
+                            self.widget_visibility.on_verified(id);
+                            self.widget_errors.remove(&id);
+                            let detail: Vec<&str> = parts.collect();
+                            self.diag(format!(
+                                "widget_views id={id} verified {}",
+                                detail.join(" ")
+                            ));
+                            changed = true;
+                        }
+                    }
+                }
+                Some("widget_unloaded") => {
+                    // Reverse transition: views became empty /
+                    // no-content / detached / invisible /
+                    // unmeasured, the view was removed/recreated,
+                    // or refresh/repair invalidated it. Placeholder
+                    // (and its menu) comes back; placement is kept.
+                    if let Some(id) = parts.next().and_then(|v| v.parse::<i32>().ok()) {
+                        let stage = parts.next().unwrap_or("unloaded").to_string();
+                        let was_verified = self.widget_visibility.on_unloaded(id, &stage);
+                        if self.layout.widget(id).is_some()
+                            && !matches!(stage.as_str(), "awaiting_views" | "view_created")
+                        {
+                            self.widget_errors.insert(id, stage.clone());
+                        }
+                        self.diag(format!(
+                            "widget_unloaded id={id} stage={stage} was_verified={was_verified}"
+                        ));
+                        if was_verified && self.layout.widget(id).is_some() {
+                            self.set_status(
+                                "Widget not visible — placeholder kept; tap or long-press it for options",
+                            );
+                        }
                         changed = true;
                     }
                 }
@@ -4226,7 +4279,7 @@ impl Home {
                         if self.widget_editor.as_ref().map(|e| e.id) == Some(id) {
                             self.close_widget_editor();
                         }
-                        self.widget_loaded.remove(&id);
+                        self.widget_visibility.on_unloaded(id, "stale_binding");
                         self.widget_errors
                             .insert(id, "stale_binding — tap widget, then Repair".into());
                         self.diag(format!("widget_gone id={id}: placement kept for repair"));
@@ -4248,6 +4301,10 @@ impl Home {
                             format!("{stage} {}", detail.join(" "))
                         };
                         self.diag(format!("widget_error id={id} {msg}"));
+                        // An error invalidates verified state: the
+                        // placeholder returns instead of a blank
+                        // rect with no menu target.
+                        self.widget_visibility.on_unloaded(id, &stage);
                         self.widget_errors.insert(id, msg);
                         changed = true;
                     }
@@ -5459,7 +5516,8 @@ impl Home {
             }
             if replaced {
                 self.widget_errors.remove(&old_id);
-                self.widget_loaded.remove(&old_id);
+                self.widget_visibility.on_unloaded(old_id, "repaired");
+                self.widget_visibility.on_unloaded(id, "awaiting_views");
                 self.last_widget_spec.clear();
                 platform::delete_widget(old_id);
                 self.screen = Screen::Home;
@@ -5951,6 +6009,8 @@ impl Home {
         // undo is available, so undo restores live widgets; they
         // are deleted on undo-dismiss or the next import.
         self.layout = bundle.layout;
+        self.widget_visibility.clear();
+        self.widget_errors.clear();
         self.settings = bundle.settings;
         self.aliases = bundle.aliases;
         // Gestures replace wholesale only when the envelope
@@ -6043,6 +6103,8 @@ impl Home {
         }
         self.close_widget_editor();
         self.layout = layout;
+        self.widget_visibility.clear();
+        self.widget_errors.clear();
         self.settings = settings;
         self.aliases = aliases;
         if let Some(gestures) = restored_gestures {
@@ -6147,6 +6209,9 @@ impl Home {
                 };
                 self.pending_widget = Some((id, provider));
                 self.widget_repair_old = Some(old_id);
+                // Old placement shows its placeholder during
+                // repair instead of a possibly blank native view.
+                self.widget_visibility.on_unloaded(old_id, "awaiting_views");
                 self.widget_menu = None;
                 self.diag(format!(
                     "widget repair started old={old_id} new={id} {}",
@@ -6265,19 +6330,17 @@ impl Home {
                 w.provider_class
             ));
         }
-        // Force a periodic re-sync while any widget is unloaded:
-        // spec-equality suppression must not strand a widget
-        // whose first sync raced activity/surface recreation.
-        let any_unloaded = self
-            .layout
-            .widgets
-            .iter()
-            .any(|w| !self.widget_loaded.contains(&w.app_widget_id));
+        // Force a periodic re-sync even when every widget is
+        // verified: spec-equality suppression must not strand a
+        // widget whose native view was detached/removed from the
+        // overlay after it verified. The bridge re-parents,
+        // revalidates the binding and re-probes on every sync,
+        // reporting widget_unloaded if it blanked meanwhile.
         let stale_sync = self
             .last_overlay_sync
             .map(|at| at.elapsed() > Duration::from_secs(10))
             .unwrap_or(true);
-        if spec != self.last_widget_spec || (any_unloaded && stale_sync && !spec.is_empty()) {
+        if should_resync(spec != self.last_widget_spec, stale_sync, !spec.is_empty()) {
             if platform::sync_widgets(&spec) {
                 self.last_widget_spec = spec.clone();
                 self.widget_syncs += 1;
@@ -8738,6 +8801,8 @@ impl Home {
                     this.persist_rebind_queue();
                     this.import_report = None;
                     this.layout = seed_layout(&this.apps);
+                    this.widget_visibility.clear();
+                    this.widget_errors.clear();
                     this.page = 0;
                     this.after_layout_change();
                     this.set_status("Layout reset");
@@ -9433,6 +9498,9 @@ impl Home {
                 cx,
                 move |this, _cx| {
                     platform::refresh_widget(id);
+                    // Placeholder back until the refreshed native
+                    // view verifies visible again.
+                    this.widget_visibility.on_unloaded(id, "awaiting_views");
                     this.widget_errors.remove(&id);
                     this.widget_menu = None;
                     this.set_status("Refreshing widget…");
@@ -9452,6 +9520,8 @@ impl Home {
                 cx,
                 move |this, _cx| {
                     this.layout.remove_widget(id);
+                    this.widget_visibility.on_unloaded(id, "removed");
+                    this.widget_errors.remove(&id);
                     platform::delete_widget(id);
                     this.widget_menu = None;
                     this.after_layout_change();
@@ -10763,23 +10833,23 @@ impl Render for Home {
                 scrim.justify_end()
             });
         }
-        if self.screen == Screen::Home
-            && !overlay_open
-            && self.drag.is_none()
-            && self.move_mode.is_none()
-        {
-            // Placeholder under each native widget view: visible if
-            // the provider view fails, and marks the occupied rect.
+        if self.screen == Screen::Home && !overlay_open {
+            // Placeholder under each native widget view, including
+            // during drag/move (native view hidden or moving): an
+            // unverified widget always marks its occupied rect.
+            // Only a modal overlay hides it, and the modal itself
+            // is then the visible surface.
             let cw = self.cell_w();
             let ch = self.cell_h();
             for w in &self.layout.widgets {
                 if w.page != self.page || self.profile_is_locked(w.profile) {
                     continue;
                 }
-                // Loaded widgets get no placeholder: it would show
-                // through transparent provider layouts as a false
-                // "Loading widget…".
-                if self.widget_loaded.contains(&w.app_widget_id) {
+                // Only verified-visible widgets get no
+                // placeholder. Anything else — loading, empty,
+                // transparent, detached, stale — keeps it, so
+                // the widget never disappears.
+                if !self.widget_visibility.placeholder_visible(w.app_widget_id) {
                     continue;
                 }
                 let widget_id = w.app_widget_id;
@@ -10804,21 +10874,28 @@ impl Render for Home {
                         .text_color(rgb(0xd0d0d0))
                         .child(match self.widget_errors.get(&widget_id) {
                             Some(err) => format!(
-                                "Widget not loading ({err}) — tap, then Repair / rebind\n{}",
+                                "Widget not visible ({err}) — tap or long-press, then Refresh / Repair\n{}",
                                 w.provider_package
                             ),
                             None => format!(
-                                "Loading widget… (tap for options if stuck)\n{}",
+                                "Loading widget… (tap or long-press for options if stuck)\n{}",
                                 w.provider_package
                             ),
                         })
-                        // Reachable only when the native host view
-                        // is absent/hidden (it composites above
-                        // and takes the touch otherwise, reporting
-                        // widget_longpress itself): a visible
-                        // placeholder is then a working menu
-                        // target instead of a dead label.
+                        // Menu target either way: when the native
+                        // view is absent/hidden this click lands;
+                        // when a blank native view covers the
+                        // placeholder, the bridge intercepts the
+                        // tap/long-press and opens the same menu
+                        // instead of delivering an invisible click
+                        // to the provider.
                         .on_click(cx.listener(move |this, _ev, _win, cx| {
+                            // During drag/move the placeholder is a
+                            // visual occupied-rect marker only; it
+                            // must not hijack the gesture.
+                            if this.drag.is_some() || this.move_mode.is_some() {
+                                return;
+                            }
                             this.diag(format!(
                                 "widget placeholder tapped id={widget_id} (native view absent?)"
                             ));
