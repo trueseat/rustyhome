@@ -944,7 +944,9 @@ mod android_impl {
 
     /// Drain queued platform events. Each is one of
     /// `added|removed|changed|available|unavailable|shortcuts <pkg> <profileId>`,
-    /// `resume`, `trim`, the widget/pin/backup events documented in
+    /// `resume`, `trim`, `back` (back button / predictive-back
+    /// gesture commit: pop the shell layer stack; the activity
+    /// never finishes on back), the widget/pin/backup events documented in
     /// WidgetBridge (`widget_ready`, `widget_editor_move/done/cancel
     /// <id> <x> <y> <w> <h>`, `import_zip_ready`, `profile_quiet
     /// <profileId> <0/1> <ok/pending>`, ...), or
@@ -952,6 +954,17 @@ mod android_impl {
     /// (explicit MAIN+HOME / MAIN+LAUNCHER intent — HOME button or our
     /// own icon; reset to the home surface. Never sent on plain
     /// resume, and pin-confirmation intents never produce it), or
+    /// `widget_error <id> <stage> <message_token>` (info_missing /
+    /// create_failed / recreate_failed / size_failed /
+    /// awaiting_views_exhausted; show an error placeholder — a
+    /// create_failed placement is kept and retried, unlike
+    /// `widget_gone` which means the system no longer knows the id),
+    /// `agent_request <reqId> <callerPackage> <base64(json)>`
+    /// (an agent request arrived via the exported AgentService
+    /// Messenger IPC; callerPackage is Binder-derived, `unknown`
+    /// when the sending uid resolved to no package — the shell's
+    /// capability prompt gates any action, answer with
+    /// [`agent_respond`]), or
     /// `profile_available <profileId>` / `profile_unavailable
     /// <profileId>` / `profile_removed <profileId>` (profile
     /// unlock/lock/pause broadcasts: re-list apps, profiles and
@@ -1104,6 +1117,58 @@ mod android_impl {
                 &[JValue::Object(activity), JValue::Int(id)],
             )
         });
+    }
+
+    /// Multi-line widget diagnostics from `WidgetBridge.diagnostics`
+    /// (listening state, overlay layer snapshot, pending bind stage,
+    /// per-widget stage/received/child_count/rect/recreated/last
+    /// error, and the stage-tagged error ring). For the shell's
+    /// diagnostics surface when a widget stays blank. Never empty:
+    /// a JNI failure is reported in-band.
+    pub fn widget_diagnostics() -> String {
+        // No Activity argument: diagnostics is a static snapshot, so
+        // it also works when the activity is paused/recreating.
+        let result = jni_helpers::with_env(|env| {
+            let cls = jni_helpers::find_app_class(env, "dev.rustyhome.WidgetBridge")?;
+            call_string(
+                env,
+                &cls,
+                jni::jni_str!("diagnostics"),
+                jni::jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )
+        });
+        match result {
+            Ok(text) if !text.is_empty() => text,
+            Ok(_) => "widget_diagnostics unavailable: empty bridge reply\n".to_string(),
+            Err(e) => format!("widget_diagnostics unavailable: {e}\n"),
+        }
+    }
+
+    /// Answer a pending agent request (see the `agent_request`
+    /// platform event) with response JSON, via
+    /// `AgentBridge.respond`. Returns false when the reqId is
+    /// unknown/expired (120 s), the response exceeds 64 KiB (an
+    /// error response is sent instead), or the caller's Messenger
+    /// is dead.
+    pub fn agent_respond(req_id: &str, json: &str) -> bool {
+        jni_helpers::with_env(|env| {
+            let cls = jni_helpers::find_app_class(env, "dev.rustyhome.AgentBridge")?;
+            let j_req = env.new_string(req_id).map_err(|e| e.to_string())?;
+            let j_json = env.new_string(json).map_err(|e| e.to_string())?;
+            env.call_static_method(
+                &cls,
+                jni::jni_str!("respond"),
+                jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Z"),
+                &[JValue::Object(&j_req), JValue::Object(&j_json)],
+            )
+            .and_then(|v| v.z())
+            .map_err(|e| {
+                env.exception_clear();
+                e.to_string()
+            })
+        })
+        .unwrap_or(false)
     }
 
     // ---- M2: pin requests + backup + profiles (WidgetBridge) ----
@@ -1468,6 +1533,12 @@ mod stub {
     }
     pub fn sync_widgets(_spec: &str) {}
     pub fn delete_widget(_id: i32) {}
+    pub fn widget_diagnostics() -> String {
+        "widget_diagnostics unavailable: not Android\n".to_string()
+    }
+    pub fn agent_respond(_req_id: &str, _json: &str) -> bool {
+        false
+    }
     pub fn pin_info() -> String {
         String::new()
     }

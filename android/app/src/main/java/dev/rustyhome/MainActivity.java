@@ -3,7 +3,9 @@ package dev.rustyhome;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.PixelFormat;
+import android.os.Build;
 import android.os.Bundle;
+import android.window.OnBackInvokedCallback;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
@@ -17,6 +19,10 @@ import dev.gpui.mobile.GpuiInputActivity;
  * layer owned by WidgetBridge.
  */
 public final class MainActivity extends GpuiInputActivity {
+    // Held strongly for the activity's lifetime (API 33+ predictive
+    // back); null below API 33, where onBackPressed is the path.
+    private OnBackInvokedCallback backCallback;
+
     @Override
     protected void onCreate(Bundle state) {
         // Wallpaper behind the home screen. FLAG_SHOW_WALLPAPER +
@@ -43,16 +49,78 @@ public final class MainActivity extends GpuiInputActivity {
         // first poll_events, so this is not lost.
         queueHomeIntentIfNeeded(getIntent());
         hideInputProxyFromAccessibility();
+        registerBackCallback();
+    }
+
+    /**
+     * Back (button or predictive-back gesture) must go back within
+     * the shell, never close the launcher. Both paths queue a
+     * "back" platform event; Rust pops its layer stack (drawer /
+     * menu / editor / search) and decides what back means there.
+     * This activity never finishes on back.
+     *
+     * <p>API 33+: OnBackInvokedCallback via the activity's
+     * OnBackInvokedDispatcher, with
+     * android:enableOnBackInvokedCallback="true" in the manifest so
+     * the predictive gesture is dispatched here instead of running
+     * the system close animation to completion. onBackInvoked is
+     * the commit point of the gesture, so a cancelled predictive
+     * swipe queues nothing.
+     *
+     * <p>Below API 33 (and as a belt-and-braces path if the
+     * dispatcher is ever disabled): the legacy onBackPressed
+     * override below, which deliberately never calls super.
+     * The two paths are mutually exclusive per API level, so one
+     * press queues exactly one "back" event.
+     */
+    private void registerBackCallback() {
+        if (Build.VERSION.SDK_INT < 33 || backCallback != null) return;
+        backCallback = new OnBackInvokedCallback() {
+            @Override
+            public void onBackInvoked() {
+                LauncherBridge.queueEvent("back");
+            }
+        };
+        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                backCallback);
+    }
+
+    @SuppressWarnings("deprecation") // pre-API-33 path; see above
+    @Override
+    public void onBackPressed() {
+        LauncherBridge.queueEvent("back");
+        // Never super.onBackPressed(): that finishes the activity,
+        // and back in a launcher goes back a layer, not out.
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
+            getOnBackInvokedDispatcher()
+                    .unregisterOnBackInvokedCallback(backCallback);
+            backCallback = null;
+        }
+        super.onDestroy();
     }
 
     /**
      * Set PixelFormat.TRANSLUCENT on the first SurfaceView under
-     * {@code view} — NativeActivity's GPUI surface. Called before
-     * WidgetBridge.attach adds the widget overlay, so a widget's own
-     * SurfaceView is never touched. Idempotent.
+     * {@code view} — NativeActivity's GPUI surface. The widget
+     * overlay layer (tagged WidgetBridge.LAYER_TAG) and any
+     * AppWidgetHostView subtree are skipped entirely: onResume
+     * re-asserts this after widgets exist, and a widget's own
+     * SurfaceView (video/map widgets) must keep its own format.
+     * Idempotent.
      */
     private static boolean makeSurfaceTranslucent(View view) {
         if (view == null) return false;
+        if (WidgetBridge.LAYER_TAG.equals(view.getTag())) return false;
+        String className = view.getClass().getName();
+        if (className.contains("AppWidgetHostView")
+                || className.endsWith("$HostView")) {
+            return false;
+        }
         if (view instanceof SurfaceView) {
             ((SurfaceView) view).getHolder().setFormat(PixelFormat.TRANSLUCENT);
             return true;
@@ -108,6 +176,9 @@ public final class MainActivity extends GpuiInputActivity {
 
     @Override
     protected void onPause() {
+        // WidgetBridge.onPause deliberately keeps the AppWidgetHost
+        // listening (bind/configure activities pause us while the
+        // provider sends its first RemoteViews).
         WidgetBridge.onPause(this);
         super.onPause();
     }
@@ -175,9 +246,11 @@ public final class MainActivity extends GpuiInputActivity {
             view.setContentDescription(null);
             return;
         }
-        // Never descend into a widget's RemoteViews subtree: the
-        // proxy is ours, and a widget view is not ours to hide.
-        if (className.contains("AppWidgetHostView")
+        // Never descend into the widget layer / a widget's
+        // RemoteViews subtree: the proxy is ours, and a widget view
+        // is not ours to hide.
+        if (WidgetBridge.LAYER_TAG.equals(view.getTag())
+                || className.contains("AppWidgetHostView")
                 || className.endsWith("$HostView")) {
             return;
         }
