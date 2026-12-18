@@ -1,7 +1,20 @@
-# rustyhome — device test checklist (0.4.0)
+# rustyhome — device test: gestures / widgets / wallpaper first
 
-0.4.0 is the owner-feedback release. The feedback from the first
-device test of 0.3.0 (2026-12-17), verbatim:
+## Honest status (2026-12-18)
+
+The owner reports that **gestures, widgets and wallpaper still do
+not work on his device** after the 0.4.0 changes that were supposed
+to fix them (standard gestures, transparent wallpaper surface) and
+the 0.5.0 increment on top. So for those three areas this is no
+longer "not device-verified yet" — the shipped fixes **did not work
+on the owner's device**, and this checklist is a diagnostic to find
+out where each one breaks, not a confirmation pass. Everything else
+in 0.4.0/0.5.0 remains unverified on device; host tests and CI are
+not device evidence. [CHANGELOG.md](CHANGELOG.md) and
+[README.md](../README.md) say the same.
+
+For the record, the original 0.3.0 device feedback (2026-12-17)
+that 0.4.0 was built from, verbatim:
 
 > First version looks good, but add support for screens, opening
 > home should always go back to home, whenever it's apps or
@@ -11,125 +24,205 @@ device test of 0.3.0 (2026-12-17), verbatim:
 > main screen. Wallpeper is not showing up. Many standar guster
 > are not working like change application.
 
-Every item below maps to one of those points (or guards against a
-regression). **None of this is device-verified yet** — this
-checklist is the verification. Host tests and CI do not count as
-device evidence.
+How to reply: copy the reply template at the end, fill in
+PASS/FAIL per item (with what happened instead), and answer the
+`rustyhome Q…` questions. Exact on-screen messages matter more than
+summaries — quote toasts verbatim. Screenshots of the home screen
+and of the Settings diagnostics line help a lot.
 
-**How to reply:** run through the list and reply with the numbers
-of the items that fail (e.g. "7, 18, 24 fail"), plus device model
-and Android version. A one-line note per failure helps ("18:
-wallpaper still black"). Items that pass need no comment.
+## rustyhome questions (answer first — they change the diagnosis)
 
-## Setup
+- **rustyhome Q1 — device:** exact model (e.g. from Android
+  Settings → About phone)?
+- **rustyhome Q2 — Android/OEM:** Android version, and OEM skin +
+  version if any (One UI / HyperOS / OxygenOS / Pixel / other)?
+- **rustyhome Q3 — rustyhome version:** Android Settings → Apps →
+  rustyhome → version shown there (rustyhome's own Settings does
+  not display its version yet — that is a gap). Is it 0.5.0?
+- **rustyhome Q4 — install path:** updated in place from 0.4.0 via
+  F-Droid, fresh install, or APK sideload? Did the layout/settings
+  from before survive the update?
+- **rustyhome Q5 — default home:** is rustyhome the default home
+  app right now (HOME button lands in rustyhome)?
+- **rustyhome Q6 — navigation mode:** gesture navigation or
+  3-button? (System edge gestures can eat launcher swipes.)
+- **rustyhome Q7 — wallpaper kind:** static photo or live
+  wallpaper? Set for Home screen, Lock screen, or both? Does the
+  same wallpaper show correctly in the stock launcher?
+- **rustyhome Q8 — widgets tried:** which widget(s) did you try to
+  add (app + widget name), and what exactly happened?
+- **rustyhome Q9 — gestures tried:** which gestures fail — all of
+  them, or only some (e.g. swipe-down yes, swipe-up no)?
 
-1. Install 0.4.0 over the existing 0.3.0 (no uninstall). It
-   updates in place; home layout, folders, widgets and settings
-   from 0.3.0 are still there afterwards. rustyhome is still the
-   default home app.
-2. Set a distinctive system wallpaper (bright photo, not black)
-   before starting, so item 18 is unambiguous.
+## Step 0 — record Settings state before touching anything
 
-## Screens (pages)
+Open **rustyhome Settings** (the seeded Settings icon on the home
+screen, or "rustyhome Settings" in the Apps list). Do not tap the
+gesture rows yet — tapping a row cycles its value.
 
-3. Swipe left and right on the home screen: pages change with the
-   swipe, and the page indicator shows which page you are on.
-4. Long-press empty home space → add page: a new empty page
-   appears, you can swipe to it, and the indicator count grows.
-5. Put an app icon on the new page, swipe away and back: the icon
-   is still there. Force-stop/reopen rustyhome (or reboot): page
-   and icon survive.
-6. Remove an empty page (long-press home options, or swipe left
-   past the last screen to add one first): the page is gone, the
-   other pages and the dock are unchanged. Removing a page that
-   still has icons/widgets is refused with a message.
+1. Scroll to the **Gestures** section and record the four rows
+   verbatim. Defaults are:
+   `Swipe up: Open apps`, `Swipe down: Notifications`,
+   `Double-tap empty space: Nothing`,
+   `Long-press empty space: Home options`.
+   If yours differ, that itself is a finding (settings not saved /
+   not loaded / changed by an import).
+2. Note **Accessibility → Reduce motion** on or off (it stops the
+   page-swipe slide and wallpaper parallax by design; turn it
+   **off** for the wallpaper tests below and say so).
+3. Scroll to the very bottom and copy/screenshot the diagnostics
+   line. It reads exactly:
 
-## HOME always goes home
+   ```text
+   Diagnostics (local only): <N> apps · load <X>ms · first frame <Y>ms · frame p95 <Z>ms · PSS <M>MiB · home role: held|not held · pages <P> · font scale <F> · accessibility on|off · aliases <A> · frequency on|off
+   ```
 
-7. Swipe up to open Apps, then press HOME (gesture or button):
-   you land on the first home screen, Apps closed.
-8. Open Apps, type a search query so results are filtered, press
-   HOME: first home screen, Apps closed. Reopen Apps: the old
-   query is gone, full list shown.
-9. Open a folder on the home screen, press HOME: home screen,
-   folder closed.
-10. Open rustyhome Settings, press HOME: home screen, Settings
-    closed.
-11. From inside another app, press HOME: rustyhome home screen.
+   What it should show, and what is a red flag:
+   - `<N> apps` — roughly your installed-app count; `0` or far too
+     few means enumeration is broken.
+   - `first frame <Y>ms` — a positive number; `0ms` means no frame
+     was ever recorded.
+   - `home role: held` — must say **held**; `not held` means
+     rustyhome is not the default home app and HOME/gesture
+     behaviour is not the launcher's to control (fix via the
+     "Set rustyhome as default home app…" row, then retest).
+   - `pages <P>` — matches your home-screen count.
+   - `frame p95`, `PSS`, `load` — any plausible value; quote them,
+     they are context, not pass/fail here.
+   - Known gap: the line has **no gesture/widget/wallpaper state**,
+     so it cannot by itself say why those three fail. That is why
+     the exact toasts below matter.
 
-## Apps and Search are the same thing
+## Part 1 — Gestures (G)
 
-12. Swipe up from home: one Apps surface — search field at the
-    top, the full all-apps list below it. There is no separate
-    Search screen and no Search/Apps switcher.
-13. Type a query: the list filters as you type. Clear the query:
-    the full list comes back.
-14. Tap an app in the full list, and one in filtered results:
-    both launch. Scroll the full list top to bottom: every
-    installed app is there (including work-profile apps, if any),
-    scrolling is smooth.
+Preconditions for every G item: on the home screen, no folder/menu
+open. A "swipe" means a fast flick of at least ~2 cm, finished in
+well under a second (the code thresholds are 72 dp vertical from
+empty space, 90 dp starting on an icon, 48 dp horizontal; slow
+drags are deliberately not gestures). Try each item **3 times** and
+report successes as `x/3` — intermittent is a different bug than
+never. For every FAIL, say what happened instead: nothing / icon
+dragged / menu opened / page changed / app launched.
 
-## Settings is an app, not a button
+| # | Exact steps | PASS looks like |
+|---|---|---|
+| G1 | Swipe **up** starting on **empty** home space (not an icon, widget, dock, or the status bar) | Apps surface opens: search field on top, all-apps list below |
+| G2 | Quick swipe **up** starting **on an app icon** (flick, do not hold) | Apps opens; the icon does not drag and no menu opens |
+| G3 | Swipe **down** starting **mid-screen on empty space** (not from the very top edge — that is the system shade swipe and does not count) | Notification shade expands. FAIL variants to distinguish: (a) toast `Notifications unavailable: <exact text>` = gesture recognised, hidden shade API blocked on this OEM/Android; (b) absolutely nothing = gesture not recognised; (c) rustyhome Settings opens = old pre-0.4.0 behaviour, wrong build/config |
+| G4 | Swipe **left**, then **right**, on empty space | Page changes each way, page indicator moves. Note: swiping left past the last page adds a page by design |
+| G5 | **Long-press empty space**: touch and hold still ~1 s | "Home — screen n of m" panel with: Apps, Add screen, Remove this screen, Add widget…, Wallpaper…, rustyhome Settings, Close |
+| G6 | **Long-press an app icon** ~1 s, release; then long-press again and drag | Menu for that app (shortcuts / app info / remove / move…); on drag, icon follows finger and stays where dropped |
+| G7 | Double-tap: first set Settings → Gestures → Double-tap to e.g. `Open settings` (default `Nothing` correctly does nothing). Back home, **double-tap empty space** fast, same spot | rustyhome Settings opens. Afterwards set it back to `Nothing` if you prefer |
+| G8 | Gesture settings persist: with G7's value still set, force-stop rustyhome (Android Settings → Apps → rustyhome → Force stop), reopen, check Settings → Gestures | The double-tap row still shows the value you set (not reset to `Nothing`) |
+| G9 | HOME: open Apps, press HOME. Repeat from an open folder, from rustyhome Settings, and from inside another app | Every time: first home screen, Apps/folder/Settings closed. Reopening Apps shows no leftover search query |
+| G10 | Back: from Apps, from a folder, from Settings; and Back on the home screen itself | Returns home each time; Back on home does nothing strange |
+| G11 | Recents / quick-switch (system gesture or button) | System recents shows. rustyhome must **not** intercept it (it cannot own recents without an AccessibilityService, which it deliberately does not use) — PASS = system behaviour |
 
-15. The home screen has no Settings/Apps/Search header buttons.
-16. rustyhome Settings appears in the Apps list like any other
-    app; tapping it opens Settings.
-17. A Settings icon is seeded on the home screen; tapping it
-    opens Settings. It can be moved (and removed) like other
-    icons — check both.
+Isolation note: if G1/G5 fail, Apps/Settings/widgets/wallpaper are
+still reachable without gestures (seeded icons; Settings rows) —
+use those paths in Parts 2–3 so a gesture failure does not mask a
+widget/wallpaper failure.
 
-## Wallpaper
+## Part 2 — Widgets (W)
 
-18. The wallpaper from item 2 is visible behind the home screen
-    (grid, dock and labels still readable over it).
-19. Long-press empty space → wallpaper: changing the wallpaper
-    shows the new one on the home screen without restarting the
-    app. If a live wallpaper is available, it shows (and
-    animates) behind the home screen too.
+Use a simple, known-good widget first (e.g. a clock), then the one
+from rustyhome Q8 if different.
 
-## Standard gestures
+| # | Exact steps | PASS looks like |
+|---|---|---|
+| W1 | Open the picker **without gestures**: rustyhome Settings → `Add widget…` row. (Also try long-press empty → Add widget… if G5 passed; report both paths separately) | "Add widget" screen listing providers as `label · WxH · package`. FAIL variant: `No widget providers found` = provider enumeration broken |
+| W2 | Tap the clock widget row | Either a system bind dialog ("allow rustyhome to create widgets?"-style) and/or the widget's own configure screen, with toast `Setting up widget…`. FAIL variants: toast `Widget bind failed: <exact text>`, or nothing at all |
+| W3 | Accept the bind dialog / finish configure (or cancel once and retry, noting both) | Toast `Widget added: <label>`, you are back on the home screen, and the widget is placed (first free space, or a new page if full) showing real content — not blank, not a permanent spinner/placeholder. FAIL variants: `Widget setup cancelled`, `No room for that widget`, `Could not place widget: <exact text>`, placed but blank |
+| W4 | Tap the placed widget; wait for it to update (clock: next minute) | Widget responds / updates like in the stock launcher |
+| W5 | Long-press the widget; resize by one cell, move to another cell, cancel once | Widget menu (move/resize/remove) or editor frame with drag handles; resize/move apply, cancel restores |
+| W6 | Press HOME from another app; then force-stop rustyhome and reopen; then reboot if convenient | Widget still placed and showing content after each. FAIL: gone, blank, or "provider gone" toast |
+| W7 | Widgets placed **before** the 0.4.0/0.5.0 update (if any) | Still show and update; if they vanished or went blank at the update, say at which version |
+| W8 | Remove the test widget via its menu | Toast `Widget removed`, cell freed, no ghost left behind |
 
-20. Swipe up on the home screen opens Apps.
-21. Swipe down on the home screen expands the notification shade
-    (not rustyhome Settings). Swipe down again / use the shade
-    normally; swipe up or Back closes it and you are back home.
-22. Long-press empty home space opens home options with: Apps, add
-    screen, remove screen, widget, wallpaper, rustyhome Settings. Each entry works (the
-    widget entry opens the widget picker).
-23. Double-tap empty home space does nothing by default. Set a
-    double-tap action in rustyhome Settings → Gestures and confirm
-    that action is what happens.
-24. Long-press an app icon: menu opens (shortcuts, app info,
-    remove, etc.). Drag the icon to a different position, into a
-    folder, and into/out of the dock: it moves and stays where
-    dropped ("change application" placement).
-25. Drag an icon to the left/right screen edge: the page switches
-    (or the icon moves to the adjacent page) so apps can be moved
-    between screens.
-26. Recents / quick-switch (system gesture or button) shows the
-    system recents. Expected: rustyhome does not intercept it —
-    a third-party launcher cannot own recents without an
-    AccessibilityService, which rustyhome does not use. This item
-    passes if system recents works normally.
+## Part 3 — Wallpaper (P)
 
-## Back
+Judge wallpaper on the **home screen** only: Apps/Settings
+deliberately use a much darker scrim, so wallpaper being faint
+there is by design, not a failure. Reduce motion off (Step 0).
 
-27. Back from Apps returns home. Back from an open folder returns
-    home. Back from Settings returns home (or to the previous
-    Settings screen, then home). Back on the home screen does
-    nothing strange (stays home).
+| # | Exact steps | PASS looks like |
+|---|---|---|
+| P1 | In **system** settings, set a bright, distinctive static photo as **Home screen** wallpaper (not lock-only). Press HOME | The photo is clearly visible behind the home grid/dock/labels. FAIL variants: black, solid dark colour, old wallpaper, or so darkened it is unrecognisable — screenshot it |
+| P2 | Change it via rustyhome: Settings → `Wallpaper…` row (also long-press empty → Wallpaper… if G5 passed; report both) | System wallpaper picker opens. FAIL: nothing opens at all |
+| P3 | In the picker choose a different photo, apply to Home, return to rustyhome | New wallpaper shows **without** force-stopping rustyhome. If it only appears after force-stop/reboot, that is a FAIL variant worth naming |
+| P4 | If you use a **live wallpaper**: set it for Home, return home, watch ~10 s | It shows and animates behind the home screen |
+| P5 | With ≥2 home pages, swipe between pages slowly | Wallpaper shifts slightly (parallax) with the page. No shift with Reduce motion on is expected; with it off, no shift is a minor FAIL |
+| P6 | If your OEM allows different lock/home wallpapers: set them differently, lock and unlock | Lock shows the lock wallpaper, home shows the home wallpaper (not the lock one, not black) |
 
-## Regressions
+## Part 4 — the rest, briefly (0.4.0/0.5.0, still unverified)
 
-28. Widgets placed before the update still show and update; add a
-    new widget via item 22 and confirm it binds and displays.
-29. Anything already configured still works: folders, dock,
-    badges (if enabled), icon pack (if set), search aliases and
-    frequency ranking (if enabled), layout export from Settings.
+Report PASS/FAIL per line; one line each is enough.
 
-## Result
+- **Screens:** add page (long-press options), icon survives
+  swipe away/back and force-stop; removing an empty page works,
+  removing a non-empty page is refused with a message.
+- **Apps/Search one surface:** search field filters as you type,
+  clearing restores the full list, every installed app present
+  (work profile included if any), scrolling smooth, tap launches
+  from both full and filtered lists. A shortcut you know exists
+  (long-press menu item of some app) is findable by searching its
+  label (0.5.0 shortcut sweep); if the sweep was truncated a
+  status note says so.
+- **Settings is an app:** no header buttons on home; Settings in
+  Apps list and as seeded icon; icon movable/removable.
+- **0.5.0 backup:** export, change a gesture + layout, import the
+  export: layout and gestures restored; undo restores the
+  pre-import gestures too. Import a pre-0.5.0 export if you have
+  one: current gestures are left untouched.
+- **0.5.0 widget rebind:** import a backup containing widgets:
+  restore prompt appears per widget; force-stop mid-queue and
+  reopen: prompt returns (queue persists), placeholders visible.
+- **0.5.0 locked profile** (only if you use Private Space/work):
+  lock it: its apps vanish from Apps/search/home, no Settings
+  profile row for a hidden locked Private Space; unlock: they
+  return.
+- **0.5.0 reduce motion:** Settings → Accessibility → Reduce
+  motion on: page swipe no longer slides/parallaxes, page still
+  turns; off restores both.
+- **Regressions:** folders, dock, badges (if enabled), icon pack
+  (if set), aliases/frequency (if enabled) still work.
 
-Reply with: failing item numbers + one line each, device model,
-Android version. Record the outcome here (date, build, pass/fail
-per item) once reported; until then 0.4.0 stays "not
-device-verified" in [CHANGELOG.md](CHANGELOG.md).
+## Part 5 — 0.6.0 placeholders (not shipped; do not test yet)
+
+Placeholders so the next increment's checklist exists before the
+code does. Nothing here is expected to work in 0.5.0:
+
+- **0.6-P1 a11y targets:** chips/page dots ≥48 dp touch targets,
+  TalkBack activation + labels (audit G7).
+- **0.6-P2 clear-query:** visible clear button in Apps search,
+  TalkBack-labelled, restores full list (audit G13).
+- **0.6-P3 confirmations:** destructive actions (reset, remove,
+  uninstall path) ask first / are distinguishable (audit G8).
+- **0.6-P4 folder reorder:** reorder items inside a folder (drag
+  and a non-drag menu alternative), order persists and travels in
+  backup (audit G10; core `folder_move_item` already exists).
+
+## Reply template
+
+```text
+rustyhome device test
+Q1 device:  Q2 Android/OEM:  Q3 rustyhome version:
+Q4 install path:  Q5 default home:  Q6 nav mode:
+Q7 wallpaper kind:  Q8 widgets tried:  Q9 gestures failing:
+Gestures rows (Step 0): swipe-up= swipe-down= double-tap= long-press=
+Reduce motion: on/off
+Diagnostics line: <paste whole line>
+G1 x/3 PASS/FAIL (instead: )   G2 x/3   G3 x/3 (toast: )
+G4 x/3   G5 x/3   G6 x/3   G7 x/3   G8 PASS/FAIL
+G9 PASS/FAIL   G10 PASS/FAIL   G11 PASS/FAIL
+W1 (Settings path / long-press path):   W2 (toast: )   W3 (toast: )
+W4   W5   W6 (HOME / force-stop / reboot)   W7   W8
+P1 (screenshot)   P2   P3   P4   P5   P6
+Part 4 failures:
+```
+
+Record the outcome here (date, build, per-item result) once
+reported. Until G/W/P pass on the owner's device, gestures,
+widgets and wallpaper stay listed as **broken on the owner's
+device** in [CHANGELOG.md](CHANGELOG.md), however green host tests
+are.

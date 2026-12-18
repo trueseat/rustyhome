@@ -94,11 +94,11 @@ These shape every method choice below. Read before trusting a tool.
    B6 (zero *frames*) should hold, but idle CPU wakeups are not
    literally zero. `idle-check.sh` measures both frames and CPU so
    the distinction stays visible.
-7. **Drawer is not virtualized yet** (M1 known gap: all apps
-   rendered; search re-queries per frame rather than a stored
-   `SearchSession`). Scroll/search numbers will move when that
-   lands — record app count with every run, and re-baseline after
-   virtualization instead of comparing across it.
+7. **Drawer virtualization landed in 0.3.0** (visible window +
+   overscan; search uses a stored `SearchSession`). Any pre-0.3.0
+   scroll/search observation is not comparable — record app count
+   with every run and re-baseline instead of comparing across it.
+   It has still never been measured on a device (see §10).
 
 ## 3. Journeys and methods
 
@@ -430,7 +430,11 @@ proxied. In value order:
 ## 10. Status addendum (2026-12-17 M3 increment; updated 2026-12-18)
 
 - Signed 0.2.0 (2026-12-15), 0.3.0 and 0.4.0 (both 2026-12-17)
-  shipped with **no recorded budget verdicts**: no Tier A run, no
+  and 0.5.0 (2026-12-18) shipped with **no recorded budget
+  verdicts**; the owner additionally reports gestures/widgets/
+  wallpaper broken on his device, so there is no daily-drive
+  device to measure on until [DEVICE-TEST.md](DEVICE-TEST.md)
+  passes: no Tier A run, no
   device matrix filled in, B7/B8 still unratified, R1 identity
   still unrecorded. The budgets above are targets, not measured
   results; do not cite them as met.
@@ -456,3 +460,18 @@ proxied. In value order:
   badges enabled.
 - CI still gates only what §6 says it can (privacy gates, build,
   size report). No emulator perf job has been added, deliberately.
+- Host harness expanded (inc2 quality track):
+  `scripts/perf/host-core.sh` runs the 320-app search harness plus
+  new ignored host tests for layout (validate/encode/decode/
+  resize/prune/folder-move/place-first-free over ~180 placements),
+  search at 1000 apps (+extras, typing session), and icon-cache
+  policy (memory cache insert/get/invalidate, `prioritize`, disk
+  eviction planning, appfilter parsing), printing median/p95 µs.
+  Validity caveats, all of them load-bearing: synthetic data on a
+  desktop CPU in release profile; no GPUI rendering, GPU, IME,
+  Android binder, icon rasterization, or thermal behaviour is
+  measured; medians move with host load/turbo, so only compare
+  runs on the same host in the same session, and only to spot
+  algorithmic (order-of-magnitude) regressions. These numbers are
+  **not** B1–B8 evidence and must never be quoted as device or
+  frame-budget results.

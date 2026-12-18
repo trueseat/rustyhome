@@ -119,12 +119,16 @@ drawer virtualization, accessibility follow-through, widget drag
 handles). **0.4.0** shipped 2026-12-17, addressing the owner's
 first device feedback: home-screen pages, HOME always returning
 home, Apps+Search merged, Settings as an app, wallpaper fix,
-standard gestures — see [docs/CHANGELOG.md](docs/CHANGELOG.md)
-and the numbered [docs/DEVICE-TEST.md](docs/DEVICE-TEST.md)
-checklist (not device-verified yet). Unreleased work since then
-(gestures in backup, persisted widget-rebind queue, shortcut
-sweep in search, locked-profile hardening) is listed under
-Unreleased in the changelog. See
+standard gestures. **0.5.0** shipped 2026-12-18 (gestures in
+backup, persisted widget-rebind queue, shortcut sweep in search,
+locked-profile hardening, modal overlays, Reduce motion switch).
+**Honest device status (2026-12-18): the owner reports gestures,
+widgets and wallpaper still do not work on his device** — the
+0.4.0/0.5.0 fixes for those three did not work there, and the rest
+is not device-verified either. The diagnostic checklist is
+[docs/DEVICE-TEST.md](docs/DEVICE-TEST.md) (gestures/widgets/
+wallpaper first); changelog: [docs/CHANGELOG.md](docs/CHANGELOG.md).
+See
 [docs/M3-PLAN.md](docs/M3-PLAN.md) for tracks and the status
 checklist, and [docs/M2-PLAN.md](docs/M2-PLAN.md) for the honest
 M2 state (WP1–WP5 landed, WP6 partial, WP7/WP8/WP9 in progress;

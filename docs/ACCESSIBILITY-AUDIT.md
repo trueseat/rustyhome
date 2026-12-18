@@ -397,3 +397,22 @@ for traversal + activation; this extends it):
   widget drag handles) inherit this audit's bar: role + label +
   activation + a non-drag alternative for every action, checked
   against the gap register before merge.
+
+## Status addendum (2026-12-18, 0.5.0)
+
+- In code since the addendum above: only the topmost overlay is
+  rendered/TalkBack-traversable (G6 modal direction), dialog
+  roles/labels and contextual close labels, Apps/Search section
+  summary + empty states, page-indicator group label, and a
+  Settings → Accessibility → **Reduce motion** switch gating
+  page-swipe slide and wallpaper parallax (G15 direction; the
+  system remove-animations setting is still not read — the switch
+  is separate, and says so in its own description).
+- **No gap item is closed**: the device verification checklist
+  still has not been run with TalkBack, and the owner reports
+  gestures/widgets/wallpaper broken on his device generally
+  ([DEVICE-TEST.md](DEVICE-TEST.md)), so there is currently no
+  working daily-drive device to verify on.
+- Next increment placeholders (0.6.0, in DEVICE-TEST Part 5):
+  G7 touch targets, G13 clear-query control, G8 destructive-action
+  confirmations, G10 in-folder reorder with a non-drag path.

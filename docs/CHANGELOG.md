@@ -6,12 +6,35 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
+## [Unreleased]
+
+- Docs/tests only (inc2 quality track): DEVICE-TEST rewritten as a
+  gestures/widgets/wallpaper diagnostic with exact steps, expected
+  toasts and a reply template; status docs corrected to 0.5.0
+  reality; expanded host perf harness
+  (`scripts/perf/host-core.sh`, host numbers only); new core
+  hardening/property tests. No app behaviour change. One bug found
+  by the new tests and **not yet fixed**: pruning a folder whose
+  items are all pruned leaves the dissolved survivor placed
+  (ignored regression test in
+  `crates/rustyhome-core/tests/inc2_quality.rs`).
+
 ## [0.5.0] — 2026-12-18 (versionCode 500)
 
 Post-0.4.0 increment: backup/rebind persistence, shortcut sweep,
 locked-profile hardening, accessibility and polish. No permission
 change (exactly three declared, still no `INTERNET`); not
 device-verified yet.
+
+### Known issues (owner device report, 2026-12-18)
+
+- **Gestures, widgets and wallpaper still do not work on the
+  owner's device.** The 0.4.0 standard-gestures and wallpaper
+  changes (and everything in this release) did not fix them there.
+  Device model/Android/OEM and the exact failure modes are being
+  collected with the diagnostic in
+  [DEVICE-TEST.md](DEVICE-TEST.md); until that passes, do not
+  describe these three as working.
 
 ### Added
 
