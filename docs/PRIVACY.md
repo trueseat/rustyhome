@@ -1,7 +1,7 @@
 # rustyhome — privacy
 
-Updated 2026-12-17 for the 0.4.0 release in preparation (based on
-main `d0ad61d`, the signed 0.3.0). Claims below describe 0.4.0;
+Updated 2026-12-18 for the shipped 0.4.0 release (2026-12-17,
+main `dfb6f01`). Claims below describe 0.4.0;
 0.3.0 and earlier declared only the two signature-level
 permissions and had no notification-shade gesture. Re-check every
 claim at each release; any feature that changes a claim here

@@ -1,6 +1,11 @@
 # rustyhome — F-Droid readiness audit
 
-Audit date: 2026-12-15, against main `4b6e6ba` (M1). Two different
+Audit date: 2026-12-15, against main `4b6e6ba` (M1); status note
+2026-12-18: signed 0.2.0/0.3.0/0.4.0 have since shipped (0.4.0
+2026-12-17, main `dfb6f01`) and are live in the owner's repo, and
+0.4.0 declares a third permission, `EXPAND_STATUS_BAR` (normal
+level, owner sign-off 2026-12-17 — [PRIVACY.md](PRIVACY.md)). The
+official-F-Droid blockers below are unchanged. Two different
 targets, very different readiness:
 
 1. **Owner's own F-Droid repo** (`trueseat/fdroid-repo`, live, serves
@@ -13,7 +18,7 @@ targets, very different readiness:
 
 ## What is already right
 
-- No `INTERNET`; only two signature-level HOME-role permission declarations (widget hosting, private space), no ads/trackers/analytics, no
+- No `INTERNET`; only the declared permission set in [PRIVACY.md](PRIVACY.md) (two signature-level HOME-role declarations, plus normal-level `EXPAND_STATUS_BAR` since 0.4.0), no ads/trackers/analytics, no
   proprietary dependencies (framework APIs only, no AndroidX, no Play
   Services). No anti-features to declare.
 - Literal `versionName`/`versionCode` in
@@ -29,7 +34,11 @@ targets, very different readiness:
 - Vendored gpui-mobile is Apache-2.0 (election recorded in
   `vendor/gpui-mobile/VENDOR.md`), GPUI itself Apache-2.0.
 
-## Own repo (trueseat/fdroid-repo) — ready to execute
+## Own repo (trueseat/fdroid-repo) — done for 0.2.0–0.4.0
+
+Executed: rustyhome releases are published in the owner's repo;
+the steps below are the record of how, and the per-release update
+path. Screenshots for the listing still do not exist.
 
 Metadata draft: `docs/fdroid/dev.rustyhome.yml` in this repo, shaped
 like the existing `metadata/*.yml` files there. To publish:

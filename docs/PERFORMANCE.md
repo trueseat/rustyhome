@@ -331,7 +331,8 @@ CI **can** gate (propose adding, in order of value):
    test with generous thresholds (catches O(n²) accidents, not
    frame fit).
 3. **Manifest/permission snapshot** — already gated (exact
-   two-permission allow-list since 0.2.0); keep.
+   allow-list: two permissions to 0.3.0, three since 0.4.0 added
+   `EXPAND_STATUS_BAR` on owner sign-off); keep.
 4. Compile of the Macrobenchmark module once wired (§7), so it
    never bit-rots — compile only, no device run.
 
@@ -426,12 +427,22 @@ proxied. In value order:
 4. Wire Macrobenchmark before M3 gate, or during M2 once build
    changes settle (§7)?
 
-## 10. Status addendum (2026-12-17, M3 increment)
+## 10. Status addendum (2026-12-17 M3 increment; updated 2026-12-18)
 
-- Signed 0.2.0 shipped 2026-12-15 with **no recorded budget
-  verdicts**: no Tier A run, no device matrix filled in, B7/B8 still
-  unratified, R1 identity still unrecorded. The budgets above are
-  targets, not measured results; do not cite them as met.
+- Signed 0.2.0 (2026-12-15), 0.3.0 and 0.4.0 (both 2026-12-17)
+  shipped with **no recorded budget verdicts**: no Tier A run, no
+  device matrix filled in, B7/B8 still unratified, R1 identity
+  still unrecorded. The budgets above are targets, not measured
+  results; do not cite them as met.
+- A host-side search harness now exists:
+  `scripts/perf/search-host.sh` times index build, fresh queries
+  and an incremental typing session over 320 synthetic apps
+  (deterministic labels/aliases/shortcuts/folders, frequency on)
+  via the ignored `perf_search_host_320_apps` test in
+  `crates/rustyhome-core/tests/hardening.rs`. Host medians/p95 are
+  for spotting algorithmic regressions (§6 item 2, manual for now,
+  not a CI gate). They are **not device numbers** and not B7
+  evidence; no host figure is recorded here as a budget result.
 - The Macrobenchmark module is still not wired into the build (§7);
   wiring it, or explicitly deferring again with a reason, is part of
   the M3 increment ([M3-PLAN.md](M3-PLAN.md) track D checklist).
