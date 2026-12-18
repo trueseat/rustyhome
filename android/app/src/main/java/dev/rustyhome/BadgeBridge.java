@@ -19,6 +19,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Badge counts for the launcher, fed by {@link BadgeListenerService}.
@@ -180,13 +181,17 @@ public final class BadgeBridge {
 
     /**
      * Current badge counts, {@code package \t profileId \t count} per
-     * line (see class doc). The Activity is unused: counts come from
-     * the in-memory snapshot, so this also works while the listener is
-     * the only component running.
+     * line (see class doc). Counts come from the in-memory
+     * snapshot; the Activity is used only to filter out profiles
+     * that are locked right now (Private Space), whose package
+     * names must not leak through a stale snapshot taken before
+     * locking. Filtering is at read time, so counts reappear
+     * after unlock if the notifications are still active.
      */
     public static String counts(Activity activity) {
         Map<Key, Integer> current = snapshot;
         if (current.isEmpty()) return "";
+        Set<Integer> locked = LauncherBridge.lockedProfileIds(activity);
         List<Key> keys = new ArrayList<>(current.keySet());
         Collections.sort(keys, new Comparator<Key>() {
             @Override public int compare(Key a, Key b) {
@@ -197,6 +202,7 @@ public final class BadgeBridge {
         });
         StringBuilder sb = new StringBuilder();
         for (Key key : keys) {
+            if (locked.contains(key.profileId)) continue;
             sb.append(sanitize(key.pkg)).append('\t')
               .append(key.profileId).append('\t')
               .append(current.get(key)).append('\n');

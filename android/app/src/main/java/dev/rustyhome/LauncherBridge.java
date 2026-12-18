@@ -3,9 +3,11 @@ package dev.rustyhome;
 import android.app.Activity;
 import android.app.WallpaperManager;
 import android.app.role.RoleManager;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.LauncherActivityInfo;
 import android.content.pm.LauncherApps;
 import android.content.pm.PackageInfo;
@@ -22,6 +24,7 @@ import android.graphics.drawable.AdaptiveIconDrawable;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Debug;
 import android.os.Handler;
 import android.os.Looper;
@@ -40,8 +43,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Thin Java bridge called from Rust via JNI (rustyhome-platform crate).
@@ -54,12 +61,29 @@ import java.util.Map;
  *   <li>listApps, one app per line:
  *       key \t label \t package \t base64-png-icon \t class \t profileId
  *       \t profileSerial \t isManaged(0/1) \t isQuiet(0/1)
- *       \t versionCode \t lastUpdateMs</li>
- *   <li>shortcuts, one per line: id \t label</li>
+ *       \t versionCode \t lastUpdateMs \t isPrivate(0/1) \t isLocked(0/1).
+ *       Apps of a locked Private Space profile are never listed (the
+ *       profile is not even queried); a paused work/clone profile's
+ *       apps are listed with isQuiet=1, as before.</li>
+ *   <li>shortcuts, one per line: id \t label (one app, rank order,
+ *       enabled only, capped; empty for a quiet profile)</li>
+ *   <li>listAllShortcuts (search sweep), one shortcut per line:
+ *       appKey \t shortcutId \t label \t appLabel \t package
+ *       \t profileId \t profileSerial \t rank \t kindMask
+ *       (1=dynamic, 2=manifest, 4=pinned) \t isManaged(0/1)
+ *       \t isPrivate(0/1). Quiet profiles (locked Private Space,
+ *       paused work/clone) contribute nothing and are not queried.
+ *       Capped per app and in total; a cap hit also queues a
+ *       "shortcuts_sweep_truncated" event. Empty when we are not
+ *       the default launcher (no shortcut-host permission).</li>
  *   <li>pollEvents, one event per line, e.g. "added &lt;pkg&gt; &lt;profileId&gt;",
  *       "removed/changed/available/unavailable/shortcuts ...", "resume",
  *       "trim", "home_intent" (explicit MAIN+HOME / MAIN+LAUNCHER intent;
- *       Rust resets to the home surface)</li>
+ *       Rust resets to the home surface), "profile_available
+ *       &lt;profileId&gt;" / "profile_unavailable &lt;profileId&gt;" /
+ *       "profile_removed &lt;profileId&gt;" (profile lock/pause/unlock
+ *       broadcasts; Rust must re-list apps, profiles and the shortcut
+ *       sweep and drop cached rows for an unavailable profile)</li>
  *   <li>launch/appInfo/uninstall/launchShortcut return "ok" on success,
  *       otherwise a one-line error message.</li>
  *   <li>configInfo: fontScale \t uiMode \t night(0 undefined, 1 no,
@@ -69,12 +93,19 @@ import java.util.Map;
  *       on resume too (font-scale changes recreate the activity).</li>
  *   <li>listProfiles, one profile per line: profileId \t profileSerial
  *       \t isManaged(0/1) \t isQuiet(0/1) \t isPrimary(0/1)
- *       \t isPrivate(0/1). Feeds the pause/resume UI
+ *       \t isPrivate(0/1) \t isLocked(0/1)
+ *       \t entrypointHidden(0/1). Feeds the pause/resume UI
  *       (WidgetBridge.setProfileQuiet) and the backup export
  *       exclusion (Private Space items stay out unless the user
  *       explicitly opts in). isPrivate is only known on API 35+
  *       (LauncherUserInfo user type); Private Space itself is an
- *       API 35+ feature, so 0 below that is truthful.</li>
+ *       API 35+ feature, so 0 below that is truthful. isLocked is a
+ *       Private Space profile in quiet mode (locked); its row is
+ *       still listed so the shell can offer an unlock entrypoint,
+ *       but none of its apps/shortcuts are enumerated anywhere.
+ *       entrypointHidden mirrors the system's
+ *       private_space_entrypoint_hidden user config: when 1 and
+ *       locked, the shell must not show even the entrypoint.</li>
  * </ul>
  */
 public final class LauncherBridge {
@@ -84,14 +115,71 @@ public final class LauncherBridge {
         final ComponentName component;
         final UserHandle user;
         final boolean managed;
+        final boolean privateProfile;
+        final int profileId;
+        final long profileSerial;
         LauncherActivityInfo info;
-        Target(LauncherActivityInfo info, boolean managed) {
+        Target(LauncherActivityInfo info, ProfileState profile) {
             this.info = info;
             this.component = info.getComponentName();
             this.user = info.getUser();
-            this.managed = managed;
+            this.managed = profile.managed;
+            this.privateProfile = profile.privateProfile;
+            this.profileId = profile.profileId;
+            this.profileSerial = profile.serial;
         }
     }
+
+    /**
+     * One profile's classification + state, computed once per
+     * enumeration so listApps / listAllShortcuts / listProfiles all
+     * agree. {@code locked} is the fail-closed "must not enumerate
+     * or reveal anything from this profile" state: a Private Space
+     * profile in quiet mode, or (API 35+) a non-primary quiet
+     * profile whose user type could not be determined — it might
+     * be Private Space, so its apps/shortcuts stay hidden until a
+     * later enumeration classifies it. A paused work/clone profile
+     * (type known, quiet) is not locked: its apps stay listed with
+     * isQuiet=1, but its shortcuts are not enumerated (they cannot
+     * launch while paused).
+     */
+    static final class ProfileState {
+        final UserHandle user;
+        final int profileId;
+        final long serial;
+        final boolean primary;
+        final boolean managed;
+        final boolean privateProfile;
+        final boolean quiet;
+        final boolean locked;
+        final boolean entrypointHidden;
+        ProfileState(UserHandle user, int profileId, long serial, boolean primary,
+                     boolean managed, boolean privateProfile, boolean quiet,
+                     boolean locked, boolean entrypointHidden) {
+            this.user = user;
+            this.profileId = profileId;
+            this.serial = serial;
+            this.primary = primary;
+            this.managed = managed;
+            this.privateProfile = privateProfile;
+            this.quiet = quiet;
+            this.locked = locked;
+            this.entrypointHidden = entrypointHidden;
+        }
+    }
+
+    // Shortcut sweep caps (mirrored in rustyhome-platform's parser).
+    // Per app keeps search useful without one chatty app flooding
+    // it; the total bounds the wire string and the Rust index.
+    static final int MAX_SHORTCUTS_PER_APP = 20;
+    static final int MAX_SHORTCUTS_TOTAL = 1024;
+    /** Packages queried per profile in one sweep (query-cost guard). */
+    private static final int MAX_SWEEP_PACKAGES_PER_PROFILE = 512;
+    private static final int MAX_SHORTCUT_LABEL_CHARS = 200;
+    // Shortcut kind bits in the listAllShortcuts wire format.
+    private static final int KIND_DYNAMIC = 1;
+    private static final int KIND_MANIFEST = 2;
+    private static final int KIND_PINNED = 4;
 
     /** Launch targets from the most recent listApps, by opaque key. */
     private static final Map<String, Target> TARGETS = new HashMap<>();
@@ -101,9 +189,15 @@ public final class LauncherBridge {
     private static final int MAX_EVENTS = 512;
     private static final ArrayDeque<String> EVENTS = new ArrayDeque<>();
     private static boolean callbacksRegistered;
+    private static boolean profileReceiverRegistered;
+    /** Application context (never an Activity), for state checks in callbacks. */
+    private static Context appContext;
 
     private static final LauncherApps.Callback CALLBACK = new LauncherApps.Callback() {
         @Override public void onPackageRemoved(String pkg, UserHandle user) {
+            // Drop cached targets/shortcuts at once: a removed app
+            // must not stay launchable from cache until the reload.
+            purgePackageCaches(pkg, user);
             queueEvent("removed " + pkg + " " + profileId(user));
         }
         @Override public void onPackageAdded(String pkg, UserHandle user) {
@@ -125,9 +219,60 @@ public final class LauncherBridge {
             for (String pkg : pkgs) queueEvent("changed " + pkg + " " + profileId(user));
         }
         @Override public void onShortcutsChanged(String pkg, List<ShortcutInfo> shortcuts, UserHandle user) {
+            // Never store the delivered list: for a quiet/locked
+            // profile it must not enter any cache, and for an
+            // available profile the next sweep/menu query re-reads
+            // it under the caps. The event alone tells Rust to
+            // drop its cached rows for this app.
+            if (isQuietNow(user)) purgePackageShortcutCaches(pkg, user);
             queueEvent("shortcuts " + pkg + " " + profileId(user));
         }
     };
+
+    /**
+     * Profile lock/pause/unlock broadcasts (protected system
+     * broadcasts, runtime-registered only). On unavailable the
+     * profile's cached targets/shortcuts are purged immediately —
+     * before Rust even polls the event — so nothing from a newly
+     * locked Private Space stays launchable or discoverable.
+     * Action strings are literals: the generic ACTION_PROFILE_*
+     * constants are API 34/35+, and a literal is the same string
+     * on every version.
+     */
+    private static final BroadcastReceiver PROFILE_RECEIVER = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (intent == null || intent.getAction() == null) return;
+            UserHandle user = profileUserExtra(intent);
+            int pid = profileId(user);
+            String action = intent.getAction();
+            if (action.endsWith("PROFILE_UNAVAILABLE")
+                    || action.endsWith("PROFILE_INACCESSIBLE")) {
+                if (user != null) purgeProfileCaches(user);
+                queueEvent("profile_unavailable " + pid);
+            } else if (action.endsWith("PROFILE_REMOVED")) {
+                if (user != null) purgeProfileCaches(user);
+                queueEvent("profile_removed " + pid);
+            } else if (action.endsWith("PROFILE_AVAILABLE")
+                    || action.endsWith("PROFILE_ACCESSIBLE")
+                    || action.endsWith("PROFILE_ADDED")
+                    || action.endsWith("PROFILE_UNLOCKED")) {
+                queueEvent("profile_available " + pid);
+            }
+        }
+    };
+
+    private static UserHandle profileUserExtra(Intent intent) {
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                return intent.getParcelableExtra(Intent.EXTRA_USER, UserHandle.class);
+            }
+            @SuppressWarnings("deprecation")
+            UserHandle user = intent.getParcelableExtra(Intent.EXTRA_USER);
+            return user;
+        } catch (Exception e) {
+            return null;
+        }
+    }
 
     /** Queue an event for Rust's poll_events. Also used by MainActivity. */
     public static void queueEvent(String event) {
@@ -137,19 +282,118 @@ public final class LauncherBridge {
         }
     }
 
-    /** Register the LauncherApps package callback once per process. */
+    /**
+     * Register the LauncherApps package callback and the profile
+     * state receiver once per process. Each is retried on a later
+     * call if registration fails.
+     */
     public static void ensureCallbacks(Activity activity) {
         synchronized (LauncherBridge.class) {
-            if (callbacksRegistered) return;
-            try {
-                LauncherApps launcherApps =
-                        (LauncherApps) activity.getSystemService(Context.LAUNCHER_APPS_SERVICE);
-                if (launcherApps == null) return;
-                launcherApps.registerCallback(CALLBACK, new Handler(Looper.getMainLooper()));
-                callbacksRegistered = true;
-            } catch (Exception e) {
-                // Leave unregistered; a later call retries.
+            if (activity == null) return;
+            if (appContext == null) appContext = activity.getApplicationContext();
+            if (!callbacksRegistered) {
+                try {
+                    LauncherApps launcherApps =
+                            (LauncherApps) activity.getSystemService(Context.LAUNCHER_APPS_SERVICE);
+                    if (launcherApps != null) {
+                        launcherApps.registerCallback(CALLBACK, new Handler(Looper.getMainLooper()));
+                        callbacksRegistered = true;
+                    }
+                } catch (Exception e) {
+                    // Leave unregistered; a later call retries.
+                }
             }
+            if (!profileReceiverRegistered && appContext != null) {
+                try {
+                    IntentFilter filter = new IntentFilter();
+                    if (Build.VERSION.SDK_INT >= 35) {
+                        // Generic profile broadcasts cover managed,
+                        // private and clone profiles. Registering
+                        // the managed variants too would double-fire
+                        // for work profiles, so pick one family.
+                        filter.addAction("android.intent.action.PROFILE_AVAILABLE");
+                        filter.addAction("android.intent.action.PROFILE_UNAVAILABLE");
+                        filter.addAction("android.intent.action.PROFILE_ACCESSIBLE");
+                        filter.addAction("android.intent.action.PROFILE_INACCESSIBLE");
+                        filter.addAction("android.intent.action.PROFILE_ADDED");
+                        filter.addAction("android.intent.action.PROFILE_REMOVED");
+                    } else {
+                        filter.addAction(Intent.ACTION_MANAGED_PROFILE_AVAILABLE);
+                        filter.addAction(Intent.ACTION_MANAGED_PROFILE_UNAVAILABLE);
+                        filter.addAction(Intent.ACTION_MANAGED_PROFILE_UNLOCKED);
+                        filter.addAction(Intent.ACTION_MANAGED_PROFILE_ADDED);
+                        filter.addAction(Intent.ACTION_MANAGED_PROFILE_REMOVED);
+                    }
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        appContext.registerReceiver(PROFILE_RECEIVER, filter,
+                                Context.RECEIVER_NOT_EXPORTED);
+                    } else {
+                        appContext.registerReceiver(PROFILE_RECEIVER, filter);
+                    }
+                    profileReceiverRegistered = true;
+                } catch (Exception e) {
+                    // Leave unregistered; a later call retries. State
+                    // is still re-checked at every enumeration.
+                }
+            }
+        }
+    }
+
+    // ---- cache purging (locked/removed profiles must not leak) ---------
+
+    /** Drop every cached target/shortcut belonging to {@code user}. */
+    private static void purgeProfileCaches(UserHandle user) {
+        if (user == null) return;
+        Set<String> keys = new HashSet<>();
+        synchronized (TARGETS) {
+            Iterator<Map.Entry<String, Target>> it = TARGETS.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, Target> entry = it.next();
+                if (user.equals(entry.getValue().user)) {
+                    keys.add(entry.getKey());
+                    it.remove();
+                }
+            }
+        }
+        synchronized (SHORTCUTS) {
+            for (String key : keys) SHORTCUTS.remove(key);
+        }
+    }
+
+    private static void purgePackageCaches(String pkg, UserHandle user) {
+        if (pkg == null || user == null) return;
+        Set<String> keys = new HashSet<>();
+        synchronized (TARGETS) {
+            Iterator<Map.Entry<String, Target>> it = TARGETS.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, Target> entry = it.next();
+                Target target = entry.getValue();
+                if (user.equals(target.user)
+                        && pkg.equals(target.component.getPackageName())) {
+                    keys.add(entry.getKey());
+                    it.remove();
+                }
+            }
+        }
+        synchronized (SHORTCUTS) {
+            for (String key : keys) SHORTCUTS.remove(key);
+        }
+    }
+
+    private static void purgePackageShortcutCaches(String pkg, UserHandle user) {
+        if (pkg == null || user == null) return;
+        Set<String> keys = new HashSet<>();
+        synchronized (TARGETS) {
+            for (Map.Entry<String, Target> entry : TARGETS.entrySet()) {
+                Target target = entry.getValue();
+                if (user.equals(target.user)
+                        && pkg.equals(target.component.getPackageName())) {
+                    keys.add(entry.getKey());
+                }
+            }
+        }
+        synchronized (SHORTCUTS) {
+            for (String key : keys) SHORTCUTS.remove(key);
         }
     }
 
@@ -180,61 +424,201 @@ public final class LauncherBridge {
         return user.equals(Process.myUserHandle()) ? 0 : -1;
     }
 
-    /** LauncherUserInfo user type (API 35+), or null when unknown. */
-    private static String userType(LauncherApps launcherApps, UserHandle user) {
-        if (Build.VERSION.SDK_INT >= 35) {
-            // LauncherUserInfo (API 35+) distinguishes managed from private
-            // space / clone profiles. Guarded: never invoked below 35.
-            try {
-                android.content.pm.LauncherUserInfo info = launcherApps.getLauncherUserInfo(user);
-                if (info != null) return info.getUserType();
-            } catch (Exception e) {
-                // fall through: type unknown
-            }
-        }
-        return null;
+    /** LauncherUserInfo facts (API 35+); type null when unknown. */
+    private static final class UserTypeInfo {
+        String type;
+        boolean entrypointHidden;
     }
 
-    private static boolean isManagedProfile(Activity activity, LauncherApps launcherApps,
-                                            UserHandle user) {
-        if (user.equals(Process.myUserHandle())) return false;
-        String type = userType(launcherApps, user);
-        if (type != null) {
-            return UserManager.USER_TYPE_PROFILE_MANAGED.equals(type);
+    private static UserTypeInfo userTypeInfo(LauncherApps launcherApps, UserHandle user) {
+        UserTypeInfo result = new UserTypeInfo();
+        if (Build.VERSION.SDK_INT >= 35 && launcherApps != null) {
+            // LauncherUserInfo (API 35+) distinguishes managed from
+            // private space / clone profiles. Guarded: never
+            // invoked below 35.
+            try {
+                android.content.pm.LauncherUserInfo info = launcherApps.getLauncherUserInfo(user);
+                if (info != null) {
+                    result.type = info.getUserType();
+                    // LauncherUserInfo.getUserConfig() and its
+                    // PRIVATE_SPACE_ENTRYPOINT_HIDDEN bundle key
+                    // postdate compileSdk 35, so read them
+                    // reflectively: present on newer Android
+                    // (where the hidden-entrypoint state exists),
+                    // absent means not hidden. Public API only.
+                    try {
+                        Object config = info.getClass()
+                                .getMethod("getUserConfig").invoke(info);
+                        if (config instanceof Bundle) {
+                            result.entrypointHidden = ((Bundle) config).getBoolean(
+                                    "private_space_entrypoint_hidden", false);
+                        }
+                    } catch (Exception e) {
+                        // Older Android: no hidden-entrypoint config.
+                    }
+                }
+            } catch (Exception e) {
+                // fall through: type unknown (handled fail-closed
+                // by profileState when the profile is quiet)
+            }
         }
-        // No public API for "is this other profile managed" below API 35
-        // (UserManager.isManagedProfile(int) is hidden). Non-primary
-        // profiles exposed to a launcher there are work profiles in
-        // practice (OEM clone profiles are the known false positive).
-        return true;
+        return result;
+    }
+
+    private static boolean isPrivateType(String type) {
+        // UserManager.USER_TYPE_PROFILE_PRIVATE value; matched by
+        // suffix so an OEM-namespaced variant still counts.
+        return type != null && type.endsWith(".PRIVATE");
     }
 
     /**
-     * True only when the profile is positively identified as Private
-     * Space (API 35+ user type). Unknown type (below 35, or the call
-     * failed) is false: backup exclusion must not silently drop a
-     * work/clone profile it merely failed to classify.
+     * Classify one profile and read its state. This is the single
+     * place locked/paused/hidden is decided; every enumeration
+     * (apps, shortcuts, widget providers, badges, profile list)
+     * goes through it so they cannot disagree.
+     *
+     * <p>Fail-closed rules: if the quiet check throws for a
+     * non-primary profile it counts as quiet; on API 35+ a quiet
+     * non-primary profile whose type is unknown counts as locked
+     * (it might be Private Space). isPrivate itself stays
+     * positive-identification only, so backup exclusion never
+     * silently drops a work/clone profile it failed to classify —
+     * but enumeration still hides it while quiet+unknown.
      */
-    private static boolean isPrivateProfile(LauncherApps launcherApps, UserHandle user) {
-        if (user.equals(Process.myUserHandle())) return false;
-        String type = userType(launcherApps, user);
-        return type != null && type.toUpperCase(java.util.Locale.ROOT).contains("PRIVATE");
+    static ProfileState profileState(LauncherApps launcherApps,
+                                     UserManager um, UserHandle user) {
+        boolean primary = user.equals(Process.myUserHandle());
+        int pid = profileId(user);
+        UserTypeInfo typeInfo = primary ? new UserTypeInfo()
+                : userTypeInfo(launcherApps, user);
+        boolean privateProfile = !primary && isPrivateType(typeInfo.type);
+        boolean managed;
+        if (primary) {
+            managed = false;
+        } else if (typeInfo.type != null) {
+            managed = UserManager.USER_TYPE_PROFILE_MANAGED.equals(typeInfo.type);
+        } else {
+            // No public API for "is this other profile managed"
+            // below API 35 (UserManager.isManagedProfile(int) is
+            // hidden), and the type call can fail above it.
+            // Non-primary profiles exposed to a launcher are work
+            // profiles in practice (OEM clone profiles are the
+            // known false positive).
+            managed = true;
+        }
+        boolean quiet;
+        if (primary) {
+            quiet = false;
+        } else {
+            try {
+                quiet = um != null && um.isQuietModeEnabled(user);
+                if (um == null) quiet = true;
+            } catch (Exception e) {
+                quiet = true;
+            }
+        }
+        boolean locked = quiet && !primary
+                && (privateProfile
+                    || (Build.VERSION.SDK_INT >= 35 && typeInfo.type == null));
+        long serial = serialFor(um, user, pid, primary);
+        return new ProfileState(user, pid, serial, primary, managed,
+                privateProfile, quiet, locked,
+                privateProfile && typeInfo.entrypointHidden);
     }
 
-    private static boolean isQuiet(UserManager um, UserHandle user) {
+    /** All LauncherApps profiles with state, deduped by profile id. */
+    static List<ProfileState> profileStates(Context context, LauncherApps launcherApps) {
+        List<ProfileState> states = new ArrayList<>();
+        if (launcherApps == null) return states;
+        UserManager um = context != null
+                ? (UserManager) context.getSystemService(Context.USER_SERVICE) : null;
+        List<UserHandle> profiles;
         try {
-            return um != null && um.isQuietModeEnabled(user);
+            profiles = launcherApps.getProfiles();
         } catch (Exception e) {
-            return false;
+            return states;
+        }
+        if (profiles == null) return states;
+        Set<Integer> seen = new HashSet<>();
+        for (UserHandle profile : profiles) {
+            if (profile == null) continue;
+            ProfileState state = profileState(launcherApps, um, profile);
+            if (seen.add(state.profileId)) states.add(state);
+        }
+        return states;
+    }
+
+    /** True when this profile must reveal nothing (locked Private Space). */
+    static boolean isLockedProfile(Context context, LauncherApps launcherApps,
+                                   UserHandle user) {
+        if (user == null || user.equals(Process.myUserHandle())) return false;
+        UserManager um = context != null
+                ? (UserManager) context.getSystemService(Context.USER_SERVICE) : null;
+        return profileState(launcherApps, um, user).locked;
+    }
+
+    /** Profile ids currently locked, for badge/provider filtering. */
+    static Set<Integer> lockedProfileIds(Context context) {
+        Set<Integer> locked = new HashSet<>();
+        if (context == null) return locked;
+        LauncherApps launcherApps =
+                (LauncherApps) context.getSystemService(Context.LAUNCHER_APPS_SERVICE);
+        for (ProfileState state : profileStates(context, launcherApps)) {
+            if (state.locked) locked.add(state.profileId);
+        }
+        return locked;
+    }
+
+    /**
+     * Quiet check from a callback (no Activity at hand). Unknown
+     * counts as quiet for non-primary profiles: the only use is
+     * deciding whether to purge shortcut caches, where purging is
+     * the safe direction.
+     */
+    private static boolean isQuietNow(UserHandle user) {
+        if (user == null || user.equals(Process.myUserHandle())) return false;
+        Context context = appContext;
+        if (context == null) return true;
+        try {
+            UserManager um = (UserManager) context.getSystemService(Context.USER_SERVICE);
+            return um == null || um.isQuietModeEnabled(user);
+        } catch (Exception e) {
+            return true;
         }
     }
 
-    private static long serialFor(UserManager um, UserHandle user) {
+    /**
+     * True when {@code target}'s profile is locked right now.
+     * Only private targets pay the state re-check; work/clone
+     * targets keep the system behaviour (launch prompts to
+     * unpause). A locked result also purges the profile's caches.
+     */
+    private static boolean targetLockedNow(Activity activity, Target target) {
+        if (target == null || !target.privateProfile) return false;
+        LauncherApps launcherApps = launcherApps(activity);
+        UserManager um = (UserManager) activity.getSystemService(Context.USER_SERVICE);
+        boolean locked = profileState(launcherApps, um, target.user).locked;
+        if (locked) purgeProfileCaches(target.user);
+        return locked;
+    }
+
+    /**
+     * Profile serial, with a synthetic negative fallback for
+     * non-primary profiles when the system lookup fails: app keys
+     * embed the serial, and two profiles both reporting 0 would
+     * collide in TARGETS and could cross-launch. Negative serials
+     * never come from the system, so they cannot collide with a
+     * real one; the same fallback is used in every wire format.
+     */
+    private static long serialFor(UserManager um, UserHandle user, int pid, boolean primary) {
+        long serial = 0;
         try {
-            return um != null ? um.getSerialNumberForUser(user) : 0;
+            serial = um != null ? um.getSerialNumberForUser(user) : 0;
         } catch (Exception e) {
-            return 0;
+            serial = 0;
         }
+        if (serial == 0 && !primary) return -(Math.abs((long) pid) + 1L);
+        return serial;
     }
 
     /**
@@ -397,38 +781,50 @@ public final class LauncherBridge {
     /**
      * Enumerate launchable apps in every profile (personal, work,
      * private space as exposed). See class doc for the wire format;
-     * icons are 144px circle-masked adaptive renders.
+     * icons are 144px circle-masked adaptive renders. A locked
+     * profile is skipped without querying it at all, and shortcut
+     * caches for apps that were not re-enumerated are dropped, so
+     * a profile that locked since the last enumeration cannot
+     * leak apps or shortcuts through this call or the caches.
      */
     public static String listApps(Activity activity) {
         ensureCallbacks(activity);
         LauncherApps launcherApps =
                 (LauncherApps) activity.getSystemService(Context.LAUNCHER_APPS_SERVICE);
         if (launcherApps == null) return "";
-        UserManager um = (UserManager) activity.getSystemService(Context.USER_SERVICE);
+        List<ProfileState> states = profileStates(activity, launcherApps);
         StringBuilder sb = new StringBuilder();
         Map<String, long[]> versionCache = new HashMap<>();
+        Set<String> enumeratedKeys = new HashSet<>();
         synchronized (TARGETS) {
             TARGETS.clear();
-            for (UserHandle profile : launcherApps.getProfiles()) {
-                boolean managed = isManagedProfile(activity, launcherApps, profile);
-                boolean quiet = isQuiet(um, profile);
-                long serial = serialFor(um, profile);
-                int pid = profileId(profile);
+            for (ProfileState state : states) {
+                if (state.locked) continue;
                 List<LauncherActivityInfo> activities;
                 try {
-                    activities = launcherApps.getActivityList(null, profile);
+                    activities = launcherApps.getActivityList(null, state.user);
                 } catch (Exception e) {
                     continue;
                 }
+                if (activities == null) continue;
+                if (state.privateProfile
+                        && isLockedProfile(activity, launcherApps, state.user)) {
+                    // Locked while we were enumerating: reveal
+                    // nothing from this profile.
+                    continue;
+                }
                 for (LauncherActivityInfo info : activities) {
+                    if (info == null) continue;
                     ComponentName c = info.getComponentName();
-                    String key = c.getPackageName() + "/" + c.getClassName() + "@" + serial;
-                    TARGETS.put(key, new Target(info, managed));
+                    String key = c.getPackageName() + "/" + c.getClassName()
+                            + "@" + state.serial;
+                    if (!enumeratedKeys.add(key)) continue;
+                    TARGETS.put(key, new Target(info, state));
                     long[] version = packageVersion(activity, c.getPackageName(), versionCache);
                     String icon;
                     try {
                         icon = renderIconBase64(activity, info.getIcon(densityFor(144)),
-                                144, "circle", false, managed);
+                                144, "circle", false, state.managed);
                     } catch (Exception e) {
                         icon = "";
                     }
@@ -437,14 +833,19 @@ public final class LauncherBridge {
                       .append(c.getPackageName()).append('\t')
                       .append(icon).append('\t')
                       .append(c.getClassName()).append('\t')
-                      .append(pid).append('\t')
-                      .append(serial).append('\t')
-                      .append(managed ? '1' : '0').append('\t')
-                      .append(quiet ? '1' : '0').append('\t')
+                      .append(state.profileId).append('\t')
+                      .append(state.serial).append('\t')
+                      .append(state.managed ? '1' : '0').append('\t')
+                      .append(state.quiet ? '1' : '0').append('\t')
                       .append(version[0]).append('\t')
-                      .append(version[1]).append('\n');
+                      .append(version[1]).append('\t')
+                      .append(state.privateProfile ? '1' : '0').append('\t')
+                      .append(state.locked ? '1' : '0').append('\n');
                 }
             }
+        }
+        synchronized (SHORTCUTS) {
+            SHORTCUTS.keySet().retainAll(enumeratedKeys);
         }
         return sb.toString();
     }
@@ -457,6 +858,9 @@ public final class LauncherBridge {
             target = TARGETS.get(key);
         }
         if (target == null) return "";
+        // A cached private target must not render its icon once
+        // the space has locked (that alone reveals the app).
+        if (targetLockedNow(activity, target)) return "";
         int size = Math.max(1, Math.min(1024, sizePx));
         try {
             Drawable icon = target.info.getIcon(densityFor(size));
@@ -501,11 +905,15 @@ public final class LauncherBridge {
     public static String launch(Activity activity, String key) {
         Target target = targetFor(key);
         if (target == null) return "error: unknown target " + sanitize(key);
+        if (targetLockedNow(activity, target)) return "error: profile locked";
         LauncherApps launcherApps = launcherApps(activity);
         if (launcherApps == null) return "error: LauncherApps unavailable";
         try {
             // Throws for suspended apps / quiet (paused) profiles; the
             // caller surfaces that instead of silently doing nothing.
+            // A locked Private Space never reaches here (guard above):
+            // launching must not become an unlock oracle for a cached
+            // key the shell should no longer be showing.
             launcherApps.startMainActivity(target.component, target.user, null, null);
             return "ok";
         } catch (Exception e) {
@@ -516,6 +924,7 @@ public final class LauncherBridge {
     public static String appInfo(Activity activity, String key) {
         Target target = targetFor(key);
         if (target == null) return "error: unknown target " + sanitize(key);
+        if (targetLockedNow(activity, target)) return "error: profile locked";
         LauncherApps launcherApps = launcherApps(activity);
         if (launcherApps == null) return "error: LauncherApps unavailable";
         try {
@@ -529,6 +938,7 @@ public final class LauncherBridge {
     public static String uninstall(Activity activity, String key) {
         Target target = targetFor(key);
         if (target == null) return "error: unknown target " + sanitize(key);
+        if (targetLockedNow(activity, target)) return "error: profile locked";
         try {
             Intent intent = new Intent(Intent.ACTION_DELETE,
                     Uri.fromParts("package", target.component.getPackageName(), null));
@@ -543,65 +953,386 @@ public final class LauncherBridge {
     // ---- shortcuts ------------------------------------------------------
 
     /**
-     * App shortcuts for one app key, "id \t label" per line, rank order.
-     * Empty when the app has none or we are not the default launcher
-     * (getShortcuts throws SecurityException then).
+     * True when we may read shortcut details at all: the default
+     * launcher (HOME role) or the selected assistant. Without it
+     * getShortcuts throws SecurityException; checking first keeps
+     * the sweep from issuing hundreds of doomed queries.
+     */
+    private static boolean hasShortcutHostPermission(LauncherApps launcherApps) {
+        try {
+            return launcherApps != null && launcherApps.hasShortcutHostPermission();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static String shortcutLabel(ShortcutInfo info) {
+        CharSequence label = info.getShortLabel();
+        if (label == null || label.length() == 0) label = info.getLongLabel();
+        if (label == null || label.length() == 0) label = info.getId();
+        String flat = sanitize(String.valueOf(label)).trim();
+        if (flat.length() > MAX_SHORTCUT_LABEL_CHARS) {
+            flat = flat.substring(0, MAX_SHORTCUT_LABEL_CHARS);
+        }
+        return flat;
+    }
+
+    private static int shortcutKindMask(ShortcutInfo info) {
+        int mask = 0;
+        try {
+            if (info.isDynamic()) mask |= KIND_DYNAMIC;
+            if (info.isDeclaredInManifest()) mask |= KIND_MANIFEST;
+            if (info.isPinned()) mask |= KIND_PINNED;
+        } catch (Exception e) {
+            // Kind is descriptive only; 0 = unknown.
+        }
+        return mask;
+    }
+
+    /**
+     * Query one package's shortcuts in one profile: dynamic +
+     * manifest + pinned (our own pinned set; never
+     * FLAG_MATCH_PINNED_BY_ANY_LAUNCHER, which needs assistant /
+     * ACCESS_SHORTCUTS and would surface other launchers' pins).
+     * Enabled only, deduped by id, rank order, capped per app.
+     * Throws SecurityException (not the default launcher) /
+     * IllegalStateException (profile locked or not running) for
+     * the caller to handle per scope.
+     */
+    private static List<ShortcutInfo> queryShortcuts(LauncherApps launcherApps,
+                                                     String pkg, UserHandle user) {
+        LauncherApps.ShortcutQuery query = new LauncherApps.ShortcutQuery()
+                .setPackage(pkg)
+                .setQueryFlags(LauncherApps.ShortcutQuery.FLAG_MATCH_DYNAMIC
+                        | LauncherApps.ShortcutQuery.FLAG_MATCH_MANIFEST
+                        | LauncherApps.ShortcutQuery.FLAG_MATCH_PINNED);
+        List<ShortcutInfo> found = launcherApps.getShortcuts(query, user);
+        List<ShortcutInfo> usable = new ArrayList<>();
+        if (found != null) {
+            Set<String> seenIds = new HashSet<>();
+            for (ShortcutInfo info : found) {
+                if (info == null) continue;
+                String id = sanitize(info.getId());
+                if (id.isEmpty() || !seenIds.add(id)) continue;
+                try {
+                    if (!info.isEnabled()) continue;
+                } catch (Exception e) {
+                    continue;
+                }
+                usable.add(info);
+            }
+        }
+        Collections.sort(usable, new Comparator<ShortcutInfo>() {
+            @Override public int compare(ShortcutInfo a, ShortcutInfo b) {
+                int byRank = Integer.compare(a.getRank(), b.getRank());
+                if (byRank != 0) return byRank;
+                int byLabel = String.CASE_INSENSITIVE_ORDER
+                        .compare(shortcutLabel(a), shortcutLabel(b));
+                return byLabel != 0 ? byLabel
+                        : sanitize(a.getId()).compareTo(sanitize(b.getId()));
+            }
+        });
+        if (usable.size() > MAX_SHORTCUTS_PER_APP) {
+            return new ArrayList<>(usable.subList(0, MAX_SHORTCUTS_PER_APP));
+        }
+        return usable;
+    }
+
+    /** Replace the cached ShortcutInfo set for one app key. */
+    private static void storeShortcuts(String key, List<ShortcutInfo> shortcuts) {
+        Map<String, ShortcutInfo> byId = new HashMap<>();
+        for (ShortcutInfo info : shortcuts) byId.put(sanitize(info.getId()), info);
+        synchronized (SHORTCUTS) {
+            if (byId.isEmpty()) SHORTCUTS.remove(key);
+            else SHORTCUTS.put(key, byId);
+        }
+    }
+
+    private static void dropShortcuts(String key) {
+        synchronized (SHORTCUTS) {
+            SHORTCUTS.remove(key);
+        }
+    }
+
+    /**
+     * App shortcuts for one app key, "id \t label" per line, rank
+     * order, enabled only, capped. Empty when the app has none,
+     * when we are not the default launcher, or when the app's
+     * profile is quiet (paused work/clone or locked Private
+     * Space: its shortcuts can neither launch nor be discovered).
      */
     public static String shortcuts(Activity activity, String key) {
         Target target = targetFor(key);
-        if (target == null) return "";
-        LauncherApps launcherApps = launcherApps(activity);
-        if (launcherApps == null) return "";
-        List<ShortcutInfo> found;
-        try {
-            LauncherApps.ShortcutQuery query = new LauncherApps.ShortcutQuery()
-                    .setPackage(target.component.getPackageName())
-                    .setQueryFlags(LauncherApps.ShortcutQuery.FLAG_MATCH_DYNAMIC
-                            | LauncherApps.ShortcutQuery.FLAG_MATCH_MANIFEST
-                            | LauncherApps.ShortcutQuery.FLAG_MATCH_PINNED);
-            found = launcherApps.getShortcuts(query, target.user);
-        } catch (Exception e) {
-            // SecurityException when not the default launcher, etc.
+        if (target == null) {
+            dropShortcuts(key);
             return "";
         }
-        if (found == null) found = Collections.emptyList();
-        List<ShortcutInfo> sorted = new ArrayList<>(found);
-        Collections.sort(sorted, new Comparator<ShortcutInfo>() {
-            @Override public int compare(ShortcutInfo a, ShortcutInfo b) {
-                return Integer.compare(a.getRank(), b.getRank());
-            }
-        });
-        Map<String, ShortcutInfo> byId = new HashMap<>();
-        StringBuilder sb = new StringBuilder();
-        for (ShortcutInfo info : sorted) {
-            String id = sanitize(info.getId());
-            byId.put(id, info);
-            CharSequence label = info.getShortLabel();
-            if (label == null || label.length() == 0) label = info.getLongLabel();
-            if (label == null || label.length() == 0) label = info.getId();
-            sb.append(id).append('\t').append(sanitize(String.valueOf(label))).append('\n');
+        if (targetLockedNow(activity, target)) return "";
+        LauncherApps launcherApps = launcherApps(activity);
+        if (launcherApps == null || !hasShortcutHostPermission(launcherApps)) {
+            dropShortcuts(key);
+            return "";
         }
-        synchronized (SHORTCUTS) {
-            SHORTCUTS.put(key, byId);
+        UserManager um = (UserManager) activity.getSystemService(Context.USER_SERVICE);
+        if (profileState(launcherApps, um, target.user).quiet) {
+            dropShortcuts(key);
+            return "";
+        }
+        List<ShortcutInfo> found;
+        try {
+            found = queryShortcuts(launcherApps,
+                    target.component.getPackageName(), target.user);
+        } catch (Exception e) {
+            // SecurityException (role lost mid-call),
+            // IllegalStateException (profile locked mid-call), etc.
+            dropShortcuts(key);
+            return "";
+        }
+        storeShortcuts(key, found);
+        StringBuilder sb = new StringBuilder();
+        for (ShortcutInfo info : found) {
+            sb.append(sanitize(info.getId())).append('\t')
+              .append(shortcutLabel(info)).append('\n');
         }
         return sb.toString();
     }
 
+    /** One listAllShortcuts row plus its sort keys. */
+    private static final class ShortcutRow {
+        final long serial;
+        final String pkg;
+        final int rank;
+        final String label;
+        final String id;
+        final String line;
+        ShortcutRow(long serial, String pkg, int rank, String label,
+                    String id, String line) {
+            this.serial = serial;
+            this.pkg = pkg;
+            this.rank = rank;
+            this.label = label;
+            this.id = id;
+            this.line = line;
+        }
+    }
+
+    /**
+     * Shortcut enumeration sweep for search: every enabled
+     * dynamic/manifest/pinned shortcut of every launchable app in
+     * every non-quiet profile, one getShortcuts query per
+     * package+profile (failure-isolated per package). Wire format
+     * in the class doc. Shortcuts attach to the package's first
+     * launcher activity (class-name order) as appKey; launch via
+     * launchShortcut(appKey, shortcutId), which uses the cached
+     * ShortcutInfo, so multi-activity packages still launch the
+     * right shortcut.
+     *
+     * <p>Quiet profiles are never queried: locked Private Space
+     * contributes nothing (and its caches are purged), paused
+     * work/clone shortcuts stay out of search until unpaused.
+     * The sweep is authoritative for the shortcut cache: it
+     * replaces SHORTCUTS wholesale, so rows for apps/profiles no
+     * longer enumerated cannot linger. Without shortcut-host
+     * permission it clears the cache and returns "".
+     */
+    public static String listAllShortcuts(Activity activity) {
+        ensureCallbacks(activity);
+        LauncherApps launcherApps = launcherApps(activity);
+        if (launcherApps == null) return "";
+        if (!hasShortcutHostPermission(launcherApps)) {
+            synchronized (SHORTCUTS) {
+                SHORTCUTS.clear();
+            }
+            return "";
+        }
+        List<ShortcutRow> rows = new ArrayList<>();
+        Map<String, Map<String, ShortcutInfo>> newShortcuts = new HashMap<>();
+        Map<String, Target> newTargets = new HashMap<>();
+        boolean truncated = false;
+        for (ProfileState state : profileStates(activity, launcherApps)) {
+            if (state.locked) {
+                purgeProfileCaches(state.user);
+                continue;
+            }
+            if (state.quiet) continue;
+            if (rows.size() >= MAX_SHORTCUTS_TOTAL) {
+                truncated = true;
+                break;
+            }
+            List<LauncherActivityInfo> activities;
+            try {
+                activities = launcherApps.getActivityList(null, state.user);
+            } catch (Exception e) {
+                continue;
+            }
+            if (activities == null) continue;
+            // One query per package: pick the first launcher
+            // activity (package, then class) as the app key.
+            List<LauncherActivityInfo> sorted = new ArrayList<>();
+            for (LauncherActivityInfo info : activities) {
+                if (info != null) sorted.add(info);
+            }
+            Collections.sort(sorted, new Comparator<LauncherActivityInfo>() {
+                @Override public int compare(LauncherActivityInfo a, LauncherActivityInfo b) {
+                    int byPkg = a.getComponentName().getPackageName()
+                            .compareTo(b.getComponentName().getPackageName());
+                    return byPkg != 0 ? byPkg
+                            : a.getComponentName().getClassName()
+                                    .compareTo(b.getComponentName().getClassName());
+                }
+            });
+            Map<String, LauncherActivityInfo> byPackage = new LinkedHashMap<>();
+            for (LauncherActivityInfo info : sorted) {
+                String pkg = info.getComponentName().getPackageName();
+                if (!byPackage.containsKey(pkg)) byPackage.put(pkg, info);
+            }
+            // Hold this profile's results back until it finishes:
+            // if it locks mid-sweep, nothing from it is committed.
+            List<ShortcutRow> profileRows = new ArrayList<>();
+            Map<String, Map<String, ShortcutInfo>> profileShortcuts = new HashMap<>();
+            Map<String, Target> profileTargets = new HashMap<>();
+            boolean profileAborted = false;
+            int queried = 0;
+            for (Map.Entry<String, LauncherActivityInfo> entry : byPackage.entrySet()) {
+                if (rows.size() + profileRows.size() >= MAX_SHORTCUTS_TOTAL) {
+                    truncated = true;
+                    break;
+                }
+                if (queried >= MAX_SWEEP_PACKAGES_PER_PROFILE) {
+                    truncated = true;
+                    break;
+                }
+                queried++;
+                String pkg = entry.getKey();
+                LauncherActivityInfo info = entry.getValue();
+                ComponentName component = info.getComponentName();
+                String key = pkg + "/" + component.getClassName() + "@" + state.serial;
+                profileTargets.put(key, new Target(info, state));
+                List<ShortcutInfo> found;
+                try {
+                    found = queryShortcuts(launcherApps, pkg, state.user);
+                } catch (SecurityException e) {
+                    // Shortcut-host permission lost mid-sweep:
+                    // surface nothing rather than a partial set
+                    // read under a role we no longer hold.
+                    synchronized (SHORTCUTS) {
+                        SHORTCUTS.clear();
+                    }
+                    return "";
+                } catch (IllegalStateException e) {
+                    // Profile locked / stopped mid-sweep.
+                    profileAborted = true;
+                    break;
+                } catch (Exception e) {
+                    // One bad package must not sink the sweep.
+                    continue;
+                }
+                if (found.isEmpty()) continue;
+                Map<String, ShortcutInfo> byId = new HashMap<>();
+                String appLabel = sanitize(String.valueOf(info.getLabel()));
+                for (ShortcutInfo shortcut : found) {
+                    if (rows.size() + profileRows.size() >= MAX_SHORTCUTS_TOTAL) {
+                        truncated = true;
+                        break;
+                    }
+                    String id = sanitize(shortcut.getId());
+                    String label = shortcutLabel(shortcut);
+                    byId.put(id, shortcut);
+                    String line = key + '\t' + id + '\t' + label + '\t' + appLabel
+                            + '\t' + pkg + '\t' + state.profileId + '\t' + state.serial
+                            + '\t' + shortcut.getRank() + '\t' + shortcutKindMask(shortcut)
+                            + '\t' + (state.managed ? '1' : '0')
+                            + '\t' + (state.privateProfile ? '1' : '0') + '\n';
+                    profileRows.add(new ShortcutRow(state.serial, pkg,
+                            shortcut.getRank(), label, id, line));
+                }
+                if (!byId.isEmpty()) profileShortcuts.put(key, byId);
+            }
+            if (profileAborted
+                    || (state.privateProfile
+                        && isLockedProfile(activity, launcherApps, state.user))) {
+                purgeProfileCaches(state.user);
+                continue;
+            }
+            rows.addAll(profileRows);
+            newShortcuts.putAll(profileShortcuts);
+            newTargets.putAll(profileTargets);
+        }
+        synchronized (TARGETS) {
+            TARGETS.putAll(newTargets);
+        }
+        synchronized (SHORTCUTS) {
+            SHORTCUTS.clear();
+            SHORTCUTS.putAll(newShortcuts);
+        }
+        Collections.sort(rows, new Comparator<ShortcutRow>() {
+            @Override public int compare(ShortcutRow a, ShortcutRow b) {
+                int bySerial = Long.compare(a.serial, b.serial);
+                if (bySerial != 0) return bySerial;
+                int byPkg = a.pkg.compareTo(b.pkg);
+                if (byPkg != 0) return byPkg;
+                int byRank = Integer.compare(a.rank, b.rank);
+                if (byRank != 0) return byRank;
+                int byLabel = String.CASE_INSENSITIVE_ORDER.compare(a.label, b.label);
+                return byLabel != 0 ? byLabel : a.id.compareTo(b.id);
+            }
+        });
+        StringBuilder sb = new StringBuilder();
+        for (ShortcutRow row : rows) sb.append(row.line);
+        if (truncated) queueEvent("shortcuts_sweep_truncated");
+        return sb.toString();
+    }
+
     public static String launchShortcut(Activity activity, String key, String shortcutId) {
+        Target target = targetFor(key);
+        if (target == null) {
+            // No enumerated target: a stray cached ShortcutInfo
+            // alone must never launch (its profile state cannot
+            // be verified here).
+            dropShortcuts(key);
+            return "error: unknown target " + sanitize(key);
+        }
+        if (targetLockedNow(activity, target)) {
+            return "error: profile locked";
+        }
         ShortcutInfo info = null;
         synchronized (SHORTCUTS) {
             Map<String, ShortcutInfo> byId = SHORTCUTS.get(key);
             if (byId != null) info = byId.get(shortcutId);
         }
-        if (info == null) {
-            // Not queried yet (or stale); query once, then look again.
-            shortcuts(activity, key);
-            synchronized (SHORTCUTS) {
-                Map<String, ShortcutInfo> byId = SHORTCUTS.get(key);
-                if (byId != null) info = byId.get(shortcutId);
+        if (info == null && target != null) {
+            // Not queried yet (or stale); query once, then look
+            // again. This is a user-initiated launch of a known id
+            // (e.g. a pinned placement), not discovery, so a
+            // paused work profile is queried here even though
+            // enumeration excludes it; a locked Private Space was
+            // refused above and is never queried.
+            LauncherApps launcherApps = launcherApps(activity);
+            if (launcherApps != null && hasShortcutHostPermission(launcherApps)) {
+                try {
+                    storeShortcuts(key, queryShortcuts(launcherApps,
+                            target.component.getPackageName(), target.user));
+                } catch (Exception e) {
+                    dropShortcuts(key);
+                }
+                synchronized (SHORTCUTS) {
+                    Map<String, ShortcutInfo> byId = SHORTCUTS.get(key);
+                    if (byId != null) info = byId.get(shortcutId);
+                }
             }
         }
         if (info == null) return "error: unknown shortcut " + sanitize(shortcutId);
+        try {
+            if (!info.isEnabled()) {
+                synchronized (SHORTCUTS) {
+                    Map<String, ShortcutInfo> byId = SHORTCUTS.get(key);
+                    if (byId != null) byId.remove(shortcutId);
+                }
+                return "error: shortcut disabled";
+            }
+        } catch (Exception e) {
+            return errorString(e);
+        }
         LauncherApps launcherApps = launcherApps(activity);
         if (launcherApps == null) return "error: LauncherApps unavailable";
         try {
@@ -771,24 +1502,36 @@ public final class LauncherBridge {
 
     /**
      * Every LauncherApps profile (personal, work, private space as
-     * exposed), including profiles with no launchable apps, so the
-     * pause/resume UI does not depend on listApps rows. Format in
-     * class doc. Pause/resume itself is WidgetBridge.setProfileQuiet.
+     * exposed), including profiles with no launchable apps and a
+     * locked Private Space (row only, for the unlock entrypoint;
+     * none of its apps are enumerated), so the pause/resume UI
+     * does not depend on listApps rows. Format in class doc.
+     * Pause/resume itself is WidgetBridge.setProfileQuiet.
+     * Primary first, then by serial, deduped by profile id.
      */
     public static String listProfiles(Activity activity) {
+        ensureCallbacks(activity);
         LauncherApps launcherApps = launcherApps(activity);
         if (launcherApps == null) return "";
-        UserManager um = (UserManager) activity.getSystemService(Context.USER_SERVICE);
+        List<ProfileState> states = profileStates(activity, launcherApps);
+        Collections.sort(states, new Comparator<ProfileState>() {
+            @Override public int compare(ProfileState a, ProfileState b) {
+                if (a.primary != b.primary) return a.primary ? -1 : 1;
+                int bySerial = Long.compare(a.serial, b.serial);
+                return bySerial != 0 ? bySerial
+                        : Integer.compare(a.profileId, b.profileId);
+            }
+        });
         StringBuilder sb = new StringBuilder();
-        for (UserHandle profile : launcherApps.getProfiles()) {
-            sb.append(profileId(profile)).append('\t')
-              .append(serialFor(um, profile)).append('\t')
-              .append(isManagedProfile(activity, launcherApps, profile) ? '1' : '0')
-              .append('\t')
-              .append(isQuiet(um, profile) ? '1' : '0').append('\t')
-              .append(profile.equals(Process.myUserHandle()) ? '1' : '0')
-              .append('\t')
-              .append(isPrivateProfile(launcherApps, profile) ? '1' : '0')
+        for (ProfileState state : states) {
+            sb.append(state.profileId).append('\t')
+              .append(state.serial).append('\t')
+              .append(state.managed ? '1' : '0').append('\t')
+              .append(state.quiet ? '1' : '0').append('\t')
+              .append(state.primary ? '1' : '0').append('\t')
+              .append(state.privateProfile ? '1' : '0').append('\t')
+              .append(state.locked ? '1' : '0').append('\t')
+              .append(state.entrypointHidden ? '1' : '0')
               .append('\n');
         }
         return sb.toString();
