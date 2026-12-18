@@ -6,18 +6,46 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
-## [Unreleased]
+## [0.6.0] — 2026-12-18 (versionCode 600)
 
-- Docs/tests only (inc2 quality track): DEVICE-TEST rewritten as a
-  gestures/widgets/wallpaper diagnostic with exact steps, expected
-  toasts and a reply template; status docs corrected to 0.5.0
-  reality; expanded host perf harness
-  (`scripts/perf/host-core.sh`, host numbers only); new core
-  hardening/property tests. No app behaviour change. One bug found
-  by the new tests and **not yet fixed**: pruning a folder whose
-  items are all pruned leaves the dissolved survivor placed
-  (ignored regression test in
-  `crates/rustyhome-core/tests/inc2_quality.rs`).
+Owner device report on 0.5.0: "Gausters, widgets and wallpaper
+are not working still." Root cause found for gestures (and the
+long-press entry points to widgets/wallpaper): GPUI's touch
+recognizer never streams mouse down/move/up for a finger — a tap
+synthesizes down+up at release, a pan arrives as ScrollEvents, a
+hold as a claimable LongPressEvent — while the shell's swipe,
+page-turn, long-press and drag logic waited for mouse streaming,
+so on device only taps and list scrolling worked. Not yet
+device-verified; diagnostics below exist so the next report is
+precise. No permission change (exactly three, no `INTERNET`).
+
+### Fixed
+
+- Touch gestures: pans via root scroll accumulator (swipe up/down
+  64px, page turn 48px finger-tracked, Apps pull-down-to-close),
+  long-press via claimed LongPressEvent per cell (menu, drag,
+  drop; empty-space home options), momentum ignored.
+- Wallpaper: offset synced on every Home render and force-resynced
+  periodically; home scrim 15% -> 10%; theme
+  `windowIsTranslucent`; wallpaper flags/format re-asserted on
+  resume (surface recreation could reset holder to opaque).
+- Widgets: overlay spec force-resynced periodically (stale spec
+  after recreation/picker return); placeholder under a missing
+  native host view is now a tap target opening the widget menu.
+- Pruning a folder whose items are all pruned no longer leaves
+  the dissolved survivor placed.
+
+### Added
+
+- Settings -> "Touch, wallpaper & widget diagnostics" (local
+  display only, never logged/persisted/exported): version, last
+  24 touch/gesture events with fired/no-fire reasons, wallpaper
+  and widget overlay state incl. exact overlay spec last sent.
+- Drag-alternative layout APIs in core (folder create/reorder/
+  extract, move/swap/nudge to cell, page moves) with property
+  tests; folder menu gains Move earlier/later in folder.
+- DEVICE-TEST rewritten as a gestures/widgets/wallpaper
+  diagnostic; host perf harness expanded (host numbers only).
 
 ## [0.5.0] — 2026-12-18 (versionCode 500)
 
