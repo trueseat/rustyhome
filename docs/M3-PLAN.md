@@ -26,6 +26,21 @@ backup ZIP/undo/rebind — and covered by host tests. None of it is
 device-verified yet: the device-test checklist, TalkBack pass and
 perf measurements below remain the gate for calling any of it done.
 
+Status update (2026-12-18): signed **0.3.0 / versionCode 300**
+shipped 2026-12-17 (main `d0ad61d`), then signed **0.4.0 /
+versionCode 400** shipped the same day (main `dfb6f01`, tag
+`v0.4.0`) as the owner-feedback release — multiple home screens,
+HOME always returns home, Apps/Search as one surface, Settings as
+an app, transparent wallpaper surface, standard gestures
+([CHANGELOG.md](CHANGELOG.md)). The `EXPAND_STATUS_BAR` sign-off
+this plan was waiting on **was given** with that feedback (owner
+request for standard gestures, 2026-12-17): swipe-down now expands
+the notification shade and the declared permission set is exactly
+three (see [PRIVACY.md](PRIVACY.md)). Shipping is not verification:
+none of 0.3.0/0.4.0 is device-verified yet, the
+[DEVICE-TEST.md](DEVICE-TEST.md) checklist is unrun, and the M2/M3
+exit criteria below remain unsigned — the checklist reflects that.
+
 Hard constraints unchanged: GPUI only (D1); no telemetry, reporting,
 ads, internet, or log scraping; no `INTERNET` or
 `QUERY_ALL_PACKAGES`, ever; no AccessibilityService, overlay windows,
@@ -46,9 +61,10 @@ configurable double-tap / swipe up / swipe down / pinch mapped to a
 small action set, M1 defaults preserved, no gesture fights page
 swipe, drawer scroll, widget touch, or drag.
 
-- `EXPAND_STATUS_BAR` (swipe-down notifications) still needs explicit
-  owner sign-off; default remains **no new permission**. If sign-off
-  is not given, the action is absent, not stubbed.
+- `EXPAND_STATUS_BAR` (swipe-down notifications): owner sign-off
+  given 2026-12-17 via the standard-gestures request; shipped in
+  0.4.0 as the third declared permission (normal level, no data
+  access). Before 0.4.0 the action was absent, as planned.
 - No double-tap-to-lock via AccessibilityService or device admin.
 - Predictive-back / `GestureNavContract` work only behind a toggle,
   default off, device-tested.
@@ -90,11 +106,12 @@ beyond the report.
   progress, M2 exit not signed off).
 - README install/verify instructions; privacy page corrected to the
   shipped permission set; backup format documented as implemented.
-- Release-notes template + changelog with a 0.3.0 draft
+- Release-notes template + changelog
   ([RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md),
-  [CHANGELOG.md](CHANGELOG.md)). 0.3.0 is a draft target for this
-  increment, not a commitment; version literals change only in the
-  release change itself ([RELEASE.md](RELEASE.md)).
+  [CHANGELOG.md](CHANGELOG.md)). The 0.3.0 draft target shipped
+  2026-12-17, followed by 0.4.0 the same day; version literals
+  changed only in the release changes themselves
+  ([RELEASE.md](RELEASE.md)).
 - Perf/a11y docs updated with current status; no new numbers claimed
   without a device run (PERFORMANCE.md validity rules).
 
@@ -143,8 +160,8 @@ leaked widget IDs, idle home still schedules zero frames.
 
 - [~] A. WP7 gestures + custom actions — configurable gestures
       wired (shell-local `gestures.txt`, not in export yet);
-      `EXPAND_STATUS_BAR` absent without owner sign-off; device
-      verification pending
+      `EXPAND_STATUS_BAR` sign-off given 2026-12-17 and shipped in
+      0.4.0 (swipe-down shade); device verification pending
 - [~] B. WP8 search extras — wired: aliases (edit UI + storage +
       export), opt-in frequency (off by default, off deletes the
       file, clearable, never exported), unified shortcut/folder
@@ -155,8 +172,10 @@ leaked widget IDs, idle home still schedules zero frames.
       placeholders, missing-app report, Private Space exclusion
       with opt-in. Device verification pending
 - [~] D. Docs/release/perf hardening — this plan, README
-      install/verify, privacy + backup-format docs, 0.3.0 draft
-      changelog/template; perf/a11y status addenda
+      install/verify, privacy + backup-format docs, changelog/
+      template (0.3.0 and 0.4.0 since shipped); perf/a11y status
+      addenda; host search perf harness
+      (`scripts/perf/search-host.sh`, host numbers only)
 - [~] E. Drawer virtualization — wired (visible window + overscan);
       before/after device measurement pending
 - [~] F. Accessibility follow-through (G3–G16) — G1/G2 done in
@@ -174,14 +193,18 @@ leaked widget IDs, idle home still schedules zero frames.
       `listProfiles` (incl. paused profiles with no apps);
       Private Space locked/unlocked/hidden verified on device —
       still open
-- [ ] Device-test checklist (M2-PLAN.md) run and recorded
+- [ ] Device-test checklist run and recorded — now the 0.4.0
+      checklist in [DEVICE-TEST.md](DEVICE-TEST.md); still unrun,
+      so 0.3.0/0.4.0 stay "not device-verified"
 - [ ] Perf budgets measured on a reference device and recorded
       (PERFORMANCE.md §5 template); Macrobenchmark module wired or
-      explicitly deferred again with a reason
+      explicitly deferred again with a reason. Host search harness
+      exists (`scripts/perf/search-host.sh`) but host numbers are
+      not budget evidence
 - [ ] M2 exit criteria in PLAN.md signed off item by item
-- [ ] 0.3.0 release cut (version literals, tag, signed APK +
-      SHA256SUMS verified, F-Droid repo updated) — only on owner
-      instruction
+- [x] 0.3.0 release cut 2026-12-17 (main `d0ad61d`)
+- [x] 0.4.0 release cut 2026-12-17 (main `dfb6f01`, tag `v0.4.0`,
+      owner-feedback release incl. `EXPAND_STATUS_BAR` sign-off)
 
 ## Owner decisions still open
 
@@ -189,7 +212,10 @@ Carried from PLAN.md / M2-PLAN.md / PERFORMANCE.md; this increment
 does not decide them by default:
 
 1. Licence choice and repo public/private timing (PLAN open Q5).
-2. `EXPAND_STATUS_BAR` sign-off for swipe-down notifications (WP7).
+2. ~~`EXPAND_STATUS_BAR` sign-off~~ — resolved 2026-12-17: owner
+   requested standard gestures after the first device test; shipped
+   in 0.4.0. Recorded here so the permission is never mistaken for
+   an unapproved addition.
 3. Device-to-device backup transfer on or off (PLAN D5 / open Q6;
    default excluded, `allowBackup="false"`).
 4. Perf budgets B7/B8 ratification; reference device identity (R1);
