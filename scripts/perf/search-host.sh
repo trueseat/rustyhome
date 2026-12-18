@@ -7,6 +7,9 @@
 # index build, fresh queries (1-char, prefix, multi-token, no-match,
 # unified extras), and an incremental typing session.
 #
+# For the wider layout/search/icon-cache harness see host-core.sh
+# in this directory (a superset of this script).
+#
 # These are HOST numbers for spotting algorithmic regressions only.
 # They are not device numbers, say nothing about frame fit, and are
 # not evidence for the PERFORMANCE.md B7 budget — that still needs a

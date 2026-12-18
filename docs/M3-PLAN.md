@@ -41,6 +41,20 @@ none of 0.3.0/0.4.0 is device-verified yet, the
 [DEVICE-TEST.md](DEVICE-TEST.md) checklist is unrun, and the M2/M3
 exit criteria below remain unsigned — the checklist reflects that.
 
+Status update (2026-12-18, later): signed **0.5.0 / versionCode
+500** shipped (main `e215c4a`): gestures travel in backup, the
+widget-rebind queue persists across restarts, unified search uses
+a platform shortcut sweep, locked Private Space hardening in the
+shell, modal-only-topmost overlays, Settings → Accessibility →
+Reduce motion. **The owner then reported gestures, widgets and
+wallpaper still do not work on his device** — so those three are
+broken-on-owner-device, not merely unverified, and
+[DEVICE-TEST.md](DEVICE-TEST.md) is now a diagnostic for exactly
+them (exact steps, expected toasts, diagnostics line, device/
+Android/OEM questions) plus brief 0.5.0 items and 0.6.0
+placeholders (a11y targets, clear-query, confirmations, folder
+reorder). No M2/M3 exit criterion is signed off by shipping 0.5.0.
+
 Hard constraints unchanged: GPUI only (D1); no telemetry, reporting,
 ads, internet, or log scraping; no `INTERNET` or
 `QUERY_ALL_PACKAGES`, ever; no AccessibilityService, overlay windows,
@@ -96,9 +110,13 @@ an explicit opt-in switch and warning; work/clone profiles travel.
 Hostile input (oversize, future version, malformed JSON, zip-slip,
 unknown ZIP entries, forbidden history keys) is refused with the
 current layout untouched. Details: [BACKUP-FORMAT.md](BACKUP-FORMAT.md).
-Known limits: the rebind queue is in-memory (restart drops it; the
-undo snapshot persists), and there is no per-missing-app choice UI
-beyond the report.
+Known limits at 0.3.0/0.4.0: the rebind queue was in-memory
+(restart dropped it). Since 0.5.0 the queue persists in
+`widget-rebind.json` (saved before the first prompt and on every
+mutation, corrupt file discarded whole) and gesture settings
+travel in the envelope; there is still no per-missing-app choice
+UI beyond the report. None of this is device-verified, and
+widgets are reported broken on the owner's device (see above).
 
 ### D. Docs / release / perf hardening (this track)
 
@@ -159,14 +177,15 @@ leaked widget IDs, idle home still schedules zero frames.
 ## Status checklist
 
 - [~] A. WP7 gestures + custom actions — configurable gestures
-      wired (shell-local `gestures.txt`, not in export yet);
+      wired (`gestures.txt`, and in backup export since 0.5.0);
+      **reported not working on the owner's device 2026-12-18**;
       `EXPAND_STATUS_BAR` sign-off given 2026-12-17 and shipped in
       0.4.0 (swipe-down shade); device verification pending
 - [~] B. WP8 search extras — wired: aliases (edit UI + storage +
       export), opt-in frequency (off by default, off deletes the
       file, clearable, never exported), unified shortcut/folder
-      hits (pinned shortcuts + shortcuts fetched via app menus;
-      no per-app enumeration sweep). Device verification pending
+      hits (pinned shortcuts; since 0.5.0 a platform sweep of every
+      app's shortcuts). Device verification pending
 - [~] C. WP9 backup/export/import completion — wired: ZIP + JSON,
       envelope v3, undo snapshot + UI, rebind queue/prompts/
       placeholders, missing-app report, Private Space exclusion
@@ -193,9 +212,10 @@ leaked widget IDs, idle home still schedules zero frames.
       `listProfiles` (incl. paused profiles with no apps);
       Private Space locked/unlocked/hidden verified on device —
       still open
-- [ ] Device-test checklist run and recorded — now the 0.4.0
-      checklist in [DEVICE-TEST.md](DEVICE-TEST.md); still unrun,
-      so 0.3.0/0.4.0 stay "not device-verified"
+- [ ] Device-test checklist run and recorded — now the
+      gestures/widgets/wallpaper diagnostic in
+      [DEVICE-TEST.md](DEVICE-TEST.md); owner reports those three
+      broken on his device after 0.4.0/0.5.0, rest unverified
 - [ ] Perf budgets measured on a reference device and recorded
       (PERFORMANCE.md §5 template); Macrobenchmark module wired or
       explicitly deferred again with a reason. Host search harness
@@ -205,6 +225,10 @@ leaked widget IDs, idle home still schedules zero frames.
 - [x] 0.3.0 release cut 2026-12-17 (main `d0ad61d`)
 - [x] 0.4.0 release cut 2026-12-17 (main `dfb6f01`, tag `v0.4.0`,
       owner-feedback release incl. `EXPAND_STATUS_BAR` sign-off)
+- [x] 0.5.0 release cut 2026-12-18 (main `e215c4a`, versionCode
+      500; gestures-in-backup, persisted rebind, shortcut sweep,
+      locked-profile, modal/reduce-motion) — gestures/widgets/
+      wallpaper then reported still broken on the owner's device
 
 ## Owner decisions still open
 
