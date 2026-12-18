@@ -49,6 +49,7 @@ pub mod icon_pack;
 pub mod model;
 pub mod persist;
 pub mod search;
+pub mod widget_visibility;
 
 pub use agent::{
     apply_agent_request, card_from_json, card_to_json, describe_json, error_response,
@@ -82,4 +83,8 @@ pub use persist::{
 pub use search::{
     clean_alias, normalize, AliasError, AliasStore, FolderSearchEntry, FrequencyStore, SearchHit,
     SearchIndex, SearchSession, SearchTarget, ShortcutSearchEntry, UnifiedSearchHit,
+};
+
+pub use widget_visibility::{
+    assess_probe, should_resync, NativeWidgetProbe, WidgetStage, WidgetVisibilityTracker,
 };

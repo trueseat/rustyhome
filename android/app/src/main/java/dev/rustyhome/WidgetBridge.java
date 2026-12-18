@@ -14,7 +14,11 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.DrawableContainer;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
@@ -31,7 +35,11 @@ import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.ProgressBar;
+import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -92,6 +100,15 @@ import java.util.zip.ZipOutputStream;
  *       id+stage+message until views arrive — the shell should show
  *       an error placeholder, and create_failed does NOT remove the
  *       placement: creation is retried),
+ *       "widget_views &lt;id&gt; ..." (ONLY when the native view is
+ *       verified visible with content: in the overlay layer,
+ *       attached, VISIBLE, alpha &gt; 0, measured &gt; 0, childCount
+ *       &gt; 0 and at least one visible content descendant),
+ *       "widget_unloaded &lt;id&gt; &lt;stage&gt;" (the reverse: views
+ *       became empty/no-content/detached/invisible/unmeasured, the
+ *       view was removed/recreated, or refresh/repair/error
+ *       invalidated it — the shell must restore the placeholder;
+ *       loaded state is never a one-way latch),
  *       "widget_longpress &lt;id&gt;", "pin_widget", "pin_shortcut",
  *       "export_done", "export_failed", "import_ready",
  *       "import_failed", "import_zip_ready",
@@ -212,6 +229,13 @@ public final class WidgetBridge {
         String expectedProvider = "";
         String measured = "";
         int windowVisibility = -1;
+        // Verified-visible state (fix09 never-disappear rule).
+        boolean verifiedVisible;
+        boolean desiredVisible;
+        int visibleContentCount;
+        /** Last stage reported to the shell; transitions only. */
+        String lastReportedStage = "";
+        boolean exhaustedReported;
     }
 
     private static final Map<Integer, WidgetState> STATES = new HashMap<>();
@@ -414,6 +438,21 @@ public final class WidgetBridge {
                     });
         }
 
+        /**
+         * While the native view is not verified visible with
+         * content, it must not swallow touches invisibly: the
+         * placeholder under it says tap/long-press for options,
+         * so intercept the gesture and open the widget menu
+         * instead of delivering a click to a blank/transparent
+         * provider layout. Verified widgets get their touches
+         * (long-press still reserved for the launcher menu).
+         */
+        private boolean unverifiedTouchTarget() {
+            int id = getAppWidgetId();
+            return id >= 0 && desiredVisibleFor(id)
+                    && !isVerifiedVisible(id) && id != editorId;
+        }
+
         @Override
         public boolean onInterceptTouchEvent(MotionEvent ev) {
             if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
@@ -422,51 +461,392 @@ public final class WidgetBridge {
             detector.onTouchEvent(ev);
             // Once the long-press fired, take over the gesture so the
             // widget does not also receive the release as a click.
-            return longPressFired;
+            return longPressFired || unverifiedTouchTarget();
         }
 
         @Override
         public boolean onTouchEvent(MotionEvent ev) {
             detector.onTouchEvent(ev);
+            if (unverifiedTouchTarget()) {
+                if (ev.getActionMasked() == MotionEvent.ACTION_UP
+                        && !longPressFired) {
+                    queueLongPress(getAppWidgetId());
+                }
+                return true;
+            }
             return longPressFired || super.onTouchEvent(ev);
+        }
+
+        private boolean isCurrentView() {
+            int id = getAppWidgetId();
+            return id >= 0 && VIEWS.get(id) == this;
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            if (isCurrentView()) {
+                final int id = getAppWidgetId();
+                post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isCurrentView()) {
+                            verifyWidget(id, "attached", true);
+                        }
+                    }
+                });
+            }
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            super.onDetachedFromWindow();
+            // Removal from the overlay/window unloads immediately
+            // (placeholder back), except our own re-parenting,
+            // which re-verifies right after re-adding. A replaced
+            // old view (recreate) is no longer current and its
+            // replacement already reported the unload.
+            if (!reparenting && isCurrentView()
+                    && desiredVisibleFor(getAppWidgetId())) {
+                reportUnloaded(getAppWidgetId(), "view_detached",
+                        "detached from window");
+            }
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int left, int top,
+                                int right, int bottom) {
+            super.onLayout(changed, left, top, right, bottom);
+            if (isCurrentView()) {
+                verifyWidget(getAppWidgetId(), "layout", true);
+            }
+        }
+
+        @Override
+        protected void onVisibilityChanged(View changedView, int visibility) {
+            super.onVisibilityChanged(changedView, visibility);
+            if (isCurrentView()) {
+                final int id = getAppWidgetId();
+                post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isCurrentView()) {
+                            verifyWidget(id, "visibility changed", true);
+                        }
+                    }
+                });
+            }
+        }
+
+        @Override
+        public void onWindowVisibilityChanged(int visibility) {
+            super.onWindowVisibilityChanged(visibility);
+            if (isCurrentView()) {
+                final int id = getAppWidgetId();
+                post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isCurrentView()) {
+                            verifyWidget(id, "window visibility", true);
+                        }
+                    }
+                });
+            }
         }
 
         @Override
         public void updateAppWidget(RemoteViews views) {
+            int id = getAppWidgetId();
             try {
                 super.updateAppWidget(views);
             } catch (Exception e) {
                 // A throwing RemoteViews apply must not crash the
-                // host callback; record it for diagnostics.
+                // host callback; record it, unload (placeholder
+                // back — an error must never keep a widget
+                // "loaded"), and let recovery retry.
                 recordError("sync", e);
-                notifyWidgetError(getAppWidgetId(), "views_apply_failed",
-                        errorString(e));
+                if (id >= 0) {
+                    reportUnloaded(id, "views_apply_failed",
+                            "updateAppWidget threw");
+                    notifyWidgetError(id, "views_apply_failed",
+                            errorString(e));
+                    scheduleRecoveryCheck(id, RECOVERY_GRACE_MS);
+                }
                 return;
             }
-            int id = getAppWidgetId();
             if (id < 0) return;
-            if (views != null && getChildCount() > 0) {
-                // Shell marks the widget loaded (placeholder off).
-                LauncherBridge.queueEvent("widget_views " + id);
-            }
             WidgetState st = stateFor(id);
+            boolean delivered = views != null && getChildCount() > 0;
             synchronized (WidgetBridge.class) {
                 // A null RemoteViews (setAppWidget placeholder
-                // call) is not delivery: only real views count,
-                // else recovery stops and the widget stays blank
-                // forever while diagnostics claim views_attached.
-                if (views != null && getChildCount() > 0) {
-                    st.receivedViews = true;
-                    st.viewsMs = nowMs();
-                    st.stage = "views_attached";
-                    st.errorNotified = "";
-                }
+                // call) is not delivery. Delivery alone is not
+                // visibility either: receivedViews only records
+                // that a root arrived; verifiedVisible (set by
+                // verifyWidget) is what hides the placeholder.
+                st.receivedViews = delivered;
+                if (delivered) st.viewsMs = nowMs();
                 st.childCount = getChildCount();
                 st.visibility = getVisibility();
+                if (!delivered) st.verifiedVisible = false;
             }
             snapshotView(id, this);
-            recordDiag("sync", (views != null && getChildCount() > 0 ? "views_attached" : "views_empty")
+            recordDiag("sync", (delivered ? "views_received" : "views_empty")
                     + " id=" + id + " children=" + getChildCount());
+            if (!delivered) {
+                // Empty/null update after a good one: the widget
+                // just blanked — placeholder back immediately,
+                // recovery replays/nudges/recreates.
+                reportUnloaded(id, "views_empty", "empty update");
+                scheduleRecoveryCheck(id, RECOVERY_GRACE_MS);
+                return;
+            }
+            // New children may not be measured yet: probe now
+            // (verifies immediately if already laid out), again
+            // after the layout pass, and let recovery confirm.
+            verifyWidget(id, "views received", false);
+            final int viewId = id;
+            post(new Runnable() {
+                @Override
+                public void run() {
+                    if (isCurrentView()) {
+                        verifyWidget(viewId, "views laid out", true);
+                    }
+                }
+            });
+            scheduleRecoveryCheck(id, RECOVERY_GRACE_MS);
+        }
+    }
+
+
+    // ---- verified-visible probe (fix09 never-disappear rule) -------------
+    // Mirrors rustyhome-core widget_visibility::assess_probe. The
+    // 0.8.0 bug: widget_views fired on any childCount > 0, before
+    // attach/layout and without checking the child showed anything,
+    // and loaded/received state then latched forever — a blank,
+    // transparent, empty or detached native view hid the shell
+    // placeholder and disabled recovery, so the widget disappeared.
+    // Now widget_views fires only for a verified-visible view, and
+    // every fall out of that state fires widget_unloaded so the
+    // placeholder (and its menu) comes back.
+
+    /** True while attach/sync/recreate re-parents views on purpose. */
+    private static boolean reparenting;
+
+    private static boolean drawableShowsContent(Drawable d) {
+        if (d == null) return false;
+        if (d instanceof ColorDrawable) {
+            return ((ColorDrawable) d).getAlpha() > 0;
+        }
+        if (d instanceof GradientDrawable) {
+            try {
+                android.content.res.ColorStateList color =
+                        ((GradientDrawable) d).getColor();
+                if (color != null) return Color.alpha(color.getDefaultColor()) > 0;
+            } catch (Exception ignored) {
+                // Fall through to the generic alpha check.
+            }
+            return d.getAlpha() != 0;
+        }
+        if (d instanceof LayerDrawable) {
+            LayerDrawable layers = (LayerDrawable) d;
+            for (int i = 0; i < layers.getNumberOfLayers(); i++) {
+                if (drawableShowsContent(layers.getDrawable(i))) return true;
+            }
+            return false;
+        }
+        if (d instanceof DrawableContainer) {
+            return drawableShowsContent(((DrawableContainer) d).getCurrent());
+        }
+        // Unknown drawable: alpha -1 means "not supported", which
+        // for an inflated RemoteViews background/image is content.
+        return d.getAlpha() != 0;
+    }
+
+    private static boolean viewShowsContent(View v) {
+        if (v instanceof TextView) {
+            CharSequence text = ((TextView) v).getText();
+            if (text != null && text.toString().trim().length() > 0) return true;
+        }
+        if (v instanceof ImageView
+                && drawableShowsContent(((ImageView) v).getDrawable())) {
+            return true;
+        }
+        if (v instanceof ProgressBar) return true;
+        // AnalogClock draws itself: no text/image/background to see.
+        if ("android.widget.AnalogClock".equals(v.getClass().getName())) {
+            return true;
+        }
+        if (drawableShowsContent(v.getBackground())) return true;
+        if (Build.VERSION.SDK_INT >= 23
+                && drawableShowsContent(v.getForeground())) return true;
+        return false;
+    }
+
+    /**
+     * Count descendants that visibly show something. The host view
+     * itself is not counted (its background is ours to set); every
+     * counted descendant is VISIBLE, alpha-positive and measured
+     * above zero, as is every ancestor up to the host.
+     */
+    private static int countVisibleContent(View v, boolean isHost) {
+        if (!isHost && (v.getVisibility() != View.VISIBLE
+                || v.getAlpha() <= 0.01f
+                || v.getMeasuredWidth() <= 0
+                || v.getMeasuredHeight() <= 0)) {
+            return 0;
+        }
+        int count = !isHost && viewShowsContent(v) ? 1 : 0;
+        if (v instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) v;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                count += countVisibleContent(group.getChildAt(i), false);
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Probe one host view; returns the stage token. Only
+     * "views_verified_visible" may hide the placeholder, and
+     * "hidden_by_shell" (sync spec wants it off screen) is not a
+     * failure. UI thread.
+     */
+    private static String probeStage(int id, AppWidgetHostView view,
+                                     boolean desiredVisible) {
+        WidgetState st = stateFor(id);
+        int content = view != null ? countVisibleContent(view, true) : 0;
+        synchronized (WidgetBridge.class) {
+            st.desiredVisible = desiredVisible;
+            st.visibleContentCount = content;
+            if (view != null) {
+                st.childCount = view.getChildCount();
+                st.visibility = view.getVisibility();
+                st.measured = view.getMeasuredWidth() + "x"
+                        + view.getMeasuredHeight();
+                st.attached = view.isAttachedToWindow();
+                st.parentIsLayer = view.getParent() == layer;
+                st.windowVisibility = view.getWindowVisibility();
+            }
+        }
+        if (!desiredVisible) return "hidden_by_shell";
+        if (view == null || view.getChildCount() <= 0) return "views_empty";
+        if (view.getParent() != layer) return "view_not_in_layer";
+        if (!view.isAttachedToWindow()) return "view_detached";
+        if (view.getVisibility() != View.VISIBLE
+                || view.getWindowVisibility() != View.VISIBLE) {
+            return "view_invisible";
+        }
+        if (view.getAlpha() <= 0.01f) return "view_transparent";
+        if (view.getMeasuredWidth() <= 0 || view.getMeasuredHeight() <= 0) {
+            return "view_unmeasured";
+        }
+        if (content <= 0) return "views_no_content";
+        return "views_verified_visible";
+    }
+
+    private static boolean desiredVisibleFor(int id) {
+        float[] rect = RECTS.get(id);
+        return rect != null && rect[4] != 0f;
+    }
+
+    /**
+     * Report an unload transition to the shell (placeholder back).
+     * De-duplicated per stage; a verified report re-arms it.
+     */
+    private static void reportUnloaded(int id, String stage, String reason) {
+        WidgetState st = stateFor(id);
+        synchronized (WidgetBridge.class) {
+            st.verifiedVisible = false;
+            st.stage = stage;
+            if (stage.equals(st.lastReportedStage)) return;
+            st.lastReportedStage = stage;
+        }
+        recordDiag("sync", "widget_unloaded id=" + id + " stage=" + stage
+                + " (" + reason + ")");
+        LauncherBridge.queueEvent("widget_unloaded " + id + " " + stage);
+    }
+
+    /**
+     * Probe and report transitions. Verified reports immediately.
+     * Failure reports immediately when {@code confirmFailure} (the
+     * caller already waited a layout pass / recovery grace) or the
+     * stage is definitive (empty, detached, not in layer,
+     * invisible, transparent); a possibly-transient failure
+     * (no-content/unmeasured right after an update, before the new
+     * children measure) is re-probed shortly and only then
+     * reported, so a healthy update does not flicker the
+     * placeholder. Returns the stage. UI thread.
+     */
+    private static String verifyWidget(final int id, String reason,
+                                       boolean confirmFailure) {
+        AppWidgetHostView view = VIEWS.get(id);
+        boolean desired = desiredVisibleFor(id);
+        String stage = probeStage(id, view, desired);
+        WidgetState st = stateFor(id);
+        if ("views_verified_visible".equals(stage)) {
+            boolean report;
+            synchronized (WidgetBridge.class) {
+                st.verifiedVisible = true;
+                st.exhaustedReported = false;
+                st.recreated = 0;
+                st.receivedViews = true;
+                st.stage = stage;
+                st.errorNotified = "";
+                report = !stage.equals(st.lastReportedStage);
+                st.lastReportedStage = stage;
+            }
+            if (report) {
+                recordDiag("sync", "widget_views id=" + id + " verified"
+                        + " children=" + view.getChildCount()
+                        + " content=" + st.visibleContentCount
+                        + " measured=" + st.measured + " (" + reason + ")");
+                LauncherBridge.queueEvent("widget_views " + id
+                        + " children=" + view.getChildCount()
+                        + " content=" + st.visibleContentCount
+                        + " measured=" + st.measured);
+            }
+            return stage;
+        }
+        synchronized (WidgetBridge.class) {
+            st.verifiedVisible = false;
+            if (!"hidden_by_shell".equals(stage)) st.stage = stage;
+        }
+        if ("hidden_by_shell".equals(stage)) {
+            // Intentional hiding is not a failure and does not
+            // unload: the widget is re-probed when shown again,
+            // and that probe reports any failure then. Re-arm the
+            // transition dedup so showing re-reports either way.
+            synchronized (WidgetBridge.class) {
+                if ("views_verified_visible".equals(st.lastReportedStage)) {
+                    st.lastReportedStage = stage;
+                }
+            }
+            return stage;
+        }
+        boolean definitive = "views_empty".equals(stage)
+                || "view_not_in_layer".equals(stage)
+                || "view_detached".equals(stage)
+                || "view_invisible".equals(stage)
+                || "view_transparent".equals(stage);
+        if (confirmFailure || definitive) {
+            reportUnloaded(id, stage, reason);
+        } else {
+            UI_HANDLER.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (VIEWS.containsKey(id)) {
+                        verifyWidget(id, "confirm after " + reason, true);
+                    }
+                }
+            }, 150);
+        }
+        return stage;
+    }
+
+    private static boolean isVerifiedVisible(int id) {
+        synchronized (WidgetBridge.class) {
+            WidgetState st = STATES.get(id);
+            return st != null && st.verifiedVisible;
         }
     }
 
@@ -604,7 +984,29 @@ public final class WidgetBridge {
         lastActivity = new WeakReference<>(activity);
         if (layer != null && layerActivity != null
                 && layerActivity.get() == activity && layer.getParent() != null) {
+            // The layer survived, but a host view may have been
+            // removed from it (overlay removal): re-add any view
+            // whose parent is not the layer and re-verify, rather
+            // than trusting that sync will ever run again.
+            reparenting = true;
+            try {
+                for (AppWidgetHostView view : VIEWS.values()) {
+                    if (view.getParent() != layer) {
+                        if (view.getParent() instanceof ViewGroup) {
+                            ((ViewGroup) view.getParent()).removeView(view);
+                        }
+                        layer.addView(view);
+                        recordDiag("sync", "attach re-added view id="
+                                + view.getAppWidgetId());
+                    }
+                }
+            } finally {
+                reparenting = false;
+            }
             bringLayerToFront();
+            for (Integer id : new ArrayList<>(VIEWS.keySet())) {
+                verifyWidget(id, "attach", false);
+            }
             return;
         }
         FrameLayout newLayer = new FrameLayout(activity);
@@ -620,20 +1022,33 @@ public final class WidgetBridge {
         // layer has no background, so this casts no shadow itself.
         newLayer.setElevation(4f * density);
         // Re-parent surviving host views (activity recreation).
-        for (AppWidgetHostView view : VIEWS.values()) {
-            if (view.getParent() instanceof FrameLayout) {
-                ((FrameLayout) view.getParent()).removeView(view);
+        // Remove from ANY ViewGroup parent: addView on a view that
+        // still has a non-FrameLayout parent throws, which would
+        // abort attach before layer assignment and lose every
+        // widget. Alpha is restored; visibility follows the last
+        // sync rect (desiredVisible), not whatever a previous
+        // incarnation left behind.
+        reparenting = true;
+        try {
+            for (Map.Entry<Integer, AppWidgetHostView> e : VIEWS.entrySet()) {
+                AppWidgetHostView view = e.getValue();
+                if (view.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) view.getParent()).removeView(view);
+                }
+                view.setVisibility(desiredVisibleFor(e.getKey())
+                        ? View.VISIBLE : View.GONE);
+                view.setAlpha(1f);
+                newLayer.addView(view);
             }
-            view.setVisibility(view.getVisibility());
-            view.setAlpha(1f);
-            newLayer.addView(view);
-        }
-        // Editor frame stays above every host view.
-        if (editor != null) {
-            if (editor.getParent() instanceof FrameLayout) {
-                ((FrameLayout) editor.getParent()).removeView(editor);
+            // Editor frame stays above every host view.
+            if (editor != null) {
+                if (editor.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) editor.getParent()).removeView(editor);
+                }
+                newLayer.addView(editor);
             }
-            newLayer.addView(editor);
+        } finally {
+            reparenting = false;
         }
         layer = newLayer;
         layerActivity = new WeakReference<>(activity);
@@ -641,12 +1056,17 @@ public final class WidgetBridge {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
         bringLayerToFront();
-        // Re-parented views that never got RemoteViews: replay the
-        // service's stored views into them and re-check shortly.
+        // Re-parented views are unverified until probed in the new
+        // layer: replay stored views and re-check any that are
+        // wanted on screen but not verified visible with content
+        // (not merely "never received" — a blank received view is
+        // exactly the disappearance this guards against).
         boolean anyAwaiting = false;
-        synchronized (WidgetBridge.class) {
-            for (WidgetState st : STATES.values()) {
-                if (!st.receivedViews) anyAwaiting = true;
+        for (Integer id : new ArrayList<>(VIEWS.keySet())) {
+            String stage = verifyWidget(id, "attach new layer", false);
+            if (!"views_verified_visible".equals(stage)
+                    && !"hidden_by_shell".equals(stage)) {
+                anyAwaiting = true;
             }
         }
         if (anyAwaiting) {
@@ -670,11 +1090,11 @@ public final class WidgetBridge {
         ensureListening(activity);
         bringLayerToFront();
         boolean anyAwaiting = false;
-        synchronized (WidgetBridge.class) {
-            for (Map.Entry<Integer, WidgetState> e : STATES.entrySet()) {
-                if (!e.getValue().receivedViews && VIEWS.containsKey(e.getKey())) {
-                    anyAwaiting = true;
-                }
+        for (Integer id : new ArrayList<>(VIEWS.keySet())) {
+            String stage = verifyWidget(id, "resume", false);
+            if (!"views_verified_visible".equals(stage)
+                    && !"hidden_by_shell".equals(stage)) {
+                anyAwaiting = true;
             }
         }
         if (anyAwaiting) {
@@ -718,41 +1138,60 @@ public final class WidgetBridge {
      */
     private static void checkWidgetViews(int id) {
         AppWidgetHostView view = VIEWS.get(id);
-        if (view == null) return;
+        if (view == null) {
+            // Wanted on screen but no native view at all: unload
+            // (placeholder back) and ask sync to recreate it.
+            if (desiredVisibleFor(id)) {
+                reportUnloaded(id, "view_missing", "recovery check");
+                Activity a = lastActivity != null ? lastActivity.get() : null;
+                if (a != null) scheduleSyncRetry(a);
+            }
+            return;
+        }
         snapshotView(id, view);
+        // The only early-outs are verified-visible and intentional
+        // hiding. receivedViews/childCount alone never stop
+        // recovery again (that latch was the disappearance).
+        String stage = verifyWidget(id, "recovery check", true);
+        if ("views_verified_visible".equals(stage)
+                || "hidden_by_shell".equals(stage)) {
+            return;
+        }
         WidgetState st = stateFor(id);
         long now = nowMs();
         synchronized (WidgetBridge.class) {
-            st.childCount = view.getChildCount();
-            st.visibility = view.getVisibility();
-            if (st.receivedViews || view.getChildCount() > 0 && st.viewsMs > 0) {
-                st.stage = "views_attached";
-                return;
-            }
-            if (now - st.createdMs < RECOVERY_GRACE_MS) {
-                scheduleRecoveryCheck(id, RECOVERY_GRACE_MS - (now - st.createdMs));
+            // Grace from view creation (or last delivery, if the
+            // provider just sent a root that has not laid out).
+            long since = Math.max(st.createdMs, st.viewsMs);
+            if (since > 0 && now - since < RECOVERY_GRACE_MS
+                    && st.recreated == 0) {
+                scheduleRecoveryCheck(id, RECOVERY_GRACE_MS - (now - since));
                 return;
             }
             if (st.recreated >= RECOVERY_MAX_RECREATES) {
-                if (!"awaiting_views_exhausted".equals(st.stage)) {
+                if (!st.exhaustedReported) {
+                    st.exhaustedReported = true;
                     st.stage = "awaiting_views_exhausted";
-                    recordDiag("create", "awaiting_views_exhausted id=" + id);
+                    recordDiag("create", "awaiting_views_exhausted id=" + id
+                            + " last_stage=" + stage);
                     notifyWidgetError(id, "awaiting_views_exhausted",
-                            "no RemoteViews after " + st.recreated
-                                    + " recreates");
+                            "not visible (" + stage + ") after "
+                                    + st.recreated + " recreates");
                     // Non-terminal: one slow retry cycle a minute
                     // later (provider may wake up / be updated).
+                    // The placeholder stays up throughout.
                     UI_HANDLER.postDelayed(new Runnable() {
                         @Override
                         public void run() {
-                            WidgetState s = stateFor(id);
+                            WidgetState s2 = stateFor(id);
                             synchronized (WidgetBridge.class) {
-                                if (!s.receivedViews) {
-                                    s.recreated = 0;
-                                    s.createdMs = 0;
-                                    s.lastRecoveryMs = 0;
-                                    s.stage = "awaiting_views";
-                                    s.errorNotified = "";
+                                if (!s2.verifiedVisible) {
+                                    s2.recreated = 0;
+                                    s2.createdMs = 0;
+                                    s2.viewsMs = 0;
+                                    s2.lastRecoveryMs = 0;
+                                    s2.exhaustedReported = false;
+                                    s2.errorNotified = "";
                                 }
                             }
                             checkWidgetViews(id);
@@ -761,7 +1200,8 @@ public final class WidgetBridge {
                 }
                 return;
             }
-            if (now - st.lastRecoveryMs < RECOVERY_INTERVAL_MS && st.lastRecoveryMs != 0) {
+            if (now - st.lastRecoveryMs < RECOVERY_INTERVAL_MS
+                    && st.lastRecoveryMs != 0) {
                 scheduleRecoveryCheck(id,
                         RECOVERY_INTERVAL_MS - (now - st.lastRecoveryMs));
                 return;
@@ -778,6 +1218,11 @@ public final class WidgetBridge {
             scheduleRecoveryCheck(id, RECOVERY_INTERVAL_MS);
             return;
         }
+        // Before recreating, try the cheap fills once per interval:
+        // replay stored RemoteViews + nudge. Recreate is what
+        // follows if the next check still fails; to keep the old
+        // bounded cadence, recreate directly when a replay/nudge
+        // already happened for this blank spell (lastRecoveryMs).
         recreateView(activity, id);
         scheduleRecoveryCheck(id, RECOVERY_INTERVAL_MS);
     }
@@ -798,9 +1243,14 @@ public final class WidgetBridge {
         if (info == null) {
             synchronized (WidgetBridge.class) {
                 st.stage = "info_missing";
+                st.lastRecoveryMs = nowMs();
             }
+            reportUnloaded(id, "info_missing", "recreate");
             notifyWidgetError(id, "info_missing",
                     "getAppWidgetInfo null on recreate");
+            if (GONE_NOTIFIED.add(id)) {
+                LauncherBridge.queueEvent("widget_gone " + id);
+            }
             return;
         }
         AppWidgetHostView view;
@@ -810,6 +1260,7 @@ public final class WidgetBridge {
             synchronized (WidgetBridge.class) {
                 st.lastRecoveryMs = nowMs();
             }
+            reportUnloaded(id, "recreate_failed", "recreate");
             notifyWidgetError(id, "recreate_failed", errorString(e));
             return;
         }
@@ -827,15 +1278,30 @@ public final class WidgetBridge {
         positionView(view, rect[0], rect[1], rect[2], rect[3], density);
         view.setVisibility(rect[4] == 0f ? View.GONE : View.VISIBLE);
         view.setAlpha(1f);
-        layer.addView(view);
-        VIEWS.put(id, view);
-        layer.removeView(old);
+        // The replacement is unverified until probed: unload first
+        // so the placeholder covers the gap, whatever the old view
+        // had reported.
+        synchronized (WidgetBridge.class) {
+            st.lastReportedStage = "";
+        }
+        reportUnloaded(id, "awaiting_views", "view recreated");
+        reparenting = true;
+        try {
+            layer.addView(view);
+            VIEWS.put(id, view);
+            if (old.getParent() instanceof ViewGroup) {
+                ((ViewGroup) old.getParent()).removeView(old);
+            }
+        } finally {
+            reparenting = false;
+        }
         LAST_SIZES.remove(id);
         synchronized (WidgetBridge.class) {
             st.recreated++;
             st.createdMs = nowMs();
             st.lastRecoveryMs = nowMs();
-            st.receivedViews = false;
+            st.receivedViews = view.getChildCount() > 0;
+            st.verifiedVisible = false;
             st.viewsMs = 0;
             st.stage = "awaiting_views";
             st.childCount = view.getChildCount();
@@ -850,6 +1316,7 @@ public final class WidgetBridge {
         rewriteOptions(activity, id);
         scheduleReplay(activity, "recreate id=" + id);
         nudgeProvider(activity, id, info);
+        verifyWidget(id, "recreated", false);
     }
 
     /**
@@ -892,10 +1359,16 @@ public final class WidgetBridge {
                 synchronized (WidgetBridge.class) {
                     st.recreated = 0;
                     st.createdMs = 0;
+                    st.viewsMs = 0;
                     st.lastRecoveryMs = 0;
                     st.errorNotified = "";
-                    if (!st.receivedViews) st.stage = "awaiting_views";
+                    st.verifiedVisible = false;
+                    st.lastReportedStage = "";
+                    st.stage = "awaiting_views";
                 }
+                // Refresh invalidates verified state: placeholder
+                // back until the refreshed view verifies again.
+                reportUnloaded(id, "awaiting_views", "refresh requested");
                 recordDiag("sync", "refresh requested id=" + id);
                 rewriteOptions(activity, id);
                 scheduleReplay(activity, "refresh id=" + id);
@@ -934,8 +1407,11 @@ public final class WidgetBridge {
      * errors:
      * &lt;elapsedMs&gt; [stage] message   (ring, oldest first)
      * </pre>
-     * Stages: info_missing / view_created / awaiting_views /
-     * views_attached / awaiting_views_exhausted per widget;
+     * Stages: info_missing / awaiting_views /
+     * views_verified_visible / views_empty / views_no_content /
+     * view_not_in_layer / view_detached / view_invisible /
+     * view_transparent / view_unmeasured / view_missing /
+     * hidden_by_shell / awaiting_views_exhausted per widget;
      * picker/bind/consent/configure/ready/cancelled for the pending
      * bind flow.
      */
@@ -982,6 +1458,12 @@ public final class WidgetBridge {
                         .append(" last_spec_age_ms=")
                         .append(st.lastSpecMs > 0 ? now - st.lastSpecMs : -1)
                         .append(" received=").append(st.receivedViews ? 1 : 0)
+                        .append(" verified=").append(st.verifiedVisible ? 1 : 0)
+                        .append(" desired_visible=")
+                        .append(st.desiredVisible ? 1 : 0)
+                        .append(" content_count=")
+                        .append(st.visibleContentCount)
+                        .append(" last_reported=").append(st.lastReportedStage)
                         .append(" child_count=").append(st.childCount)
                         .append(" visibility=").append(st.visibility)
                         .append(" attached=").append(st.attached ? 1 : 0)
@@ -1428,7 +1910,7 @@ public final class WidgetBridge {
                     + " provider=" + (key != null ? key : ""));
             WidgetState st = stateFor(appWidgetId);
             synchronized (WidgetBridge.class) {
-                if (!st.receivedViews) st.stage = "awaiting_views";
+                if (!st.verifiedVisible) st.stage = "awaiting_views";
                 if (key != null) st.provider = key;
             }
             LauncherBridge.queueEvent("widget_ready " + appWidgetId
@@ -1570,6 +2052,57 @@ public final class WidgetBridge {
         });
     }
 
+    /**
+     * Stale-binding validation, run on EVERY sync for every placed
+     * id — not only when a view is first created. An existing view
+     * whose binding went stale / provider-mismatched / unbound
+     * (app updated, uninstalled, id recycled) can never receive
+     * fresh RemoteViews; keeping it "loaded" was another
+     * disappearance path. Returns the failure stage, or null when
+     * the binding is usable. The placement is always kept; the
+     * shell placeholder offers Repair. UI thread.
+     */
+    private static String validateBinding(AppWidgetManager manager, int id,
+                                          String expected,
+                                          AppWidgetProviderInfo info) {
+        WidgetState st = stateFor(id);
+        if (info == null) {
+            synchronized (WidgetBridge.class) {
+                st.bound = "0";
+                st.expectedProvider = expected != null ? expected : "";
+            }
+            return "info_missing";
+        }
+        String actual = info.provider != null
+                ? info.provider.getPackageName() + "/"
+                        + info.provider.getClassName()
+                : "";
+        boolean bound = false;
+        try {
+            int[] boundIds = manager != null && info.provider != null
+                    ? manager.getAppWidgetIds(info.provider) : null;
+            if (boundIds != null) {
+                for (int boundId : boundIds) {
+                    if (boundId == id) bound = true;
+                }
+            }
+        } catch (Exception e) {
+            recordError("create", e);
+            bound = true; // unknown: do not false-flag
+        }
+        synchronized (WidgetBridge.class) {
+            st.bound = bound ? "1" : "0";
+            st.expectedProvider = expected != null ? expected : "";
+            st.provider = actual;
+        }
+        if (expected != null && !expected.isEmpty()
+                && !expected.equals(actual)) {
+            return "provider_mismatch";
+        }
+        if (!bound) return "stale_binding";
+        return null;
+    }
+
     private static void syncWidgetsOnUi(Activity activity, String spec) {
         lastActivity = new WeakReference<>(activity);
         attach(activity);
@@ -1625,8 +2158,15 @@ public final class WidgetBridge {
             if (!desired.containsKey(id)) stale.add(id);
         }
         for (Integer id : stale) {
+            // Unload before dropping state: if this spec was
+            // transiently empty/wrong while the placement still
+            // exists in Rust, the placeholder must come back
+            // instead of the widget vanishing with its view.
+            reportUnloaded(id, "view_removed_from_spec", "sync");
             AppWidgetHostView view = VIEWS.remove(id);
-            if (view != null && layer != null) layer.removeView(view);
+            if (view != null && view.getParent() instanceof ViewGroup) {
+                ((ViewGroup) view.getParent()).removeView(view);
+            }
             LAST_SIZES.remove(id);
             RECTS.remove(id);
             synchronized (WidgetBridge.class) {
@@ -1665,79 +2205,46 @@ public final class WidgetBridge {
                     st.rect = rectString(rect);
                 }
             }
+            // Record the rect first so desiredVisible is correct
+            // for every probe/unload below, including failures.
+            RECTS.put(id, rect.clone());
             AppWidgetHostView view = VIEWS.get(id);
             boolean created = false;
-            if (view == null) {
-                AppWidgetProviderInfo info = null;
+            AppWidgetProviderInfo info = null;
+            {
+                // Validate the binding on every sync, existing
+                // view or not (see validateBinding).
                 try {
                     info = manager != null ? manager.getAppWidgetInfo(id) : null;
                 } catch (Exception e) {
                     recordError("create", e);
                     info = null;
                 }
-                if (info == null) {
-                    WidgetState st = stateFor(id);
-                    synchronized (WidgetBridge.class) {
-                        st.stage = "info_missing";
-                        st.rect = rectString(rect);
+                String invalid = validateBinding(manager, id,
+                        expectedProviders.get(id), info);
+                if (invalid != null) {
+                    if (view != null) {
+                        VIEWS.remove(id);
+                        if (view.getParent() instanceof ViewGroup) {
+                            ((ViewGroup) view.getParent()).removeView(view);
+                        }
+                        view = null;
                     }
-                    notifyWidgetError(id, "info_missing",
-                            "getAppWidgetInfo null in sync");
-                    if (GONE_NOTIFIED.add(id)) {
+                    if (id == editorId) hideEditorOnUi();
+                    reportUnloaded(id, invalid, "sync validation");
+                    notifyWidgetError(id, invalid,
+                            "info_missing".equals(invalid)
+                                    ? "getAppWidgetInfo null in sync"
+                                    : invalid + " expected "
+                                            + expectedProviders.get(id));
+                    if (!"provider_mismatch".equals(invalid)
+                            && GONE_NOTIFIED.add(id)) {
                         LauncherBridge.queueEvent("widget_gone " + id);
                     }
                     continue;
                 }
-                // Stale-binding validation (0.8.0): the id must
-                // still be bound to the provider the placement
-                // expects. A mismatch / unbound id can never
-                // receive RemoteViews; surface it for Repair
-                // instead of "Loading widget…" forever.
-                {
-                    String expected = expectedProviders.get(id);
-                    String actual = info.provider != null
-                            ? info.provider.getPackageName() + "/"
-                                    + info.provider.getClassName()
-                            : "";
-                    boolean bound = false;
-                    try {
-                        int[] boundIds = manager.getAppWidgetIds(info.provider);
-                        if (boundIds != null) {
-                            for (int boundId : boundIds) {
-                                if (boundId == id) bound = true;
-                            }
-                        }
-                    } catch (Exception e) {
-                        recordError("create", e);
-                        bound = true; // unknown: do not false-flag
-                    }
-                    WidgetState st = stateFor(id);
-                    synchronized (WidgetBridge.class) {
-                        st.bound = bound ? "1" : "0";
-                        st.expectedProvider = expected != null ? expected : "";
-                        st.provider = actual;
-                    }
-                    if (expected != null && !expected.isEmpty()
-                            && !expected.equals(actual)) {
-                        synchronized (WidgetBridge.class) {
-                            st.stage = "provider_mismatch";
-                        }
-                        notifyWidgetError(id, "provider_mismatch",
-                                "expected " + expected + " bound to " + actual);
-                        continue;
-                    }
-                    if (!bound) {
-                        synchronized (WidgetBridge.class) {
-                            st.stage = "stale_binding";
-                        }
-                        notifyWidgetError(id, "stale_binding",
-                                "id not in bound ids for " + actual);
-                        if (GONE_NOTIFIED.add(id)) {
-                            LauncherBridge.queueEvent("widget_gone " + id);
-                        }
-                        continue;
-                    }
-                }
+            }
+            if (view == null) {
                 {
                     // Throttle create retries: sync can run often,
                     // and a throwing createView must not spin (or
@@ -1761,6 +2268,7 @@ public final class WidgetBridge {
                     synchronized (WidgetBridge.class) {
                         st.stage = "create_failed";
                     }
+                    reportUnloaded(id, "create_failed", "sync create");
                     notifyWidgetError(id, "create_failed", errorString(e));
                     scheduleSyncRetry(activity);
                     continue;
@@ -1788,7 +2296,9 @@ public final class WidgetBridge {
                 synchronized (WidgetBridge.class) {
                     st.stage = "awaiting_views";
                     st.createdMs = nowMs();
-                    st.receivedViews = false;
+                    st.receivedViews = view.getChildCount() > 0;
+                    st.verifiedVisible = false;
+                    st.lastReportedStage = "";
                     st.viewsMs = 0;
                     st.childCount = view.getChildCount();
                     st.visibility = view.getVisibility();
@@ -1796,6 +2306,7 @@ public final class WidgetBridge {
                             ? info.provider.flattenToShortString() : "";
                     st.lastError = "";
                 }
+                reportUnloaded(id, "awaiting_views", "view created");
                 recordDiag("create", "view_created id=" + id
                         + " provider=" + st.provider
                         + " children=" + view.getChildCount());
@@ -1808,31 +2319,14 @@ public final class WidgetBridge {
                 nudgeProvider(activity, id, info);
                 scheduleRecoveryCheck(id, RECOVERY_GRACE_MS);
             }
-            RECTS.put(id, rect.clone());
             {
                 WidgetState st = stateFor(id);
                 synchronized (WidgetBridge.class) {
                     st.rect = rectString(rect);
                     st.visibility = view.getVisibility();
                     st.childCount = view.getChildCount();
-                    if (st.receivedViews) st.stage = "views_attached";
                 }
             }
-            if (!created) {
-                // Blank-widget recovery also runs from sync (the
-                // scheduled checks cover the no-sync case). It may
-                // replace the view; re-fetch afterwards.
-                boolean received;
-                synchronized (WidgetBridge.class) {
-                    received = stateFor(id).receivedViews;
-                }
-                if (!received) {
-                    checkWidgetViews(id);
-                    AppWidgetHostView replaced = VIEWS.get(id);
-                    if (replaced != null) view = replaced;
-                }
-            }
-
             if (id == editorId && rect[4] == 0f) {
                 // Hidden under drawer/menu/etc.: editor must not float.
                 hideEditorOnUi();
@@ -1842,7 +2336,27 @@ public final class WidgetBridge {
                 // (e.g. Rust snapping in reply to widget_editor_move)
                 // is recorded in RECTS above but must not fight the
                 // finger. Rust commits its snapped rect on done.
+                verifyWidget(id, "sync during editor drag", false);
                 continue;
+            }
+            // Overlay-removal repair: an existing view that is no
+            // longer in the layer (removed by activity/surface
+            // churn) is re-added here. Previously sync only
+            // repositioned it, so it stayed detached forever while
+            // the shell believed it loaded.
+            if (layer != null && view.getParent() != layer) {
+                reparenting = true;
+                try {
+                    if (view.getParent() instanceof ViewGroup) {
+                        ((ViewGroup) view.getParent()).removeView(view);
+                    }
+                    layer.addView(view);
+                } finally {
+                    reparenting = false;
+                }
+                recordDiag("sync", "sync re-added view id=" + id
+                        + " to overlay layer");
+                if (editor != null) editor.bringToFront();
             }
             positionView(view, rect[0], rect[1], rect[2], rect[3], density);
             view.setVisibility(rect[4] == 0f ? View.GONE : View.VISIBLE);
@@ -1853,6 +2367,16 @@ public final class WidgetBridge {
                 // Not dragging: frame follows Rust's (snapped) rect.
                 editorRect = new float[]{rect[0], rect[1], rect[2], rect[3]};
                 layoutEditor(activity);
+            }
+            // Verify after positioning on every sync (the shell
+            // force-resyncs periodically even when all widgets
+            // verified): a view that blanked/detached since it
+            // verified unloads here and recovery runs, instead of
+            // staying invisible behind a hidden placeholder.
+            String stage = verifyWidget(id, "sync", false);
+            if (!created && rect[4] != 0f
+                    && !"views_verified_visible".equals(stage)) {
+                checkWidgetViews(id);
             }
         }
         bringLayerToFront();
@@ -1928,8 +2452,11 @@ public final class WidgetBridge {
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                reportUnloaded(appWidgetId, "view_deleted", "deleteWidget");
                 AppWidgetHostView view = VIEWS.remove(appWidgetId);
-                if (view != null && layer != null) layer.removeView(view);
+                if (view != null && view.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) view.getParent()).removeView(view);
+                }
                 LAST_SIZES.remove(appWidgetId);
                 GONE_NOTIFIED.remove(appWidgetId);
                 RECTS.remove(appWidgetId);
