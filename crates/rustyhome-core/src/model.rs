@@ -337,6 +337,43 @@ pub enum LayoutError {
     /// A grid resize was refused because this widget's span cannot
     /// fit the new grid at all; nothing was changed.
     WidgetTooLargeForGrid(i32),
+    /// A folder item index was out of range (reorder operations).
+    NoSuchFolderItem {
+        folder: FolderId,
+        index: usize,
+    },
+    /// The app is not an item of this folder (extract operations).
+    /// Unlike [`Layout::folder_remove`], which is a lenient no-op for
+    /// a missing app, the drag-alternative extract refuses so the
+    /// shell never announces a move that did not happen.
+    NotInFolder(AppId),
+    /// A create-folder / add-to-folder menu operation was given a
+    /// placement that is not a plain app (a folder or a pinned
+    /// shortcut). Shortcuts keep their dedicated
+    /// [`LayoutError::ShortcutNotFolderable`]; this covers folders.
+    NotAnAppPlacement(Loc),
+    /// The two placements given to a create-folder operation are the
+    /// same cell, or hold the same app (a folder cannot contain an
+    /// app twice).
+    SamePlacement(Loc),
+    /// No free cell on the target page (move-to-page operations).
+    /// Nothing was moved and no page was created.
+    PageFull(usize),
+    /// There is no page in that direction and creating one was not
+    /// allowed (or, for `Previous`, is never possible).
+    NoAdjacentPage {
+        page: usize,
+        direction: PageDirection,
+    },
+    /// A directional nudge would leave the grid (or, for `Up`/`Down`
+    /// from the dock, has nowhere to go: the dock is one row).
+    AtGridEdge {
+        loc: Loc,
+        direction: GridDirection,
+    },
+    /// Folder ids are exhausted (hostile import pushed
+    /// `next_folder_id` to the cap); no folder was created.
+    FolderIdExhausted,
 }
 
 impl fmt::Display for LayoutError {
@@ -355,6 +392,44 @@ pub enum FolderAfterRemove {
     DissolvedToApp,
     /// No items remained; folder and its placement are gone.
     Removed,
+}
+
+/// Direction for move-to-adjacent-page menu operations (audit G10:
+/// the drag alternative to edge-dragging).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PageDirection {
+    Previous,
+    Next,
+}
+
+/// Direction for one-cell nudge menu operations (audit G10: the
+/// drag alternative to dragging within a page / along the dock).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GridDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// What an explicit move-to-cell did, so the shell can announce
+/// "moved" vs "swapped with …" without diffing the layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellMoveOutcome {
+    /// Target cell was empty; the placement simply moved.
+    Moved,
+    /// Target cell was occupied; the two placements swapped.
+    Swapped,
+    /// Source and target were the same cell; nothing changed.
+    Unchanged,
+}
+
+/// Result of extracting an app from a folder onto the home screen:
+/// where the app landed, and what became of the folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FolderExtract {
+    pub loc: Loc,
+    pub folder_after: FolderAfterRemove,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -594,12 +669,57 @@ impl Layout {
         Ok(removed)
     }
 
+    /// The placement at `loc`, if any. `None` covers both an empty
+    /// cell and an out-of-range location; use the mutating
+    /// operations (which report the precise error) to distinguish.
+    pub fn placement_at(&self, loc: Loc) -> Option<&Placement> {
+        self.get(loc).ok().flatten()
+    }
+
+    /// Where a folder's placement lives, if it is placed. Lets menu
+    /// code target a folder by id (merge via [`Layout::drop_on`],
+    /// extract destination preference) without scanning pages.
+    pub fn folder_loc(&self, id: FolderId) -> Option<Loc> {
+        for (page, cells) in self.pages.iter().enumerate() {
+            for (&(col, row), placement) in &cells.cells {
+                if *placement == Placement::Folder(id) {
+                    return Some(Loc::Home { page, col, row });
+                }
+            }
+        }
+        self.dock
+            .iter()
+            .position(|slot| *slot == Some(Placement::Folder(id)))
+            .map(|slot| Loc::Dock { slot })
+    }
+
     /// Drag semantics: move to an empty cell, swap with an occupied
     /// one. Refused onto a widget-covered cell (widgets move via
     /// [`Layout::move_widget`], never by swapping with a cell).
     pub fn move_placement(&mut self, from: Loc, to: Loc) -> Result<(), LayoutError> {
+        self.move_placement_to_cell(from, to).map(|_| ())
+    }
+
+    /// Menu ("move to cell… / swap with…") semantics, audit G10:
+    /// identical state change to [`Layout::move_placement`], but the
+    /// outcome is reported so the shell can announce a swap as a
+    /// swap. A grid picker can offer every cell; occupied targets
+    /// swap, empty targets move, the source cell itself is a no-op
+    /// ([`CellMoveOutcome::Unchanged`], even if it is empty — the
+    /// picker offering "here" must not error). Widget-covered
+    /// targets are refused with
+    /// [`LayoutError::CellCoveredByWidget`]; nothing changes on any
+    /// error.
+    pub fn move_placement_to_cell(
+        &mut self,
+        from: Loc,
+        to: Loc,
+    ) -> Result<CellMoveOutcome, LayoutError> {
         if from == to {
-            return Ok(());
+            // Still validate the location itself so a picker bug
+            // surfaces instead of silently "succeeding".
+            self.get(from)?;
+            return Ok(CellMoveOutcome::Unchanged);
         }
         let moving = self
             .get(from)?
@@ -607,8 +727,174 @@ impl Layout {
             .ok_or(LayoutError::CellEmpty(from))?;
         self.check_not_covered(to)?;
         let target = self.get(to)?.cloned();
+        let outcome = if target.is_some() {
+            CellMoveOutcome::Swapped
+        } else {
+            CellMoveOutcome::Moved
+        };
         self.set(to, Some(moving))?;
-        self.set(from, target)
+        self.set(from, target)?;
+        Ok(outcome)
+    }
+
+    /// One-cell directional move (menu "Move left/right/up/down"),
+    /// with swap semantics if the neighbouring cell is occupied.
+    /// Returns the placement's new location. At the grid edge —
+    /// including `Up`/`Down` from the one-row dock — the move is
+    /// refused with [`LayoutError::AtGridEdge`] and nothing changes;
+    /// nudging never wraps to another row or page (page moves are
+    /// [`Layout::move_placement_to_adjacent_page`]).
+    pub fn nudge_placement(
+        &mut self,
+        from: Loc,
+        direction: GridDirection,
+    ) -> Result<Loc, LayoutError> {
+        // Validate occupancy first so an empty source reports
+        // CellEmpty even at an edge.
+        if self.get(from)?.is_none() {
+            return Err(LayoutError::CellEmpty(from));
+        }
+        let to = match (from, direction) {
+            (Loc::Home { page, col, row }, GridDirection::Left) => {
+                let col = col.checked_sub(1).ok_or(LayoutError::AtGridEdge {
+                    loc: from,
+                    direction,
+                })?;
+                Loc::Home { page, col, row }
+            }
+            (Loc::Home { page, col, row }, GridDirection::Right) => {
+                if col + 1 >= self.grid.cols {
+                    return Err(LayoutError::AtGridEdge {
+                        loc: from,
+                        direction,
+                    });
+                }
+                Loc::Home {
+                    page,
+                    col: col + 1,
+                    row,
+                }
+            }
+            (Loc::Home { page, col, row }, GridDirection::Up) => {
+                let row = row.checked_sub(1).ok_or(LayoutError::AtGridEdge {
+                    loc: from,
+                    direction,
+                })?;
+                Loc::Home { page, col, row }
+            }
+            (Loc::Home { page, col, row }, GridDirection::Down) => {
+                if row + 1 >= self.grid.rows {
+                    return Err(LayoutError::AtGridEdge {
+                        loc: from,
+                        direction,
+                    });
+                }
+                Loc::Home {
+                    page,
+                    col,
+                    row: row + 1,
+                }
+            }
+            (Loc::Dock { slot }, GridDirection::Left) => {
+                let slot = slot.checked_sub(1).ok_or(LayoutError::AtGridEdge {
+                    loc: from,
+                    direction,
+                })?;
+                Loc::Dock { slot }
+            }
+            (Loc::Dock { slot }, GridDirection::Right) => {
+                if slot + 1 >= self.dock.len() {
+                    return Err(LayoutError::AtGridEdge {
+                        loc: from,
+                        direction,
+                    });
+                }
+                Loc::Dock { slot: slot + 1 }
+            }
+            (Loc::Dock { .. }, GridDirection::Up | GridDirection::Down) => {
+                return Err(LayoutError::AtGridEdge {
+                    loc: from,
+                    direction,
+                });
+            }
+        };
+        self.move_placement_to_cell(from, to)?;
+        Ok(to)
+    }
+
+    /// Move a placement to the first free cell (reading order) of
+    /// `page` — the menu alternative to edge-dragging, and the
+    /// dock's "Move to home screen" (pass the current page).
+    /// Returns the new location. Already on that page is a no-op
+    /// returning `from` (the placement is not shuffled to an
+    /// earlier free cell). A full page is
+    /// [`LayoutError::PageFull`]; nothing changes on error and no
+    /// page is ever created here.
+    pub fn move_placement_to_page(&mut self, from: Loc, page: usize) -> Result<Loc, LayoutError> {
+        if self.get(from)?.is_none() {
+            return Err(LayoutError::CellEmpty(from));
+        }
+        if page >= self.pages.len() {
+            return Err(LayoutError::NoSuchPage(page));
+        }
+        if let Loc::Home { page: current, .. } = from {
+            if current == page {
+                return Ok(from);
+            }
+        }
+        let (col, row) = self
+            .first_free_cell(page)
+            .ok_or(LayoutError::PageFull(page))?;
+        let to = Loc::Home { page, col, row };
+        self.move_placement_to_cell(from, to)?;
+        Ok(to)
+    }
+
+    /// Move a placement to the previous/next page's first free cell
+    /// (menu "Move to previous/next page", audit G10). `Previous`
+    /// from page 0 is [`LayoutError::NoAdjacentPage`]. `Next` past
+    /// the last page creates a page only when
+    /// `create_page_if_needed` is set — and only after the move is
+    /// known to succeed, so a refused move never leaves a stray
+    /// empty page. The dock has no page of its own: use
+    /// [`Layout::move_placement_to_page`] with the current page.
+    pub fn move_placement_to_adjacent_page(
+        &mut self,
+        from: Loc,
+        direction: PageDirection,
+        create_page_if_needed: bool,
+    ) -> Result<Loc, LayoutError> {
+        let page = match from {
+            Loc::Home { page, .. } => page,
+            Loc::Dock { .. } => {
+                // No adjacent page exists relative to the dock;
+                // report against page 0 so the shell can fall back
+                // to move_placement_to_page(current).
+                return Err(LayoutError::NoAdjacentPage { page: 0, direction });
+            }
+        };
+        // Validate the source before any page creation.
+        if self.get(from)?.is_none() {
+            return Err(LayoutError::CellEmpty(from));
+        }
+        let target = match direction {
+            PageDirection::Previous => page
+                .checked_sub(1)
+                .ok_or(LayoutError::NoAdjacentPage { page, direction })?,
+            PageDirection::Next => {
+                if page + 1 < self.pages.len() {
+                    page + 1
+                } else if create_page_if_needed {
+                    // A fresh page always has a free cell (grid is
+                    // at least 1x1, no widgets), so the move below
+                    // cannot fail and strand the new page.
+                    self.add_page()
+                } else {
+                    return Err(LayoutError::NoAdjacentPage { page, direction });
+                }
+            }
+        };
+        self.move_placement_to_page(from, target)
     }
 
     /// Drop-one-onto-another semantics:
@@ -644,9 +930,13 @@ impl Layout {
         }
         match (source, target) {
             (Placement::App(a), Placement::App(b)) => {
+                if a == b {
+                    // The same app placed twice cannot folder with
+                    // itself: the folder would hold it twice.
+                    return Err(LayoutError::DuplicateInFolder(a));
+                }
                 let name = clean_folder_name(new_folder_name)?;
-                let id = FolderId(self.next_folder_id);
-                self.next_folder_id += 1;
+                let id = self.alloc_folder_id()?;
                 self.folders.insert(
                     id,
                     Folder {
@@ -689,6 +979,91 @@ impl Layout {
             (Placement::Shortcut(_), _) | (_, Placement::Shortcut(_)) => {
                 Err(LayoutError::ShortcutNotFolderable)
             }
+        }
+    }
+
+    /// Allocate the next folder id, refusing at the cap
+    /// [`Layout::validate`] enforces so creation can never push
+    /// `next_folder_id` past it.
+    fn alloc_folder_id(&mut self) -> Result<FolderId, LayoutError> {
+        if self.next_folder_id == 0 || self.next_folder_id >= i64::MAX as u64 {
+            return Err(LayoutError::FolderIdExhausted);
+        }
+        let id = FolderId(self.next_folder_id);
+        self.next_folder_id += 1;
+        Ok(id)
+    }
+
+    /// Create a folder from two existing app placements without
+    /// drag (menu "Create folder with…", audit G10): the folder
+    /// takes `anchor`'s cell (the placement the menu was opened
+    /// on), `other`'s cell is freed, and the items are
+    /// `[anchor_app, other_app]` in that order. Both placements
+    /// must be plain apps — a folder is
+    /// [`LayoutError::NotAnAppPlacement`] (merge/add instead), a
+    /// pinned shortcut [`LayoutError::ShortcutNotFolderable`] —
+    /// at distinct cells holding distinct apps
+    /// ([`LayoutError::SamePlacement`]). Home and dock mix freely.
+    /// Nothing changes on error, including the folder-id counter.
+    pub fn create_folder(
+        &mut self,
+        anchor: Loc,
+        other: Loc,
+        name: &str,
+    ) -> Result<FolderId, LayoutError> {
+        if anchor == other {
+            return Err(LayoutError::SamePlacement(anchor));
+        }
+        let anchor_app = self.app_placement_at(anchor)?;
+        let other_app = self.app_placement_at(other)?;
+        if anchor_app == other_app {
+            return Err(LayoutError::SamePlacement(other));
+        }
+        let name = clean_folder_name(name)?;
+        let id = self.alloc_folder_id()?;
+        self.folders.insert(
+            id,
+            Folder {
+                id,
+                name,
+                items: vec![anchor_app, other_app],
+            },
+        );
+        self.set(other, None)?;
+        self.set(anchor, Some(Placement::Folder(id)))?;
+        Ok(id)
+    }
+
+    /// Add an app placement to an existing folder without drag
+    /// (menu "Add to folder…", audit G10): the app is appended to
+    /// the folder and its cell is freed. The placement must be a
+    /// plain app (folder/shortcut refused as in
+    /// [`Layout::create_folder`]) and not already in the folder
+    /// ([`LayoutError::DuplicateInFolder`]). Adding the folder's
+    /// own placement is [`LayoutError::NotAnAppPlacement`].
+    /// Nothing changes on error.
+    pub fn add_placement_to_folder(
+        &mut self,
+        from: Loc,
+        folder: FolderId,
+    ) -> Result<(), LayoutError> {
+        if !self.folders.contains_key(&folder) {
+            return Err(LayoutError::NoSuchFolder(folder));
+        }
+        let app = self.app_placement_at(from)?;
+        // folder_add checks the duplicate before mutating.
+        self.folder_add(folder, app)?;
+        self.set(from, None)
+    }
+
+    /// The app at `loc` for foldering operations, with the
+    /// menu-appropriate refusal for folders/shortcuts/empty cells.
+    fn app_placement_at(&self, loc: Loc) -> Result<AppId, LayoutError> {
+        match self.get(loc)? {
+            Some(Placement::App(app)) => Ok(app.clone()),
+            Some(Placement::Folder(_)) => Err(LayoutError::NotAnAppPlacement(loc)),
+            Some(Placement::Shortcut(_)) => Err(LayoutError::ShortcutNotFolderable),
+            None => Err(LayoutError::CellEmpty(loc)),
         }
     }
 
@@ -842,6 +1217,94 @@ impl Layout {
         Ok(())
     }
 
+    /// Move a widget to the first position (reading order) where
+    /// its span fits on the previous/next page (menu alternative
+    /// to dragging it across pages). Returns the new
+    /// `(page, col, row)`. `Next` past the last page creates a
+    /// page only when `create_page_if_needed` is set; a page with
+    /// no room for the span is [`LayoutError::PageFull`]. Nothing
+    /// changes on error and no page is stranded by a refused move
+    /// (a fresh page always fits a span that fits the grid, which
+    /// [`Layout::validate`] already guarantees).
+    pub fn move_widget_to_adjacent_page(
+        &mut self,
+        app_widget_id: i32,
+        direction: PageDirection,
+        create_page_if_needed: bool,
+    ) -> Result<(usize, u8, u8), LayoutError> {
+        let (page, span_cols, span_rows) = {
+            let widget = self
+                .widget(app_widget_id)
+                .ok_or(LayoutError::NoSuchWidget(app_widget_id))?;
+            (widget.page, widget.span_cols, widget.span_rows)
+        };
+        let target = match direction {
+            PageDirection::Previous => page
+                .checked_sub(1)
+                .ok_or(LayoutError::NoAdjacentPage { page, direction })?,
+            PageDirection::Next => {
+                if page + 1 < self.pages.len() {
+                    page + 1
+                } else if create_page_if_needed {
+                    self.add_page()
+                } else {
+                    return Err(LayoutError::NoAdjacentPage { page, direction });
+                }
+            }
+        };
+        let (col, row) = self
+            .first_free_rect(target, span_cols, span_rows)
+            .ok_or(LayoutError::PageFull(target))?;
+        self.move_widget(app_widget_id, target, col, row)?;
+        Ok((target, col, row))
+    }
+
+    /// One-cell directional widget move (menu "Move left/…").
+    /// Unlike placements, widgets never swap: an occupied target
+    /// rectangle is [`LayoutError::WidgetOverlap`], the grid edge
+    /// is [`LayoutError::AtGridEdge`] (reported against the
+    /// widget's top-left cell). Returns the new `(page, col, row)`.
+    pub fn nudge_widget(
+        &mut self,
+        app_widget_id: i32,
+        direction: GridDirection,
+    ) -> Result<(usize, u8, u8), LayoutError> {
+        let (page, col, row, span_cols, span_rows) = {
+            let widget = self
+                .widget(app_widget_id)
+                .ok_or(LayoutError::NoSuchWidget(app_widget_id))?;
+            (
+                widget.page,
+                widget.col,
+                widget.row,
+                widget.span_cols,
+                widget.span_rows,
+            )
+        };
+        let edge = LayoutError::AtGridEdge {
+            loc: Loc::Home { page, col, row },
+            direction,
+        };
+        let (col, row) = match direction {
+            GridDirection::Left => (col.checked_sub(1).ok_or(edge)?, row),
+            GridDirection::Right => {
+                if col as u16 + span_cols as u16 >= self.grid.cols as u16 {
+                    return Err(edge);
+                }
+                (col + 1, row)
+            }
+            GridDirection::Up => (col, row.checked_sub(1).ok_or(edge)?),
+            GridDirection::Down => {
+                if row as u16 + span_rows as u16 >= self.grid.rows as u16 {
+                    return Err(edge);
+                }
+                (col, row + 1)
+            }
+        };
+        self.move_widget(app_widget_id, page, col, row)?;
+        Ok((page, col, row))
+    }
+
     /// First position (reading order: row by row) on `page` where a
     /// `span_cols` x `span_rows` widget fits, if any.
     pub fn first_free_rect(&self, page: usize, span_cols: u8, span_rows: u8) -> Option<(u8, u8)> {
@@ -931,6 +1394,11 @@ impl Layout {
         Ok(())
     }
 
+    /// Reorder within a folder (menu alternative to in-folder
+    /// drag, audit G10): the item at `from` ends up at index `to`,
+    /// items between shift by one. `from == to` is a no-op.
+    /// Out-of-range indices are [`LayoutError::NoSuchFolderItem`]
+    /// naming the offending index; nothing changes on error.
     pub fn folder_move_item(
         &mut self,
         id: FolderId,
@@ -941,12 +1409,167 @@ impl Layout {
             .folders
             .get_mut(&id)
             .ok_or(LayoutError::NoSuchFolder(id))?;
-        if from >= folder.items.len() || to >= folder.items.len() {
-            return Err(LayoutError::CellEmpty(Loc::Dock { slot: from }));
+        if from >= folder.items.len() {
+            return Err(LayoutError::NoSuchFolderItem {
+                folder: id,
+                index: from,
+            });
+        }
+        if to >= folder.items.len() {
+            return Err(LayoutError::NoSuchFolderItem {
+                folder: id,
+                index: to,
+            });
         }
         let item = folder.items.remove(from);
         folder.items.insert(to, item);
         Ok(())
+    }
+
+    /// Swap two folder items by index. Same index is a no-op;
+    /// out-of-range is [`LayoutError::NoSuchFolderItem`].
+    pub fn folder_swap_items(
+        &mut self,
+        id: FolderId,
+        a: usize,
+        b: usize,
+    ) -> Result<(), LayoutError> {
+        let folder = self
+            .folders
+            .get_mut(&id)
+            .ok_or(LayoutError::NoSuchFolder(id))?;
+        for index in [a, b] {
+            if index >= folder.items.len() {
+                return Err(LayoutError::NoSuchFolderItem { folder: id, index });
+            }
+        }
+        folder.items.swap(a, b);
+        Ok(())
+    }
+
+    /// Move a folder item by `delta` positions (menu "Move
+    /// earlier/later": `delta` -1/+1), clamped at both ends, and
+    /// return its new index. Clamping — rather than erroring at
+    /// the ends — lets a menu row stay enabled and announce the
+    /// resulting position; the returned index equals `index` when
+    /// the item was already at that end. An out-of-range `index`
+    /// is still [`LayoutError::NoSuchFolderItem`].
+    pub fn folder_move_item_by(
+        &mut self,
+        id: FolderId,
+        index: usize,
+        delta: i32,
+    ) -> Result<usize, LayoutError> {
+        let len = self
+            .folders
+            .get(&id)
+            .ok_or(LayoutError::NoSuchFolder(id))?
+            .items
+            .len();
+        if index >= len {
+            return Err(LayoutError::NoSuchFolderItem { folder: id, index });
+        }
+        let target = (index as i64 + delta as i64).clamp(0, len as i64 - 1) as usize;
+        self.folder_move_item(id, index, target)?;
+        Ok(target)
+    }
+
+    /// Extract an app from a folder onto a specific home/dock cell
+    /// (grid-picker "Move to cell…"). The cell must be empty and
+    /// not widget-covered, with one exception: extracting a
+    /// one-item folder's only app onto the folder's own cell,
+    /// which the extraction itself frees. (With two items the
+    /// folder cell becomes the remaining app, so it is occupied
+    /// and refused.) A missing app is
+    /// [`LayoutError::NotInFolder`] — never a silent no-op.
+    /// Nothing changes on error. Returns what became of the
+    /// folder, exactly as [`Layout::folder_remove`].
+    pub fn folder_remove_to_cell(
+        &mut self,
+        id: FolderId,
+        app: &AppId,
+        to: Loc,
+    ) -> Result<FolderAfterRemove, LayoutError> {
+        let folder = self.folders.get(&id).ok_or(LayoutError::NoSuchFolder(id))?;
+        if !folder.items.contains(app) {
+            return Err(LayoutError::NotInFolder(app.clone()));
+        }
+        let frees_own_cell = folder.items.len() == 1 && self.folder_loc(id) == Some(to);
+        if !frees_own_cell {
+            self.check_not_covered(to)?;
+            if self.get(to)?.is_some() {
+                return Err(LayoutError::CellOccupied(to));
+            }
+        }
+        let after = self.folder_remove(id, app)?;
+        self.set(to, Some(Placement::App(app.clone())))?;
+        Ok(after)
+    }
+
+    /// Extract an app from a folder to the home screen (menu
+    /// "Move to home screen", audit G10), atomically: the app is
+    /// never momentarily unplaced, and a duplicate placement of
+    /// the same app elsewhere does not suppress the extraction.
+    /// Destination search order: `preferred_page` (typically the
+    /// page the folder was opened from) first, then the folder's
+    /// own page, then every page in order — first free cell in
+    /// reading order each time — and finally a new page, so this
+    /// only fails for a missing folder/app or an out-of-range
+    /// `preferred_page` ([`LayoutError::NoSuchPage`], checked
+    /// before anything moves). Extracting a one-item folder's
+    /// only app with no free cell anywhere reuses the folder's
+    /// own home cell instead of adding a page.
+    pub fn folder_remove_to_home(
+        &mut self,
+        id: FolderId,
+        app: &AppId,
+        preferred_page: Option<usize>,
+    ) -> Result<FolderExtract, LayoutError> {
+        if let Some(page) = preferred_page {
+            if page >= self.pages.len() {
+                return Err(LayoutError::NoSuchPage(page));
+            }
+        }
+        let folder = self.folders.get(&id).ok_or(LayoutError::NoSuchFolder(id))?;
+        if !folder.items.contains(app) {
+            return Err(LayoutError::NotInFolder(app.clone()));
+        }
+        let folder_loc = self.folder_loc(id);
+        let mut search: Vec<usize> = Vec::new();
+        if let Some(page) = preferred_page {
+            search.push(page);
+        }
+        if let Some(Loc::Home { page, .. }) = folder_loc {
+            if !search.contains(&page) {
+                search.push(page);
+            }
+        }
+        for page in 0..self.pages.len() {
+            if !search.contains(&page) {
+                search.push(page);
+            }
+        }
+        let destination = search.iter().find_map(|&page| {
+            self.first_free_cell(page)
+                .map(|(col, row)| Loc::Home { page, col, row })
+        });
+        let to = match destination {
+            Some(to) => to,
+            None => match (folder.items.len(), folder_loc) {
+                // The extraction frees this very cell.
+                (1, Some(loc @ Loc::Home { .. })) => loc,
+                _ => Loc::Home {
+                    page: self.add_page(),
+                    col: 0,
+                    row: 0,
+                },
+            },
+        };
+        let folder_after = self.folder_remove_to_cell(id, app, to)?;
+        Ok(FolderExtract {
+            loc: to,
+            folder_after,
+        })
     }
 
     pub fn add_page(&mut self) -> usize {

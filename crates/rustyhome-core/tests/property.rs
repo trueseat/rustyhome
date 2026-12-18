@@ -98,7 +98,7 @@ fn random_mutations_keep_invariants_and_rejections_are_atomic() {
         let settings = Settings::default();
         for step in 0..300 {
             let before = encode_layout(&layout, &settings);
-            let result: Result<(), LayoutError> = match rng.below(9) {
+            let result: Result<(), LayoutError> = match rng.below(16) {
                 0 => layout.place_app(random_loc(&mut rng, &layout), app(rng.below(24), 0)),
                 1 => layout.remove_at(random_loc(&mut rng, &layout)).map(|_| ()),
                 2 => layout
@@ -139,9 +139,112 @@ fn random_mutations_keep_invariants_and_rejections_are_atomic() {
                         layout.folder_remove(id, &victim).map(|_| ())
                     }
                 }
-                _ => {
+                8 => {
                     layout.place_app_first_free(app(rng.below(24), rng.below(2) as i32 * 10));
                     Ok(())
+                }
+                // Drag-alternative operations (audit G10).
+                9 => layout
+                    .create_folder(
+                        random_loc(&mut rng, &layout),
+                        random_loc(&mut rng, &layout),
+                        "Folder",
+                    )
+                    .map(|_| ()),
+                10 => {
+                    let ids: Vec<FolderId> = layout.folders.keys().copied().collect();
+                    if ids.is_empty() {
+                        Ok(())
+                    } else {
+                        let id = *rng.pick(&ids);
+                        layout.add_placement_to_folder(random_loc(&mut rng, &layout), id)
+                    }
+                }
+                11 => {
+                    let ids: Vec<FolderId> = layout.folders.keys().copied().collect();
+                    if ids.is_empty() {
+                        Ok(())
+                    } else {
+                        let id = *rng.pick(&ids);
+                        let len = layout.folders[&id].items.len();
+                        match rng.below(3) {
+                            0 => {
+                                layout.folder_move_item(id, rng.below(len + 1), rng.below(len + 1))
+                            }
+                            1 => {
+                                layout.folder_swap_items(id, rng.below(len + 1), rng.below(len + 1))
+                            }
+                            _ => layout
+                                .folder_move_item_by(
+                                    id,
+                                    rng.below(len + 1),
+                                    rng.below(5) as i32 - 2,
+                                )
+                                .map(|_| ()),
+                        }
+                    }
+                }
+                12 => layout
+                    .move_placement_to_cell(
+                        random_loc(&mut rng, &layout),
+                        random_loc(&mut rng, &layout),
+                    )
+                    .map(|_| ()),
+                13 => {
+                    let direction = *rng.pick(&[
+                        GridDirection::Left,
+                        GridDirection::Right,
+                        GridDirection::Up,
+                        GridDirection::Down,
+                    ]);
+                    layout
+                        .nudge_placement(random_loc(&mut rng, &layout), direction)
+                        .map(|_| ())
+                }
+                14 => {
+                    let direction = if rng.below(2) == 0 {
+                        PageDirection::Previous
+                    } else {
+                        PageDirection::Next
+                    };
+                    let from = random_loc(&mut rng, &layout);
+                    if rng.below(2) == 0 {
+                        layout
+                            .move_placement_to_adjacent_page(from, direction, rng.below(2) == 0)
+                            .map(|_| ())
+                    } else {
+                        layout
+                            .move_placement_to_page(from, rng.below(layout.pages.len() + 1))
+                            .map(|_| ())
+                    }
+                }
+                _ => {
+                    let ids: Vec<FolderId> = layout.folders.keys().copied().collect();
+                    if ids.is_empty() {
+                        Ok(())
+                    } else {
+                        let id = *rng.pick(&ids);
+                        let items = layout.folders[&id].items.clone();
+                        let victim = if items.is_empty() || rng.below(4) == 0 {
+                            app(rng.below(24), 0)
+                        } else {
+                            rng.pick(&items).clone()
+                        };
+                        if rng.below(2) == 0 {
+                            let preferred = if rng.below(2) == 0 {
+                                None
+                            } else {
+                                Some(rng.below(layout.pages.len() + 1))
+                            };
+                            layout
+                                .folder_remove_to_home(id, &victim, preferred)
+                                .map(|_| ())
+                        } else {
+                            layout
+                                .folder_remove_to_cell(id, &victim, random_loc(&mut rng, &layout))
+                                .map(|_| ())
+                        }
+                    }
                 }
             };
             match result {
