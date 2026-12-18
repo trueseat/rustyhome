@@ -6,7 +6,7 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
-## [Unreleased]
+## [0.9.0] — 2026-12-18 (versionCode 900)
 
 Owner's 0.8.0 device report: "Widget now disappear" (PV widget,
 previously stuck on "Loading widget…"). Root cause: 0.8.0 hid
@@ -20,6 +20,14 @@ permission change (exactly three, no `INTERNET`).
 
 ### Fixed
 
+- Apps menu scrolling: the virtualization spacer divs were flex
+  children with default shrink, collapsing to zero, so GPUI's
+  measured content height was ~one window and its clamp reset
+  the pan-driven offset toward 0 every frame. Apps now uses a
+  shell-owned offset with manual window painting (no GPUI
+  overflow container/spacers); fling momentum end delta no
+  longer dropped. Diagnostics show Apps pan counts, blocked
+  reasons and offset before/after.
 - Widgets never disappear: the placeholder hides only when the
   native view is verified visible with content (in the overlay
   layer, attached, `VISIBLE`, alpha > 0, measured > 0,
@@ -43,6 +51,21 @@ permission change (exactly three, no `INTERNET`).
   (Refresh / Repair / Remove) instead of clicking through to
   the provider. Diagnostics gain `verified=`, `content_count=`,
   `desired_visible=`, `last_reported=` and the probe stage.
+### Changed
+
+- Context menus are small anchored popups, not full-screen
+  sheets (owner feedback on 0.8.0): long-pressing an app,
+  shortcut or folder icon (home, dock, Apps/search, folder
+  contents), a widget, or empty home space opens a compact card
+  next to the item — clamped to the screen, flipping above
+  dock/low icons, scrolling internally when long — over a light
+  scrim that leaves the wallpaper visible. Tap outside or Back
+  dismisses. All existing actions are kept. Large lists
+  (folder contents, Apps, Settings, widget/icon pickers) and
+  decision/input dialogs (agent approval, alias editor,
+  pin/rebind prompts) keep their full-width form; those sheets
+  also dismiss on an outside tap now, except the agent prompt,
+  which still needs an explicit Allow/Deny.
 
 ## [0.8.0] — 2026-12-18 (versionCode 800)
 
