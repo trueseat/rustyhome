@@ -16,6 +16,17 @@
 //! of host ids, profile exclusions, hostile-input validation, and
 //! an import undo snapshot ([`persist::prepare_import`]).
 //!
+//! Drag-alternative model operations (accessibility audit G10)
+//! live in [`model`]: create/add-to-folder without drag
+//! ([`model::Layout::create_folder`],
+//! [`model::Layout::add_placement_to_folder`]), in-folder reorder
+//! ([`model::Layout::folder_move_item_by`]), move/swap to a cell,
+//! one-cell nudge, previous/next-page moves for placements and
+//! widgets, and atomic extract-from-folder to home
+//! ([`model::Layout::folder_remove_to_home`]). All are
+//! invariant-preserving and atomic on error, like the drag
+//! operations they mirror.
+//!
 //! Gesture settings ([`gestures::GestureConfig`], formerly
 //! shell-only `gestures.txt`) now live in core and travel in the
 //! export envelope as an optional `gestures` object; the pending
@@ -38,9 +49,9 @@ pub use icon_cache::{
 };
 pub use icon_pack::{parse_appfilter, AppFilter};
 pub use model::{
-    AppEntry, AppId, DrawerSort, Folder, FolderAfterRemove, FolderId, GridSpec, IconShape, Layout,
-    LayoutError, Loc, Page, Placement, ProfileId, PruneReport, Settings, ShortcutPlacement,
-    WidgetPlacement,
+    AppEntry, AppId, CellMoveOutcome, DrawerSort, Folder, FolderAfterRemove, FolderExtract,
+    FolderId, GridDirection, GridSpec, IconShape, Layout, LayoutError, Loc, Page, PageDirection,
+    Placement, ProfileId, PruneReport, Settings, ShortcutPlacement, WidgetPlacement,
 };
 pub use persist::{
     clear_rebind_queue, decode_aliases, decode_export, decode_export_bundle, decode_frequency,
