@@ -3,14 +3,15 @@
 Status: describes the format as wired in the M3 integration
 increment (`crates/rustyhome-core/src/persist.rs`, ZIP spec codec in
 `crates/rustyhome-platform`, SAF flow in the shell and
-`WidgetBridge`). Gesture settings in the envelope and the persisted
-widget-rebind queue are implemented and tested in core
-(`crates/rustyhome-core/src/gestures.rs`, `persist::WidgetRebindQueue`);
-shell wiring for both is the next increment, so a 0.4.0 shell does
-not yet write the `gestures` field or `widget-rebind.json`. Device
-verification of the SAF flows is still pending (see
-[M3-PLAN.md](M3-PLAN.md)); the format rules below are enforced by
-core/platform tests.
+`WidgetBridge`), plus the post-0.4.0 integration increment, which
+wired gesture settings in the envelope and the persisted
+widget-rebind queue through the shell: exports now write the
+`gestures` field, imports apply it (and undo restores the previous
+gestures), and the rebind queue persists in `widget-rebind.json`
+across restarts. (A 0.4.0 shell does neither; it ignores the
+unknown `gestures` field on import.) Device verification of the
+SAF flows is still pending (see [M3-PLAN.md](M3-PLAN.md)); the
+format rules below are enforced by core/platform tests.
 
 There is no cloud backup: `android:allowBackup="false"`, no
 device-to-device transfer by default (PLAN D5). A user-initiated
@@ -133,8 +134,8 @@ Version rules:
 Included: grid, pages, dock, folders, shortcut placements, widget
 specs (provider + profile + page + cell + span), settings,
 icon-pack choice, per-icon overrides, user search aliases, and
-(when the shell supplies them) gesture settings. Gestures name no
-profile or package, so Private Space exclusion never filters
+gesture settings (the shell supplies them on every export).
+Gestures name no profile or package, so Private Space exclusion never filters
 them.
 Work and clone profile placements travel — their layout is
 legitimate backup content.

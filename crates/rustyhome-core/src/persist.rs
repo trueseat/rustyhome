@@ -515,19 +515,52 @@ impl<'a> Parser<'a> {
                         _ => return Err(PersistError::Parse("bad escape".into())),
                     }
                 }
-                _ => {
-                    // Copy one UTF-8 char verbatim.
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                _ if byte < 0x80 => {
+                    if byte < 0x20 {
+                        return Err(PersistError::Parse("control char in string".into()));
+                    }
+                    // Copy the whole plain-ASCII run at once (the
+                    // quote/backslash arms above end it). Scanning
+                    // byte-wise here keeps decoding linear; the
+                    // previous per-char `from_utf8(&bytes[pos..])`
+                    // revalidated the entire remaining input for
+                    // every character — quadratic, a DoS on a legal
+                    // 64 KiB string inside a near-4 MiB import.
+                    let start = self.pos;
+                    while let Some(&b) = self.bytes.get(self.pos) {
+                        if !(0x20..0x80).contains(&b) || b == b'"' || b == b'\\' {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    // ASCII is valid UTF-8 by construction.
+                    let run = std::str::from_utf8(&self.bytes[start..self.pos])
                         .map_err(|_| PersistError::Parse("invalid utf-8".into()))?;
-                    let ch = rest
+                    out.push_str(run);
+                }
+                _ => {
+                    // Copy one UTF-8 char verbatim, decoded from a
+                    // bounded (<= 4-byte) window sized by its lead
+                    // byte — never the remaining input (see above).
+                    // The parser input is a `&str`, so the bytes are
+                    // valid UTF-8; the checks stay as defence.
+                    let len = match byte {
+                        0xC0..=0xDF => 2,
+                        0xE0..=0xEF => 3,
+                        0xF0..=0xF7 => 4,
+                        _ => return Err(PersistError::Parse("invalid utf-8".into())),
+                    };
+                    let slice = self
+                        .bytes
+                        .get(self.pos..self.pos + len)
+                        .ok_or_else(|| PersistError::Parse("unterminated string".into()))?;
+                    let ch = std::str::from_utf8(slice)
+                        .map_err(|_| PersistError::Parse("invalid utf-8".into()))?
                         .chars()
                         .next()
                         .ok_or_else(|| PersistError::Parse("unterminated string".into()))?;
-                    if (ch as u32) < 0x20 {
-                        return Err(PersistError::Parse("control char in string".into()));
-                    }
                     out.push(ch);
-                    self.pos += ch.len_utf8();
+                    self.pos += len;
                 }
             }
             if out.len() > 64 * 1024 {

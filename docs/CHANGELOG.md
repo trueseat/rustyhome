@@ -6,6 +6,55 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
+## [Unreleased]
+
+Integration increment wiring the post-0.4.0 core/Android/quality
+tracks end-to-end in the shell. No version bump, no permission
+change (exactly three declared, still no `INTERNET`); not
+device-verified yet.
+
+### Added
+
+- Gesture settings travel in backup: export writes the envelope's
+  optional `gestures` object, import applies it when present (an
+  older export without it leaves current gestures untouched), and
+  import undo restores the previous gestures. `gestures.txt` is
+  byte-compatible with 0.4.0 (core-owned types now).
+- The widget-rebind queue persists in `widget-rebind.json`:
+  saved before the first restore prompt and on every queue
+  mutation (including the in-flight spec while a bind runs, so a
+  crash mid-bind re-prompts it), cleared when empty, on undo and
+  on reset. Restarting reopens the prompt with placeholders; a
+  corrupt queue file is discarded whole with the layout untouched.
+- App shortcuts in unified search come from a platform sweep of
+  every app's enabled dynamic/manifest/pinned shortcuts (at
+  startup and on shortcut/profile/package events, coalesced per
+  event burst), replacing the previous set wholesale; pinned
+  placements still included. A sweep-cap truncation shows a
+  status note.
+
+### Changed
+
+- Locked Private Space hardening in the shell: profile
+  lock/pause/remove events drop that profile's cached
+  app/icon/shortcut rows immediately and re-list profiles, apps
+  and the shortcut sweep; locked private apps are not shown
+  (Apps, search, home/folder cells, widget placeholders) or
+  searchable, and a locked profile with a hidden entrypoint gets
+  no row in Settings' profile list.
+
+### Fixed
+
+- Search session narrowing no longer collapses duplicate app
+  entries (same app id, different labels) onto the first entry.
+- A pasted query with millions of repeated tokens no longer
+  overflows the search score (token cap + saturating arithmetic).
+- Search normalization folds Turkish dotted capital İ and the
+  Vietnamese horn vowels ơ/ư (including toned forms), so
+  "istanbul" matches "İstanbul" and "pho" matches "Phở".
+- Backup JSON decoding is no longer quadratic on long strings
+  (the parser revalidated the remaining input per character).
+
 ## [0.4.0] — 2026-12-17 (versionCode 400)
 
 Owner-feedback release: first on-device verdict on 0.3.0

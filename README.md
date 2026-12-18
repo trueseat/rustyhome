@@ -116,12 +116,15 @@ First signed release **0.2.0** (2026-12-15), live in the owner's
 F-Droid repository; **0.3.0** signed 2026-12-17 (M3 increment:
 gestures/custom actions, search extras, backup completion,
 drawer virtualization, accessibility follow-through, widget drag
-handles). **0.4.0** is in preparation, addressing the owner's
+handles). **0.4.0** shipped 2026-12-17, addressing the owner's
 first device feedback: home-screen pages, HOME always returning
 home, Apps+Search merged, Settings as an app, wallpaper fix,
 standard gestures — see [docs/CHANGELOG.md](docs/CHANGELOG.md)
 and the numbered [docs/DEVICE-TEST.md](docs/DEVICE-TEST.md)
-checklist (not device-verified yet). See
+checklist (not device-verified yet). Unreleased work since then
+(gestures in backup, persisted widget-rebind queue, shortcut
+sweep in search, locked-profile hardening) is listed under
+Unreleased in the changelog. See
 [docs/M3-PLAN.md](docs/M3-PLAN.md) for tracks and the status
 checklist, and [docs/M2-PLAN.md](docs/M2-PLAN.md) for the honest
 M2 state (WP1–WP5 landed, WP6 partial, WP7/WP8/WP9 in progress;

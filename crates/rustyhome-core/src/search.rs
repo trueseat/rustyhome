@@ -67,6 +67,12 @@ fn fold_char(ch: char, out: &mut String) {
         return;
     }
     for lower in ch.to_lowercase() {
+        // Lowercasing can itself produce combining marks (İ U+0130
+        // -> `i` + U+0307); drop those too, or the mark would fold
+        // to a space and split the word ("i stanbul").
+        if ('\u{0300}'..='\u{036f}').contains(&lower) {
+            continue;
+        }
         match lower {
             'a'..='z' | '0'..='9' => out.push(lower),
             'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ȁ' | 'ȃ' | 'ạ' | 'ả'
@@ -89,15 +95,15 @@ fn fold_char(ch: char, out: &mut String) {
             'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => out.push('l'),
             'ñ' | 'ń' | 'ņ' | 'ň' => out.push('n'),
             'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ǒ' | 'ȍ' | 'ȏ' | 'ọ' | 'ỏ'
-            | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' => {
+            | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' => {
                 out.push('o')
             }
             'œ' => out.push_str("oe"),
             'ŕ' | 'ŗ' | 'ř' | 'ȑ' | 'ȓ' => out.push('r'),
             'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => out.push('s'),
             'ţ' | 'ť' | 'ŧ' | 'ț' => out.push('t'),
-            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ụ' | 'ủ' | 'ứ' | 'ừ'
-            | 'ử' | 'ữ' | 'ự' => out.push('u'),
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ụ' | 'ủ' | 'ư' | 'ứ'
+            | 'ừ' | 'ử' | 'ữ' | 'ự' => out.push('u'),
             'ý' | 'ÿ' | 'ŷ' => out.push('y'),
             'þ' => out.push_str("th"),
             'ź' | 'ż' | 'ž' => out.push('z'),
@@ -588,6 +594,11 @@ pub struct SearchHit {
 /// exact-name tie against its own shortcut or a same-named folder.
 const EXTRA_KIND_PENALTY: i32 = 10;
 
+/// Most query tokens scored. Far beyond any typed query; caps the
+/// work and score a pasted query can cause (see
+/// `query_candidates_indexed`).
+const MAX_QUERY_TOKENS: usize = 64;
+
 struct IndexedEntry {
     target: SearchTarget,
     label_norm: String,
@@ -795,15 +806,47 @@ impl SearchIndex {
         frequency: Option<&FrequencyStore>,
         limit: usize,
     ) -> Vec<UnifiedSearchHit> {
+        self.query_candidates_indexed(query, candidates, include_extras, frequency, limit)
+            .into_iter()
+            .map(|(hit, _idx)| hit)
+            .collect()
+    }
+
+    /// [`SearchIndex::query_candidates`] plus each hit's entry
+    /// index. [`SearchSession`] narrowing must carry indices, not
+    /// targets: two entries can share one target (duplicate
+    /// enumeration of the same `AppId` under different labels), and
+    /// resolving a hit back to an entry by target would collapse
+    /// them onto the first entry and lose the others' matches.
+    fn query_candidates_indexed(
+        &self,
+        query: &str,
+        candidates: Option<&[usize]>,
+        include_extras: bool,
+        frequency: Option<&FrequencyStore>,
+        limit: usize,
+    ) -> Vec<(UnifiedSearchHit, usize)> {
         let normalized = normalize(query);
-        let tokens: Vec<&str> = normalized.split(' ').filter(|t| !t.is_empty()).collect();
+        // Cap the token count: a pasted multi-megabyte query must
+        // not overflow the i32 score (or scan unboundedly). Tokens
+        // past the cap are ignored, identically for fresh queries
+        // and session narrowing. `score_entry` also saturates.
+        let tokens: Vec<&str> = normalized
+            .split(' ')
+            .filter(|t| !t.is_empty())
+            .take(MAX_QUERY_TOKENS)
+            .collect();
         if tokens.is_empty() {
-            let mut hits: Vec<UnifiedSearchHit> = self
-                .drawer()
-                .into_iter()
-                .map(|app| UnifiedSearchHit {
-                    target: SearchTarget::App(app),
-                    score: 0,
+            // Drawer order = app entry order (indices 0..app_count).
+            let mut hits: Vec<(UnifiedSearchHit, usize)> = (0..self.app_count)
+                .map(|idx| {
+                    (
+                        UnifiedSearchHit {
+                            target: self.entries[idx].target.clone(),
+                            score: 0,
+                        },
+                        idx,
+                    )
                 })
                 .collect();
             if limit > 0 {
@@ -819,10 +862,10 @@ impl SearchIndex {
             }
             if let Some(mut score) = score_entry(entry, &tokens) {
                 if !entry.target.is_app() {
-                    score -= EXTRA_KIND_PENALTY;
+                    score = score.saturating_sub(EXTRA_KIND_PENALTY);
                 }
                 if let (Some(store), SearchTarget::App(app)) = (frequency, &entry.target) {
-                    score += store.bonus_for(app);
+                    score = score.saturating_add(store.bonus_for(app));
                 }
                 hits.push((score, idx));
             }
@@ -846,9 +889,14 @@ impl SearchIndex {
             hits.truncate(limit);
         }
         hits.into_iter()
-            .map(|(score, idx)| UnifiedSearchHit {
-                target: self.entries[idx].target.clone(),
-                score,
+            .map(|(score, idx)| {
+                (
+                    UnifiedSearchHit {
+                        target: self.entries[idx].target.clone(),
+                        score,
+                    },
+                    idx,
+                )
             })
             .collect()
     }
@@ -928,7 +976,7 @@ impl<'a> SearchSession<'a> {
             && self.last_candidates.is_some()
             && self.last_include_extras == include_extras;
         let hits = if can_narrow {
-            self.index.query_candidates(
+            self.index.query_candidates_indexed(
                 query,
                 self.last_candidates.as_deref(),
                 include_extras,
@@ -937,20 +985,14 @@ impl<'a> SearchSession<'a> {
             )
         } else {
             self.index
-                .query_candidates(query, None, include_extras, frequency, 0)
+                .query_candidates_indexed(query, None, include_extras, frequency, 0)
         };
-        // Remember the full (untruncated) candidate set for narrowing.
-        // Targets are unique per entry, so position lookup is exact.
-        self.last_candidates = Some(
-            hits.iter()
-                .filter_map(|hit| {
-                    self.index
-                        .entries
-                        .iter()
-                        .position(|e| e.target == hit.target)
-                })
-                .collect(),
-        );
+        // Remember the full (untruncated) candidate set for
+        // narrowing, as entry indices: targets are NOT unique per
+        // entry (duplicate AppId enumeration), so resolving hits
+        // back by target would collapse duplicates.
+        self.last_candidates = Some(hits.iter().map(|(_hit, idx)| *idx).collect());
+        let hits: Vec<UnifiedSearchHit> = hits.into_iter().map(|(hit, _idx)| hit).collect();
         self.last_query = normalized;
         self.last_include_extras = include_extras;
         let mut hits = hits;
@@ -964,7 +1006,11 @@ impl<'a> SearchSession<'a> {
 fn score_entry(entry: &IndexedEntry, tokens: &[&str]) -> Option<i32> {
     let mut total = 0i32;
     for token in tokens {
-        total += score_token(entry, token)?;
+        // Saturating: token count is capped in
+        // `query_candidates_indexed`, but the score must never wrap
+        // (panic in debug, exact match ranked last in release) even
+        // if a future caller passes more tokens.
+        total = total.saturating_add(score_token(entry, token)?);
     }
     // Whole-query bonuses for single-token exact/prefix label matches
     // are already in score_token; multi-token gets a small bonus when
@@ -982,7 +1028,7 @@ fn score_entry(entry: &IndexedEntry, tokens: &[&str]) -> Option<i32> {
             }
         }
         if in_order {
-            total += 50;
+            total = total.saturating_add(50);
         }
     }
     Some(total)

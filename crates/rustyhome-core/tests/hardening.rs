@@ -27,12 +27,12 @@
 //! - alias/frequency store properties under random operation
 //!   sequences (caps, atomic rejection, off-means-empty).
 //!
-//! Four `#[ignore]`d regression tests at the bottom (plus one
-//! ignored host perf harness) cover bugs found by this suite that
-//! live in `src/` (outside this
-//! track's file ownership). They assert the *desired* behaviour and
-//! currently fail; un-ignore them when the fixes land. Details are
-//! in each test's comment.
+//! Four regression tests at the bottom cover bugs found by this
+//! suite (duplicate-AppId session narrowing, i32 score overflow,
+//! normalize missing İ and Vietnamese ơ/ư, quadratic JSON string
+//! scan); they were `#[ignore]`d until the integration increment
+//! fixed `src/`, and now run as ordinary regressions. One host
+//! perf harness stays ignored. Details are in each test's comment.
 //!
 //! Zero dependencies, fixed seeds: every failure reproduces.
 
@@ -1198,11 +1198,12 @@ fn perf_search_host_320_apps() {
     );
 }
 
-// ---------- regression tests for bugs found in src/ (ignored) ----------
-// Each asserts the desired behaviour and currently fails. Un-ignore
-// when the fix lands; do not weaken the assertion to match the bug.
+// ---------- regression tests for bugs found in src/ ----------
+// Each asserted the desired behaviour while the bug was live
+// (#[ignore]d then); the integration increment fixed all four, so
+// they run un-ignored now. Do not weaken the assertions.
 
-/// BUG: `SearchSession` remembers candidates by target identity
+/// Was: `SearchSession` remembers candidates by target identity
 /// (`position(|e| e.target == hit.target)`), so two index entries
 /// with the same `AppId` (duplicate enumeration, different labels)
 /// collapse to the first entry. Narrowing then loses the second
@@ -1211,7 +1212,6 @@ fn perf_search_host_320_apps() {
 /// carry entry indices through `query_candidates`, or de-duplicate
 /// app entries in `build_with_extras` like shortcuts/folders.
 #[test]
-#[ignore = "bug in src/search.rs: duplicate AppId entries collapse in SearchSession narrowing"]
 fn regression_session_duplicate_app_entries() {
     let dup = app("com.example.dup", 0);
     let entries = vec![
@@ -1226,13 +1226,12 @@ fn regression_session_duplicate_app_entries() {
     assert_eq!(index.query("alpi", 0).len(), 1);
 }
 
-/// BUG: `score_entry` sums per-token scores into an `i32` with no
+/// Was: `score_entry` sums per-token scores into an `i32` with no
 /// token cap. A pasted query of ~2.2M repeated matching tokens
 /// overflows: panic in debug builds, wrapped negative score (exact
 /// match ranked last) in release. Fix direction: cap tokens/query
 /// length in `query_candidates`, or saturating-add the total.
 #[test]
-#[ignore = "bug in src/search.rs: unbounded token count overflows i32 score"]
 fn regression_huge_repeated_token_query_score_overflow() {
     let entries = vec![AppEntry::new(app("com.example.a", 0), "A")];
     let index = SearchIndex::build(&entries, DrawerSort::Alphabetical);
@@ -1241,7 +1240,7 @@ fn regression_huge_repeated_token_query_score_overflow() {
     assert!(hits[0].score > 0, "score wrapped: {}", hits[0].score);
 }
 
-/// BUG: `normalize` misses Turkish dotted capital İ (U+0130, whose
+/// Was: `normalize` misses Turkish dotted capital İ (U+0130, whose
 /// lowercase is `i` + combining dot U+0307, folded to `"i "` — so
 /// "İstanbul" becomes `"i stanbul"` and an "istanbul" query only
 /// fuzzy-matches) and the Vietnamese horn vowels ơ/ư (and their
@@ -1250,7 +1249,6 @@ fn regression_huge_repeated_token_query_score_overflow() {
 /// (drop U+0307 after it, or pre-map) and add ơ/ư families to the
 /// o/u arms in `fold_char`.
 #[test]
-#[ignore = "bug in src/search.rs: normalize misses İ and Vietnamese ơ/ư"]
 fn regression_normalize_turkish_and_vietnamese_horn_vowels() {
     assert_eq!(normalize("İstanbul"), "istanbul");
     assert_eq!(normalize("Phở Hưng"), "pho hung");
@@ -1266,7 +1264,6 @@ fn regression_normalize_turkish_and_vietnamese_horn_vowels() {
 /// (≤4-byte) window, or validate the input once up front (it is
 /// already `&str`).
 #[test]
-#[ignore = "bug in src/persist.rs: string() revalidates remaining input per char (quadratic)"]
 fn regression_parser_long_string_is_not_quadratic() {
     let mut text = envelope_with_unknown(&format!("\"{}\"", "a".repeat(64 * 1024)));
     text.push_str(&" ".repeat(MAX_IMPORT_BYTES - text.len()));

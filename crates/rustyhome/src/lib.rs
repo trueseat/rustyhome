@@ -18,13 +18,22 @@
 //! with opt-in, import undo snapshot, widget rebind queue/prompts,
 //! missing-app report). See docs/M3-PLAN.md and
 //! docs/BACKUP-FORMAT.md.
+//!
+//! Post-0.4.0 integration increment: core-owned gesture settings
+//! travel in backup export/import (and undo), the widget-rebind
+//! queue persists in `widget-rebind.json` across restarts, the
+//! platform shortcut sweep feeds unified search wholesale, and
+//! locked Private Space rows vanish from apps/search/profile UI
+//! immediately on profile events.
 
 use gpui::{
     div, img, point, prelude::*, px, rgb, rgba, AccessibleAction, App, Context, Div, ElementId,
     RenderImage, ScrollHandle, Toggled, Window, WindowBackgroundAppearance, WindowOptions,
 };
 use rustyhome_core::badges::BadgeCounts;
-use rustyhome_core::icon_cache::{DiskIconCache, IconKey, MemoryIconCache, DEFAULT_MEMORY_BUDGET};
+use rustyhome_core::icon_cache::{
+    DiskIconCache, IconKey, InvalidationEvent, MemoryIconCache, DEFAULT_MEMORY_BUDGET,
+};
 use rustyhome_core::model::{
     AppId, DrawerSort, FolderId, GridSpec, IconShape, Layout, Loc, Placement, ProfileId, Settings,
     ShortcutPlacement, WidgetPlacement,
@@ -33,7 +42,10 @@ use rustyhome_core::persist::atomic_write;
 use rustyhome_core::search::{
     AliasStore, FolderSearchEntry, FrequencyStore, SearchIndex, SearchTarget, ShortcutSearchEntry,
 };
-use rustyhome_core::{ExportOptions, ExportedWidget, ImportUndoSnapshot};
+use rustyhome_core::{
+    ExportOptions, ExportedWidget, GestureAction, GestureConfig, ImportUndoSnapshot,
+    WidgetRebindQueue,
+};
 use rustyhome_platform as platform;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -85,147 +97,20 @@ enum PressKind {
     Shortcut(ShortcutPlacement, Source),
 }
 
-/// An action a configurable home-screen gesture can trigger. Only
-/// actions that already exist elsewhere in the shell are mappable;
-/// no gesture can launch an arbitrary app or reach the network.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum GestureAction {
-    None,
-    OpenDrawer,
-    Notifications,
-    OpenSettings,
-    HomeOptions,
-    AddWidget,
-    NextPage,
-    PreviousPage,
-}
+// Gesture settings are core types (`rustyhome_core::GestureAction` /
+// `GestureConfig`): one definition for the settings UI, the
+// shell-local `gestures.txt` (byte-compatible `encode_text` /
+// `decode_text`), and the backup envelope's optional `gestures`
+// object. Only actions that already exist elsewhere in the shell
+// are mappable; no gesture can launch an arbitrary app or reach
+// the network. Recents/quick-switch stays a system gesture: a
+// third-party launcher cannot own it without an
+// AccessibilityService, which rustyhome deliberately lacks.
 
-impl GestureAction {
-    const ALL: [GestureAction; 8] = [
-        GestureAction::None,
-        GestureAction::OpenDrawer,
-        GestureAction::Notifications,
-        GestureAction::OpenSettings,
-        GestureAction::HomeOptions,
-        GestureAction::AddWidget,
-        GestureAction::NextPage,
-        GestureAction::PreviousPage,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            GestureAction::None => "Nothing",
-            GestureAction::OpenDrawer => "Open apps",
-            GestureAction::Notifications => "Notifications",
-            GestureAction::OpenSettings => "rustyhome Settings",
-            GestureAction::HomeOptions => "Home options",
-            GestureAction::AddWidget => "Add widget",
-            GestureAction::NextPage => "Next page",
-            GestureAction::PreviousPage => "Previous page",
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            GestureAction::None => "none",
-            GestureAction::OpenDrawer => "drawer",
-            GestureAction::Notifications => "notifications",
-            GestureAction::OpenSettings => "settings",
-            GestureAction::HomeOptions => "home-options",
-            GestureAction::AddWidget => "widgets",
-            GestureAction::NextPage => "next-page",
-            GestureAction::PreviousPage => "previous-page",
-        }
-    }
-
-    fn parse(text: &str) -> Option<GestureAction> {
-        // Legacy "search" (pre-0.4.0 separate Search surface) maps
-        // to the unified Apps surface.
-        if text.trim() == "search" {
-            return Some(GestureAction::OpenDrawer);
-        }
-        GestureAction::ALL
-            .into_iter()
-            .find(|action| action.as_str() == text.trim())
-    }
-
-    fn next(self) -> GestureAction {
-        let index = GestureAction::ALL
-            .iter()
-            .position(|action| *action == self)
-            .unwrap_or(0);
-        GestureAction::ALL[(index + 1) % GestureAction::ALL.len()]
-    }
-}
-
-/// Configurable home gestures. Core `Settings` has no gesture fields
-/// (and the core crate is out of scope for this track), so this is
-/// persisted shell-locally in a plain `gestures.txt` next to the
-/// layout file — same precedent as the onboarding-dismissed marker.
-/// Consequence: gestures are not part of layout export/import yet.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct GestureConfig {
-    swipe_up: GestureAction,
-    swipe_down: GestureAction,
-    double_tap_empty: GestureAction,
-    long_press_empty: GestureAction,
-}
-
-impl Default for GestureConfig {
-    fn default() -> Self {
-        // Standard launcher gestures (0.4.0 device feedback):
-        // up = Apps (search field on top), down = notifications,
-        // long-press empty = home options (pages/widgets/wallpaper).
-        // Recents/quick-switch stays a system gesture: a
-        // third-party launcher cannot own it without an
-        // AccessibilityService, which rustyhome deliberately lacks.
-        GestureConfig {
-            swipe_up: GestureAction::OpenDrawer,
-            swipe_down: GestureAction::Notifications,
-            double_tap_empty: GestureAction::None,
-            long_press_empty: GestureAction::HomeOptions,
-        }
-    }
-}
-
-impl GestureConfig {
-    fn encode(&self) -> String {
-        format!(
-            "swipe_up={}\nswipe_down={}\ndouble_tap_empty={}\nlong_press_empty={}\n",
-            self.swipe_up.as_str(),
-            self.swipe_down.as_str(),
-            self.double_tap_empty.as_str(),
-            self.long_press_empty.as_str(),
-        )
-    }
-
-    /// Unknown keys/values are ignored (defaults kept) so a file
-    /// written by a newer build never breaks an older one.
-    fn decode(text: &str) -> GestureConfig {
-        let mut config = GestureConfig::default();
-        for line in text.lines() {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let Some(action) = GestureAction::parse(value) else {
-                continue;
-            };
-            match key.trim() {
-                "swipe_up" => config.swipe_up = action,
-                "swipe_down" => config.swipe_down = action,
-                "double_tap_empty" => config.double_tap_empty = action,
-                "long_press_empty" => config.long_press_empty = action,
-                _ => {}
-            }
-        }
-        config
-    }
-}
-
-/// Shell-local preferences with no core `Settings` field (same
-/// precedent as `GestureConfig`): persisted in `shell-prefs.txt`
-/// next to the layout file, so they are not part of layout
-/// export/import yet.
+/// Shell-local preferences with no core `Settings` field:
+/// persisted in `shell-prefs.txt` next to the layout file, so
+/// they are not part of layout export/import yet. (Gestures used
+/// to be shell-local too; they are core-owned and exported now.)
 ///
 /// `reduce_motion` (audit G15): the platform bridge does not expose
 /// the system remove-animations / animator-duration-scale value to
@@ -250,7 +135,7 @@ impl ShellPrefs {
     }
 
     /// Unknown keys/values are ignored (defaults kept), like
-    /// `GestureConfig::decode`.
+    /// `GestureConfig::decode_text`.
     fn decode(text: &str) -> ShellPrefs {
         let mut prefs = ShellPrefs::default();
         for line in text.lines() {
@@ -696,6 +581,12 @@ struct AppInfo {
     label: String,
     managed: bool,
     quiet: bool,
+    /// Private Space profile (API 35+; false when unknown).
+    private: bool,
+    /// Locked Private Space. The bridge never enumerates these and
+    /// `reload_apps` drops any row carrying it, so this is false
+    /// for every stored app; kept so the drop is explicit.
+    locked: bool,
     version_code: i64,
     last_update_ms: i64,
 }
@@ -735,9 +626,81 @@ fn synthetic_info(label: &str) -> AppInfo {
         label: label.to_string(),
         managed: false,
         quiet: false,
+        private: false,
+        locked: false,
         version_code: 0,
         last_update_ms: 0,
     }
+}
+
+/// Whether a profile gets a row in the profile UI (Settings
+/// pause/resume list). A locked Private Space whose entrypoint the
+/// system hides must not be shown at all while locked; a locked
+/// profile with a visible entrypoint keeps its row (that row is
+/// the unlock affordance).
+fn profile_row_visible(profile: &platform::ProfileInfo) -> bool {
+    !(profile.is_locked && profile.is_entrypoint_hidden)
+}
+
+/// Map a platform shortcut sweep to search entries. The sweep is
+/// keyed by `(app_key, id)`; each entry resolves to an enumerated
+/// app by exact app key first, then by package+profile (the sweep
+/// key names the package's first launcher activity, which may not
+/// be the enumerated one). Entries whose app was not enumerated —
+/// locked Private Space above all — or whose profile is locked or
+/// quiet (paused work/clone shortcuts stay out of search until
+/// unpaused) are dropped, as are `(app, id)` duplicates of entries
+/// already in `seen` (pinned placements, which the caller inserts
+/// first so they win).
+fn sweep_search_entries(
+    sweep: &[platform::ShortcutEntry],
+    apps: &HashMap<AppId, AppInfo>,
+    profiles: &[platform::ProfileInfo],
+    seen: &mut HashSet<(AppId, String)>,
+) -> Vec<ShortcutSearchEntry> {
+    let profile_state = |profile_id: i32| {
+        profiles
+            .iter()
+            .find(|p| p.profile_id == profile_id)
+            .map(|p| (p.is_locked, p.is_quiet))
+    };
+    let mut out = Vec::new();
+    let mut seen_keys: HashSet<(&str, &str)> = HashSet::new();
+    for entry in sweep {
+        if !seen_keys.insert((entry.app_key.as_str(), entry.id.as_str())) {
+            continue;
+        }
+        if let Some((locked, quiet)) = profile_state(entry.profile_id) {
+            if locked || quiet {
+                continue;
+            }
+        }
+        let app = apps
+            .iter()
+            .find(|(_app, info)| info.key == entry.app_key)
+            .map(|(app, _info)| app.clone())
+            .or_else(|| {
+                apps.keys()
+                    .filter(|app| app.package == entry.package && app.profile.0 == entry.profile_id)
+                    .min_by(|a, b| a.class.cmp(&b.class))
+                    .cloned()
+            });
+        let Some(app) = app else {
+            continue;
+        };
+        if apps.get(&app).map(|info| info.locked).unwrap_or(true) {
+            continue;
+        }
+        if !seen.insert((app.clone(), entry.id.clone())) {
+            continue;
+        }
+        if let Ok(search_entry) =
+            ShortcutSearchEntry::new(app, entry.id.clone(), entry.label.clone())
+        {
+            out.push(search_entry);
+        }
+    }
+    out
 }
 
 pub struct Home {
@@ -815,8 +778,16 @@ pub struct Home {
     pending_rebind: Vec<ExportedWidget>,
     rebind_in_flight: Option<ExportedWidget>,
     rebind_prompt_open: bool,
+    /// `widget-rebind.json` next to the layout: the persisted
+    /// rebind queue, so a restart re-prompts instead of dropping
+    /// widgets awaiting restore.
+    rebind_path: Option<PathBuf>,
     widget_editor: Option<WidgetEditorState>,
     shortcut_cache: HashMap<AppId, Vec<platform::Shortcut>>,
+    /// Latest platform shortcut sweep, replaced wholesale on every
+    /// refresh (keyed by `(app_key, id)`); feeds unified search
+    /// alongside pinned placements. See `refresh_shortcut_sweep`.
+    sweep_shortcuts: Vec<platform::ShortcutEntry>,
     last_export_summary: Option<String>,
     announced_query: String,
     profile_change_pending: bool,
@@ -971,7 +942,7 @@ impl Home {
         let gestures = gestures_path
             .as_ref()
             .and_then(|path| std::fs::read_to_string(path).ok())
-            .map(|text| GestureConfig::decode(&text))
+            .map(|text| GestureConfig::decode_text(&text))
             .unwrap_or_default();
         let shell_prefs_path = files_dir.as_ref().map(|d| d.join("shell-prefs.txt"));
         let shell_prefs = shell_prefs_path
@@ -1039,6 +1010,35 @@ impl Home {
             },
             None => (false, Vec::new()),
         };
+        // Pending widget-rebind queue: restore it so a restart
+        // re-prompts instead of dropping widgets awaiting restore.
+        // A corrupt/hostile/future-version file is cleared and
+        // reported, never partially applied; the layout is
+        // untouched either way.
+        let rebind_path = files_dir.as_ref().map(|d| d.join("widget-rebind.json"));
+        let (pending_rebind, rebind_load_failed) = match rebind_path
+            .as_ref()
+            .map(|path| rustyhome_core::load_rebind_queue(path))
+        {
+            Some(Ok(Some(queue))) if !queue.is_empty() => (queue.widgets, false),
+            Some(Ok(Some(_))) => {
+                // Present-but-empty: "no file" is the single
+                // representation of nothing pending.
+                if let Some(path) = &rebind_path {
+                    let _ = rustyhome_core::clear_rebind_queue(path);
+                }
+                (Vec::new(), false)
+            }
+            Some(Ok(None)) | None => (Vec::new(), false),
+            Some(Err(e)) => {
+                log::error!("rustyhome: rebind queue unreadable ({e}); clearing");
+                if let Some(path) = &rebind_path {
+                    let _ = rustyhome_core::clear_rebind_queue(path);
+                }
+                (Vec::new(), true)
+            }
+        };
+        let rebind_prompt_open = !pending_rebind.is_empty();
         let config = platform::config_info();
 
         let mut home = Home {
@@ -1111,11 +1111,13 @@ impl Home {
             undo_available,
             undo_widget_ids,
             import_report: None,
-            pending_rebind: Vec::new(),
+            pending_rebind,
             rebind_in_flight: None,
-            rebind_prompt_open: false,
+            rebind_prompt_open,
+            rebind_path,
             widget_editor: None,
             shortcut_cache: HashMap::new(),
+            sweep_shortcuts: Vec::new(),
             last_export_summary: None,
             announced_query: String::new(),
             profile_change_pending: false,
@@ -1174,6 +1176,19 @@ impl Home {
                 }
                 let _ = std::fs::write(marker, b"1");
             }
+        }
+        // Shortcut sweep for search, after apps + layout are
+        // settled (pinned placements are part of the index).
+        home.refresh_shortcut_sweep();
+        if rebind_load_failed {
+            home.set_status(
+                "Saved widget restore list was unreadable and was discarded — layout unchanged",
+            );
+        } else if !home.pending_rebind.is_empty() {
+            home.set_status(format!(
+                "{} widget(s) still to restore from import",
+                home.pending_rebind.len()
+            ));
         }
         if home.settings.icon_pack.is_some() || !home.settings.icon_overrides.is_empty() {
             home.refresh_icons();
@@ -1264,6 +1279,142 @@ impl Home {
         }
     }
 
+    fn profile_is_locked(&self, profile: ProfileId) -> bool {
+        self.profiles
+            .iter()
+            .any(|p| p.profile_id == profile.0 && p.is_locked)
+    }
+
+    fn profile_is_quiet(&self, profile: ProfileId) -> bool {
+        self.profiles
+            .iter()
+            .any(|p| p.profile_id == profile.0 && p.is_quiet)
+    }
+
+    fn locked_profile_ids(&self) -> HashSet<i32> {
+        self.profiles
+            .iter()
+            .filter(|p| p.is_locked)
+            .map(|p| p.profile_id)
+            .collect()
+    }
+
+    /// Drop every cached row for one profile immediately (app,
+    /// icon, menu-shortcut and sweep rows), before any re-list:
+    /// a locked Private Space must vanish from Apps/search/home
+    /// at once, not whenever enumeration next succeeds. Layout
+    /// placements are kept (absence is not removal) but render
+    /// blank while the profile is locked; the disk icon cache is
+    /// left alone (hashed names, rebuilt on unlock).
+    fn drop_profile_rows(&mut self, profile: ProfileId) {
+        self.apps.retain(|app, _| app.profile != profile);
+        self.icons.retain(|app, _| app.profile != profile);
+        self.shortcut_cache.retain(|app, _| app.profile != profile);
+        self.sweep_shortcuts
+            .retain(|entry| entry.profile_id != profile.0);
+        self.mem_cache
+            .invalidate(&InvalidationEvent::ProfileRemoved { profile });
+        if self
+            .menu
+            .as_ref()
+            .and_then(|menu| menu.app.as_ref())
+            .map(|app| app.profile == profile)
+            .unwrap_or(false)
+        {
+            self.menu = None;
+        }
+        if self
+            .alias_edit
+            .as_ref()
+            .map(|app| app.profile == profile)
+            .unwrap_or(false)
+        {
+            self.alias_edit = None;
+            self.alias_text.clear();
+        }
+        self.rebuild_index();
+    }
+
+    /// Refresh the shortcut sweep from the platform and replace
+    /// the search shortcut set wholesale: the previous sweep is
+    /// discarded entirely (keyed by `(app_key, id)`, first row
+    /// wins), pinned placements still enter the index from the
+    /// layout, and the per-app menu cache is cleared because the
+    /// sweep is now authoritative (a later menu fetch repopulates
+    /// that one app with fresher rows, e.g. past a sweep cap).
+    /// Locked/quiet-profile rows are filtered here and again in
+    /// `rebuild_index`, so a profile state change that arrives
+    /// without a sweep still cannot leak them into search.
+    fn refresh_shortcut_sweep(&mut self) {
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        self.sweep_shortcuts = platform::list_all_shortcuts()
+            .into_iter()
+            .filter(|entry| seen.insert((entry.app_key.clone(), entry.id.clone())))
+            .filter(|entry| {
+                !self.profile_is_locked(ProfileId(entry.profile_id))
+                    && !self.profile_is_quiet(ProfileId(entry.profile_id))
+            })
+            .collect();
+        self.shortcut_cache.clear();
+        self.rebuild_index();
+    }
+
+    /// Persist the rebind queue after every mutation (import
+    /// apply, restore started/finished/skipped, skip-all, undo,
+    /// reset). The in-flight spec is included via
+    /// `WidgetRebindQueue::from_pending`, so a crash mid-bind
+    /// re-prompts that widget (at-least-once; the user can skip a
+    /// duplicate). An empty queue clears the file: "no file" is
+    /// the single representation of nothing pending. Returns
+    /// whether the queue is safely on disk (or cleared).
+    fn persist_rebind_queue(&mut self) -> bool {
+        let Some(path) = self.rebind_path.clone() else {
+            return true;
+        };
+        let result = WidgetRebindQueue::from_pending(
+            &self.pending_rebind,
+            self.rebind_in_flight.as_ref(),
+            now_unix(),
+        )
+        .and_then(|queue| {
+            if queue.is_empty() {
+                rustyhome_core::clear_rebind_queue(&path)
+            } else {
+                rustyhome_core::save_rebind_queue(&path, &queue)
+            }
+        });
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                log::error!("rustyhome: save rebind queue failed: {e}");
+                self.set_status("Could not save widget restore list");
+                false
+            }
+        }
+    }
+
+    /// Coalesced reload/sweep flush for platform-event bursts:
+    /// consecutive package/profile/shortcut events in one poll
+    /// batch set flags instead of each re-enumerating apps and
+    /// re-sweeping shortcuts; one flush runs before the next
+    /// unrelated event (so ordering against import/widget events
+    /// is preserved) and at the end of the batch.
+    fn flush_pending_reload(&mut self, reload: &mut bool, sweep: &mut bool) {
+        if *reload {
+            self.reload_apps();
+            self.prune_layout();
+        }
+        if *sweep {
+            self.refresh_shortcut_sweep();
+        }
+        if *reload {
+            self.pin_home_icons();
+            self.refresh_badges();
+        }
+        *reload = false;
+        *sweep = false;
+    }
+
     fn save(&mut self) {
         if let Some(path) = &self.layout_path {
             if let Err(e) = rustyhome_core::save_layout(path, &self.layout, &self.settings) {
@@ -1276,7 +1427,7 @@ impl Home {
 
     fn save_gestures(&mut self) {
         if let Some(path) = &self.gestures_path {
-            if let Err(e) = std::fs::write(path, self.gestures.encode()) {
+            if let Err(e) = std::fs::write(path, self.gestures.encode_text()) {
                 log::error!("rustyhome: save gestures failed: {e}");
                 self.set_status("Could not save gesture settings");
             }
@@ -1361,14 +1512,17 @@ impl Home {
     /// Non-primary profiles (work, Private Space, clone) as
     /// `(profile, paused, label)`, from `listProfiles` so a paused
     /// profile with no enumerated apps still gets a resume row.
-    /// Falls back to the app enumeration when the profile list is
-    /// unavailable (host build / older bridge).
+    /// A locked Private Space with a hidden entrypoint gets no
+    /// row at all (`profile_row_visible`). Falls back to the app
+    /// enumeration when the profile list is unavailable (host
+    /// build / older bridge); locked rows are never enumerated,
+    /// so the fallback cannot resurrect one.
     fn managed_profiles(&self) -> Vec<(ProfileId, bool, String)> {
         if !self.profiles.is_empty() {
             let mut profiles: Vec<(ProfileId, bool, String)> = self
                 .profiles
                 .iter()
-                .filter(|p| !p.is_primary)
+                .filter(|p| !p.is_primary && profile_row_visible(p))
                 .map(|p| {
                     (
                         ProfileId(p.profile_id),
@@ -1412,6 +1566,9 @@ impl Home {
                 self.refresh_profiles();
                 self.reload_apps();
                 self.prune_layout();
+                // Pause/resume changes sweep eligibility (quiet
+                // profiles contribute no shortcuts).
+                self.refresh_shortcut_sweep();
                 self.pin_home_icons();
                 self.set_status(if pending {
                     format!(
@@ -1476,6 +1633,16 @@ impl Home {
             Ok(entries) => {
                 let mut apps = HashMap::new();
                 for e in entries {
+                    // Locked Private Space is never enumerated by
+                    // the bridge; drop any row that claims to be
+                    // locked (or belongs to a locked profile)
+                    // anyway, so it cannot be shown or searched.
+                    if e.is_locked
+                        || (e.is_private && e.is_quiet)
+                        || self.profile_is_locked(ProfileId(e.profile_id))
+                    {
+                        continue;
+                    }
                     let Ok(app) =
                         AppId::new(e.package.clone(), e.class.clone(), ProfileId(e.profile_id))
                     else {
@@ -1486,6 +1653,8 @@ impl Home {
                         label: e.label,
                         managed: e.is_managed,
                         quiet: e.is_quiet,
+                        private: e.is_private,
+                        locked: e.is_locked,
                         version_code: e.version_code,
                         last_update_ms: e.last_update_ms,
                     };
@@ -1515,6 +1684,12 @@ impl Home {
                 apps.insert(settings_app(), synthetic_info("rustyhome Settings"));
                 apps.insert(apps_app(), synthetic_info("Apps"));
                 self.apps = apps;
+                // Cached icon/menu-shortcut rows for apps that are
+                // no longer enumerated (uninstalled, profile
+                // locked/removed) must not outlive the enumeration.
+                self.icons.retain(|app, _| self.apps.contains_key(app));
+                self.shortcut_cache
+                    .retain(|app, _| self.apps.contains_key(app));
                 self.rebuild_index();
             }
             Err(e) => {
@@ -1538,40 +1713,58 @@ impl Home {
             })
             .collect();
         self.aliases.apply_to_entries(&mut entries);
-        // Searchable shortcuts: pinned placements (labels known
-        // locally) plus shortcuts already fetched for app menus.
-        // Enumerating every app's shortcuts on each reload would be
-        // one JNI round-trip per app, so unpinned shortcuts enter
-        // search once their app menu has been opened; the core
-        // index drops shortcuts whose app was not enumerated, so a
-        // locked profile cannot leak back in.
+        // Searchable shortcuts, deduped by (app, id) in priority
+        // order: pinned placements (labels known locally), then
+        // the platform sweep (every enabled dynamic/manifest/
+        // pinned shortcut, replaced wholesale on refresh), then
+        // shortcuts fetched for app menus since the last sweep.
+        // Locked-profile rows are excluded at every layer, and
+        // the core index additionally drops shortcuts whose app
+        // was not enumerated, so a locked profile cannot leak
+        // back in through any of them.
         let mut shortcuts: Vec<ShortcutSearchEntry> = Vec::new();
+        let mut seen: HashSet<(AppId, String)> = HashSet::new();
+        let push_pinned = |sc: &ShortcutPlacement,
+                           shortcuts: &mut Vec<ShortcutSearchEntry>,
+                           seen: &mut HashSet<(AppId, String)>| {
+            if self.profile_is_locked(sc.app.profile) {
+                return;
+            }
+            if !seen.insert((sc.app.clone(), sc.shortcut_id.clone())) {
+                return;
+            }
+            if let Ok(entry) =
+                ShortcutSearchEntry::new(sc.app.clone(), sc.shortcut_id.clone(), sc.label.clone())
+            {
+                shortcuts.push(entry);
+            }
+        };
         for page in &self.layout.pages {
             for placement in page.cells.values() {
                 if let Placement::Shortcut(sc) = placement {
-                    if let Ok(entry) = ShortcutSearchEntry::new(
-                        sc.app.clone(),
-                        sc.shortcut_id.clone(),
-                        sc.label.clone(),
-                    ) {
-                        shortcuts.push(entry);
-                    }
+                    push_pinned(sc, &mut shortcuts, &mut seen);
                 }
             }
         }
         for placement in self.layout.dock.iter().flatten() {
             if let Placement::Shortcut(sc) = placement {
-                if let Ok(entry) = ShortcutSearchEntry::new(
-                    sc.app.clone(),
-                    sc.shortcut_id.clone(),
-                    sc.label.clone(),
-                ) {
-                    shortcuts.push(entry);
-                }
+                push_pinned(sc, &mut shortcuts, &mut seen);
             }
         }
+        shortcuts.extend(sweep_search_entries(
+            &self.sweep_shortcuts,
+            &self.apps,
+            &self.profiles,
+            &mut seen,
+        ));
         for (app, app_shortcuts) in &self.shortcut_cache {
+            if self.profile_is_locked(app.profile) || self.profile_is_quiet(app.profile) {
+                continue;
+            }
             for shortcut in app_shortcuts {
+                if !seen.insert((app.clone(), shortcut.id.clone())) {
+                    continue;
+                }
                 if let Ok(entry) = ShortcutSearchEntry::new(
                     app.clone(),
                     shortcut.id.clone(),
@@ -1680,10 +1873,11 @@ impl Home {
         let Some(info) = self.apps.get(app) else {
             return app.package.clone();
         };
-        let kind = if self
-            .profiles
-            .iter()
-            .any(|p| p.profile_id == app.profile.0 && p.is_private)
+        let kind = if info.private
+            || self
+                .profiles
+                .iter()
+                .any(|p| p.profile_id == app.profile.0 && p.is_private)
         {
             Some("private")
         } else if info.managed {
@@ -1747,7 +1941,10 @@ impl Home {
     fn open_menu(&mut self, kind: &PressKind) {
         match kind {
             PressKind::App(app, source) => {
-                let shortcuts = if is_synthetic(app) {
+                let shortcuts = if is_synthetic(app)
+                    || self.profile_is_locked(app.profile)
+                    || self.profile_is_quiet(app.profile)
+                {
                     Vec::new()
                 } else {
                     self.apps
@@ -1756,7 +1953,8 @@ impl Home {
                         .unwrap_or_default()
                 };
                 if !shortcuts.is_empty() {
-                    // Feed unified search (see rebuild_index).
+                    // Feed unified search until the next sweep
+                    // replaces the set wholesale (see rebuild_index).
                     self.shortcut_cache.insert(
                         app.clone(),
                         shortcuts
@@ -2178,15 +2376,74 @@ impl Home {
             self.home_held = held;
             changed = true;
         }
+        // Package/profile/shortcut events coalesce: a burst (app
+        // update + shortcuts + profile broadcast in one batch)
+        // re-enumerates apps and re-sweeps shortcuts once, not per
+        // event. The flush runs before the next unrelated event
+        // so ordering against import/widget events is preserved,
+        // and once more at the end of the batch.
+        let mut pending_reload = false;
+        let mut pending_sweep = false;
         for event in platform::poll_events() {
             log::info!("rustyhome: platform event {event}");
             let mut parts = event.split_whitespace();
-            match parts.next() {
+            let kind = parts.next();
+            let coalescible = matches!(
+                kind,
+                Some(
+                    "added"
+                        | "removed"
+                        | "changed"
+                        | "available"
+                        | "unavailable"
+                        | "profile_quiet"
+                        | "profile_available"
+                        | "profile_unavailable"
+                        | "profile_removed"
+                        | "shortcuts"
+                )
+            );
+            if !coalescible {
+                self.flush_pending_reload(&mut pending_reload, &mut pending_sweep);
+            }
+            match kind {
                 Some("added") | Some("removed") | Some("changed") | Some("available")
                 | Some("unavailable") => {
-                    self.reload_apps();
-                    self.prune_layout();
-                    self.pin_home_icons();
+                    // Package event: re-list apps and re-sweep
+                    // shortcuts (a removed/changed package's
+                    // shortcuts must leave search with it).
+                    pending_reload = true;
+                    pending_sweep = true;
+                    changed = true;
+                }
+                Some("profile_available") => {
+                    // Profile unlocked/resumed: re-list profiles
+                    // (via reload), apps and the shortcut sweep.
+                    let _profile = parts.next();
+                    pending_reload = true;
+                    pending_sweep = true;
+                    changed = true;
+                }
+                Some("profile_unavailable") | Some("profile_removed") => {
+                    // Profile locked/paused/removed: drop its
+                    // cached app/icon/shortcut rows immediately,
+                    // then re-list profiles/apps/sweep (a paused
+                    // work profile's apps come back enumerated as
+                    // quiet; a locked Private Space's do not).
+                    if let Some(profile) = parts.next().and_then(|v| v.parse::<i32>().ok()) {
+                        self.drop_profile_rows(ProfileId(profile));
+                    }
+                    pending_reload = true;
+                    pending_sweep = true;
+                    changed = true;
+                }
+                Some("shortcuts_sweep_truncated") => {
+                    // A sweep cap was hit; search holds the first
+                    // shortcuts only. Status note only — no
+                    // shortcut data is logged or shown.
+                    self.set_status(
+                        "Too many app shortcuts to list them all — search shows the first ones",
+                    );
                     changed = true;
                 }
                 Some("home_intent") => {
@@ -2206,7 +2463,20 @@ impl Home {
                     self.font_scale = config.font_scale;
                     self.night_mode = config.night;
                     self.accessibility_enabled = platform::accessibility_enabled();
+                    // If a profile locked/unlocked while we were
+                    // away and its broadcast was missed, catch up
+                    // now: newly locked rows drop immediately,
+                    // then apps/sweep re-list.
+                    let locked_before = self.locked_profile_ids();
                     self.refresh_profiles();
+                    let locked_after = self.locked_profile_ids();
+                    if locked_before != locked_after {
+                        for profile in locked_after.difference(&locked_before) {
+                            self.drop_profile_rows(ProfileId(*profile));
+                        }
+                        pending_reload = true;
+                        pending_sweep = true;
+                    }
                     changed = true;
                 }
                 Some("config_changed") => {
@@ -2231,9 +2501,8 @@ impl Home {
                     let quiet = parts.next() == Some("1");
                     let pending = parts.next() == Some("pending");
                     self.refresh_profiles();
-                    self.reload_apps();
-                    self.prune_layout();
-                    self.pin_home_icons();
+                    pending_reload = true;
+                    pending_sweep = true;
                     // The toggle already announced the immediate
                     // outcome; here only announce a pending change
                     // completing, to avoid double-speaking.
@@ -2250,14 +2519,16 @@ impl Home {
                     changed = true;
                 }
                 Some("shortcuts") => {
-                    // shortcuts <pkg> <profileId>: drop cached
-                    // shortcuts for that app; they re-enter search
-                    // next time its menu fetches them.
+                    // shortcuts <pkg> <profileId>: that app's
+                    // shortcuts changed. Drop its menu-cached rows
+                    // now and re-sweep; the sweep replaces the
+                    // search shortcut set wholesale.
                     let pkg = parts.next().unwrap_or("");
                     let profile: i32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                     self.shortcut_cache
                         .retain(|app, _| !(app.package == pkg && app.profile.0 == profile));
                     self.rebuild_index();
+                    pending_sweep = true;
                     changed = true;
                 }
                 Some("badges") => {
@@ -2273,6 +2544,9 @@ impl Home {
                     self.pending_widget = None;
                     self.pending_pin_widget = false;
                     if let Some(spec) = self.rebind_in_flight.take() {
+                        // Queue mutation (in-flight spec skipped):
+                        // persist what remains before prompting.
+                        self.persist_rebind_queue();
                         self.set_status(format!(
                             "Widget restore skipped: {}",
                             spec.provider_package
@@ -2357,6 +2631,7 @@ impl Home {
                 _ => {}
             }
         }
+        self.flush_pending_reload(&mut pending_reload, &mut pending_sweep);
         changed
     }
 
@@ -2691,10 +2966,18 @@ impl Home {
                 return;
             }
         }
+        if self.profile_is_locked(sc.app.profile) {
+            self.set_status("Shortcut app not available (profile locked)");
+            return;
+        }
         let Some(info) = self.apps.get(&sc.app) else {
             self.set_status("Shortcut app not available");
             return;
         };
+        if info.quiet {
+            self.set_status(format!("{} is paused (profile off)", info.label));
+            return;
+        }
         let key = info.key.clone();
         match platform::launch_shortcut(&key, &sc.shortcut_id) {
             Ok(()) => {
@@ -2752,6 +3035,9 @@ impl Home {
         // page. The spec is consumed either way; failure is
         // reported, never silently dropped.
         if let Some(spec) = self.rebind_in_flight.take() {
+            // Spec consumed either way: persist the remaining
+            // queue before reporting/prompting for the next one.
+            self.persist_rebind_queue();
             let placed = self.place_rebound_widget(id, &spec);
             match placed {
                 Ok(page) => {
@@ -3023,7 +3309,9 @@ impl Home {
         } else {
             private.clone()
         };
-        let options = ExportOptions::excluding_profiles(excluded);
+        // Gestures always travel: they name no profile or package,
+        // so Private Space exclusion never filters them.
+        let options = ExportOptions::excluding_profiles(excluded).with_gestures(self.gestures);
         let preview = match rustyhome_core::preview_export(
             &self.layout,
             &self.settings,
@@ -3113,10 +3401,11 @@ impl Home {
     /// trusted) and apply it with an undo snapshot persisted first.
     /// On any error the current layout is untouched.
     fn import_from_text(&mut self, text: &str) {
-        let prepared = match rustyhome_core::prepare_import(
+        let prepared = match rustyhome_core::prepare_import_with_gestures(
             &self.layout,
             &self.settings,
             &self.aliases,
+            Some(self.gestures),
             text,
             now_unix(),
         ) {
@@ -3131,10 +3420,11 @@ impl Home {
                             .drain(..)
                             .map(|w| ExportedWidget::from_placement(&w))
                             .collect();
-                        let undo = match ImportUndoSnapshot::capture(
+                        let undo = match ImportUndoSnapshot::capture_with_gestures(
                             &self.layout,
                             &self.settings,
                             &self.aliases,
+                            Some(self.gestures),
                             now_unix(),
                         ) {
                             Ok(undo) => undo,
@@ -3149,6 +3439,9 @@ impl Home {
                                 settings,
                                 aliases: AliasStore::new(),
                                 widgets,
+                                // Bare layout carries no gestures:
+                                // current ones stay untouched.
+                                gestures: None,
                                 exported_at_unix: None,
                                 envelope_version: 0,
                             },
@@ -3218,9 +3511,21 @@ impl Home {
         self.layout = bundle.layout;
         self.settings = bundle.settings;
         self.aliases = bundle.aliases;
+        // Gestures replace wholesale only when the envelope
+        // carried them; an older export (None) leaves the current
+        // ones untouched, never reset to defaults.
+        if let Some(gestures) = bundle.gestures {
+            self.gestures = gestures;
+            self.save_gestures();
+        }
         self.page = 0;
         self.pending_rebind = bundle.widgets;
         self.rebind_in_flight = None;
+        // Persist the queue before prompting, so a restart (or a
+        // crash before the first prompt) re-prompts instead of
+        // dropping the widgets. An empty queue clears any queue
+        // a previous import left behind.
+        let rebind_saved = self.persist_rebind_queue();
         self.rebind_prompt_open = !self.pending_rebind.is_empty();
         self.save_aliases();
         self.rebuild_index();
@@ -3238,6 +3543,12 @@ impl Home {
             report_lines.push(format!(
                 "{widget_count} widget(s) to restore — rustyhome will prompt for each;                  placeholders mark their places until then."
             ));
+            if !rebind_saved {
+                report_lines.push(
+                    "Warning: the widget restore list could not be saved;                      restarting rustyhome before restoring may lose it."
+                        .to_string(),
+                );
+            }
         }
         if self.undo_available {
             report_lines.push("Undo is available in Settings until dismissed.".to_string());
@@ -3278,6 +3589,9 @@ impl Home {
                 return;
             }
         };
+        // Read before into_parts consumes the snapshot. None
+        // (snapshot from an older build) leaves gestures as-is.
+        let restored_gestures = snapshot.gestures();
         let (layout, settings, aliases) = snapshot.into_parts();
         let restored_ids: HashSet<i32> = layout.widgets.iter().map(|w| w.app_widget_id).collect();
         for widget in &self.layout.widgets {
@@ -3289,10 +3603,16 @@ impl Home {
         self.layout = layout;
         self.settings = settings;
         self.aliases = aliases;
+        if let Some(gestures) = restored_gestures {
+            self.gestures = gestures;
+            self.save_gestures();
+        }
         self.page = 0;
         self.pending_rebind.clear();
         self.rebind_in_flight = None;
         self.rebind_prompt_open = false;
+        // Undo supersedes the queue: clear its persisted file.
+        self.persist_rebind_queue();
         self.import_report = None;
         self.undo_available = false;
         self.undo_widget_ids.clear();
@@ -3351,6 +3671,7 @@ impl Home {
             .map(|p| p.profile_serial);
         let Some(serial) = serial else {
             self.pending_rebind.remove(0);
+            self.persist_rebind_queue();
             self.set_status(format!(
                 "Cannot restore {}: profile {} is not on this device",
                 spec.provider_package, spec.profile.0
@@ -3385,10 +3706,15 @@ impl Home {
                 self.pending_widget = Some((id, provider));
                 self.rebind_in_flight = Some(spec);
                 self.rebind_prompt_open = false;
+                // Persist with the in-flight spec included
+                // (from_pending puts it back at the head), so a
+                // crash mid-bind re-prompts this widget.
+                self.persist_rebind_queue();
                 self.set_status("Setting up widget…");
             }
             Err(e) => {
                 self.pending_rebind.remove(0);
+                self.persist_rebind_queue();
                 self.set_status(format!("Cannot restore {}: {e}", spec.provider_package));
                 self.rebind_prompt_open = !self.pending_rebind.is_empty();
             }
@@ -3413,7 +3739,8 @@ impl Home {
         let ch = self.cell_h();
         let mut spec = String::new();
         for w in &self.layout.widgets {
-            let visible = visible_screen && w.page == self.page;
+            let visible =
+                visible_screen && w.page == self.page && !self.profile_is_locked(w.profile);
             let x = 16.0 + w.col as f32 * cw + self.page_offset + 4.0;
             let y = self.grid_top() + w.row as f32 * ch + 4.0;
             let width = w.span_cols as f32 * cw - 8.0;
@@ -3483,7 +3810,14 @@ impl Home {
             .layout
             .folders
             .get(&id)
-            .map(|f| f.items.iter().take(4).cloned().collect())
+            .map(|f| {
+                f.items
+                    .iter()
+                    .filter(|app| !self.profile_is_locked(app.profile))
+                    .take(4)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         let mut mini = div()
             .size(px(size))
@@ -3838,6 +4172,19 @@ impl Home {
         h: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let locked = match placement {
+            Placement::App(app) => self.profile_is_locked(app.profile),
+            Placement::Shortcut(sc) => self.profile_is_locked(sc.app.profile),
+            Placement::Folder(_) => false,
+        };
+        if locked {
+            return div()
+                .id(ElementId::Name(
+                    format!("locked-cell-{}", source_tag(Source::Home(loc))).into(),
+                ))
+                .w(px(w))
+                .h(px(h));
+        }
         let cell = match placement {
             Placement::App(app) => self.app_cell(
                 app,
@@ -4984,6 +5331,7 @@ impl Home {
                     this.pending_rebind.clear();
                     this.rebind_in_flight = None;
                     this.rebind_prompt_open = false;
+                    this.persist_rebind_queue();
                     this.import_report = None;
                     this.layout = seed_layout(&this.apps);
                     this.page = 0;
@@ -5579,7 +5927,11 @@ impl Home {
                     "rebind-detail",
                     format!(
                         "{} · page {} · column {} · row {} · {} by {} cells · {remaining} widget(s) remaining. Restoring may ask for system confirmation.",
-                        spec.provider_package,
+                        if self.profile_is_locked(spec.profile) {
+                            "Widget in a locked profile"
+                        } else {
+                            &spec.provider_package
+                        },
                         spec.page + 1,
                         spec.col + 1,
                         spec.row + 1,
@@ -5605,6 +5957,7 @@ impl Home {
                 |this, _cx| {
                     if !this.pending_rebind.is_empty() {
                         let skipped = this.pending_rebind.remove(0);
+                        this.persist_rebind_queue();
                         this.set_status(format!(
                             "Widget restore skipped: {}",
                             skipped.provider_package
@@ -5620,6 +5973,7 @@ impl Home {
                 |this, _cx| {
                     this.pending_rebind.clear();
                     this.rebind_prompt_open = false;
+                    this.persist_rebind_queue();
                     this.set_status("Widget restore skipped");
                 },
             ))
@@ -5791,7 +6145,17 @@ impl Home {
     fn render_folder_overlay(&self, id: FolderId, cx: &mut Context<Self>) -> Div {
         let folder = self.layout.folders.get(&id);
         let name = folder.map(|f| f.name.clone()).unwrap_or_default();
-        let items: Vec<AppId> = folder.map(|f| f.items.clone()).unwrap_or_default();
+        // Locked-profile items are not shown (placement kept in
+        // the layout for unlock, absent from the folder view).
+        let items: Vec<AppId> = folder
+            .map(|f| {
+                f.items
+                    .iter()
+                    .filter(|app| !self.profile_is_locked(app.profile))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         let cols = self.layout.grid.cols.max(4);
         let cw = (self.viewport.0 - 64.0) / cols as f32;
         let renaming = self.rename_folder == Some(id);
@@ -6632,7 +6996,7 @@ impl Render for Home {
             let cw = self.cell_w();
             let ch = self.cell_h();
             for w in &self.layout.widgets {
-                if w.page != self.page {
+                if w.page != self.page || self.profile_is_locked(w.profile) {
                     continue;
                 }
                 root = root.child(
@@ -6660,7 +7024,7 @@ impl Render for Home {
             let cw = self.cell_w();
             let ch = self.cell_h();
             for spec in &self.pending_rebind {
-                if spec.page != self.page {
+                if spec.page != self.page || self.profile_is_locked(spec.profile) {
                     continue;
                 }
                 root = root.child(
@@ -6932,7 +7296,7 @@ mod tests {
             double_tap_empty: GestureAction::OpenSettings,
             long_press_empty: GestureAction::AddWidget,
         };
-        assert_eq!(GestureConfig::decode(&config.encode()), config);
+        assert_eq!(GestureConfig::decode_text(&config.encode_text()), config);
         // Standard launcher defaults (0.4.0).
         let default = GestureConfig::default();
         assert_eq!(default.swipe_up, GestureAction::OpenDrawer);
@@ -6941,14 +7305,14 @@ mod tests {
         assert_eq!(default.long_press_empty, GestureAction::HomeOptions);
         // Legacy separate-Search configs map to unified Apps.
         assert_eq!(
-            GestureConfig::decode("swipe_up=search\n").swipe_up,
+            GestureConfig::decode_text("swipe_up=search\n").swipe_up,
             GestureAction::OpenDrawer
         );
     }
 
     #[test]
     fn gesture_config_decode_ignores_unknown() {
-        let config = GestureConfig::decode(
+        let config = GestureConfig::decode_text(
             "swipe_up=bogus\nfuture_key=drawer\nswipe_down=next-page\ngarbage line\n",
         );
         assert_eq!(config.swipe_up, GestureAction::OpenDrawer);
@@ -7189,5 +7553,109 @@ mod tests {
         // Stale page index clamps instead of mislabelling.
         let edge = drag_edge(390.0, 400.0, 9, 3).unwrap();
         assert_eq!(edge.label, "Release to add a new page");
+    }
+
+    fn profile_info(
+        profile_id: i32,
+        is_private: bool,
+        is_quiet: bool,
+        is_locked: bool,
+        is_entrypoint_hidden: bool,
+    ) -> platform::ProfileInfo {
+        platform::ProfileInfo {
+            profile_id,
+            profile_serial: profile_id as i64 + 100,
+            is_managed: false,
+            is_quiet,
+            is_primary: profile_id == 0,
+            is_private,
+            is_locked,
+            is_entrypoint_hidden,
+        }
+    }
+
+    #[test]
+    fn profile_row_hidden_only_when_locked_and_entrypoint_hidden() {
+        // Locked + entrypoint hidden: no row at all.
+        assert!(!profile_row_visible(&profile_info(
+            12, true, true, true, true
+        )));
+        // Locked with a visible entrypoint: row is the unlock path.
+        assert!(profile_row_visible(&profile_info(
+            12, true, true, true, false
+        )));
+        // Unlocked private, paused work, personal: rows shown.
+        assert!(profile_row_visible(&profile_info(
+            12, true, false, false, true
+        )));
+        assert!(profile_row_visible(&profile_info(
+            10, false, true, false, false
+        )));
+        assert!(profile_row_visible(&profile_info(
+            0, false, false, false, false
+        )));
+    }
+
+    fn sweep_entry(
+        app_key: &str,
+        id: &str,
+        package: &str,
+        profile_id: i32,
+    ) -> platform::ShortcutEntry {
+        platform::ShortcutEntry {
+            app_key: app_key.into(),
+            id: id.into(),
+            label: format!("{package} {id}"),
+            app_label: package.into(),
+            package: package.into(),
+            profile_id,
+            profile_serial: profile_id as i64 + 100,
+            rank: 0,
+            is_dynamic: true,
+            is_manifest: false,
+            is_pinned: false,
+            is_managed: false,
+            is_private: profile_id == 12,
+        }
+    }
+
+    #[test]
+    fn sweep_entries_resolve_dedupe_and_drop_locked_or_quiet() {
+        let mail = AppId::new("a.mail", "a.mail.Main", ProfileId::PERSONAL).unwrap();
+        let work = AppId::new("a.work", "a.work.Main", ProfileId(10)).unwrap();
+        let mut apps: HashMap<AppId, AppInfo> = HashMap::new();
+        let mut info = synthetic_info("Mail");
+        info.key = "a.mail/a.mail.Main@100".into();
+        apps.insert(mail.clone(), info);
+        let mut info = synthetic_info("Work");
+        info.key = "a.work/a.work.Main@110".into();
+        info.quiet = true;
+        apps.insert(work.clone(), info);
+        let profiles = vec![
+            profile_info(0, false, false, false, false),
+            profile_info(10, false, true, false, false), // paused work
+            profile_info(12, true, true, true, true),    // locked private
+        ];
+        let sweep = vec![
+            // Exact app-key match.
+            sweep_entry("a.mail/a.mail.Main@100", "compose", "a.mail", 0),
+            // Duplicate (app_key, id): dropped.
+            sweep_entry("a.mail/a.mail.Main@100", "compose", "a.mail", 0),
+            // Package+profile fallback (different activity key).
+            sweep_entry("a.mail/a.mail.Other@100", "search", "a.mail", 0),
+            // Paused work profile: out of search until unpaused.
+            sweep_entry("a.work/a.work.Main@110", "chat", "a.work", 10),
+            // Locked private profile, app not enumerated: dropped.
+            sweep_entry("a.secret/a.secret.Main@112", "vault", "a.secret", 12),
+            // Unknown package: dropped.
+            sweep_entry("a.gone/a.gone.Main@100", "x", "a.gone", 0),
+        ];
+        // A pinned placement already seen wins over the sweep row.
+        let mut seen: HashSet<(AppId, String)> =
+            [(mail.clone(), "search".to_string())].into_iter().collect();
+        let entries = sweep_search_entries(&sweep, &apps, &profiles, &mut seen);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].app, mail);
+        assert_eq!(entries[0].shortcut_id, "compose");
     }
 }
