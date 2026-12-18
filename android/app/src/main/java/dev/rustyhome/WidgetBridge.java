@@ -362,11 +362,19 @@ public final class WidgetBridge {
     }
 
     private static long serialFor(UserManager um, UserHandle user) {
+        long serial = 0;
         try {
-            return um != null && user != null ? um.getSerialNumberForUser(user) : 0;
+            serial = um != null && user != null ? um.getSerialNumberForUser(user) : 0;
         } catch (Exception e) {
-            return 0;
+            serial = 0;
         }
+        // Same synthetic negative fallback as LauncherBridge: a
+        // non-primary profile reporting 0 would collide with the
+        // primary profile in provider keys.
+        if (serial == 0 && user != null && !user.equals(Process.myUserHandle())) {
+            return -(Math.abs((long) profileId(user)) + 1L);
+        }
+        return serial;
     }
 
     private static String providerKey(ComponentName provider, long profileSerial) {
@@ -474,8 +482,10 @@ public final class WidgetBridge {
 
     /**
      * All widget providers in every LauncherApps profile (personal,
-     * work, private space as exposed), sorted by label.
-     * See class doc for the wire format.
+     * work, private space as exposed), sorted by label. A locked
+     * Private Space profile is skipped without querying it: its
+     * provider labels/previews would reveal its apps. See class
+     * doc for the wire format.
      */
     public static String listProviders(Activity activity) {
         LauncherApps launcherApps =
@@ -485,6 +495,9 @@ public final class WidgetBridge {
         UserManager um = userManager(activity);
         List<ProviderRow> rows = new ArrayList<>();
         for (UserHandle profile : launcherApps.getProfiles()) {
+            if (LauncherBridge.isLockedProfile(activity, launcherApps, profile)) {
+                continue;
+            }
             long serial = serialFor(um, profile);
             int pid = profileId(profile);
             List<AppWidgetProviderInfo> providers;

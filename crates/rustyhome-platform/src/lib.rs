@@ -25,6 +25,13 @@ pub struct AppEntry {
     pub is_managed: bool,
     /// Profile is paused / in quiet mode.
     pub is_quiet: bool,
+    /// Private Space profile (API 35+; false when unknown).
+    pub is_private: bool,
+    /// Locked Private Space. The bridge never enumerates apps
+    /// from a locked profile, so this is false for every listed
+    /// app; it is parsed (and derived from private+quiet) so a
+    /// row that somehow carries it can be dropped shell-side.
+    pub is_locked: bool,
     /// 0 if unknown (e.g. installed only in another profile).
     pub version_code: i64,
     /// Last update time in epoch ms; 0 if unknown.
@@ -39,6 +46,83 @@ pub struct AppEntry {
 pub struct Shortcut {
     pub id: String,
     pub label: String,
+}
+
+/// Caps for the shortcut sweep, mirrored from LauncherBridge.
+/// The parser enforces them again so a malformed/hostile wire
+/// string cannot flood the search index.
+pub const MAX_SHORTCUTS_PER_APP: usize = 20;
+pub const MAX_SHORTCUT_SWEEP_ENTRIES: usize = 1024;
+
+/// One shortcut from the search sweep ([`list_all_shortcuts`]):
+/// an enabled dynamic/manifest/pinned shortcut of a launchable
+/// app in a non-quiet profile. Locked Private Space and paused
+/// work/clone profiles contribute no entries. Launch with
+/// `launch_shortcut(&entry.app_key, &entry.id)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutEntry {
+    /// App key (`pkg/class@serial`, as in [`AppEntry::key`]) of
+    /// the package's first launcher activity; treat as opaque.
+    pub app_key: String,
+    pub id: String,
+    pub label: String,
+    pub app_label: String,
+    pub package: String,
+    pub profile_id: i32,
+    pub profile_serial: i64,
+    pub rank: i32,
+    pub is_dynamic: bool,
+    pub is_manifest: bool,
+    pub is_pinned: bool,
+    pub is_managed: bool,
+    pub is_private: bool,
+}
+
+/// Parse `listAllShortcuts` output. Malformed lines are skipped,
+/// `(app_key, id)` duplicates keep the first row, and the
+/// per-app/total caps are enforced. Row order is preserved
+/// (bridge sorts by profile serial, package, rank).
+pub fn parse_shortcut_sweep(raw: &str) -> Vec<ShortcutEntry> {
+    let mut out: Vec<ShortcutEntry> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut per_app: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for line in raw.lines() {
+        if out.len() >= MAX_SHORTCUT_SWEEP_ENTRIES {
+            break;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 11 || parts[0].is_empty() || parts[1].is_empty() {
+            continue;
+        }
+        let app_key = parts[0].to_string();
+        let id = parts[1].to_string();
+        if !seen.insert((app_key.clone(), id.clone())) {
+            continue;
+        }
+        let count = per_app.entry(app_key.clone()).or_insert(0);
+        if *count >= MAX_SHORTCUTS_PER_APP {
+            continue;
+        }
+        *count += 1;
+        let num = |i: usize| parts[i].trim().parse::<i64>().unwrap_or(0);
+        let kind = num(8);
+        out.push(ShortcutEntry {
+            app_key,
+            id,
+            label: parts[2].to_string(),
+            app_label: parts[3].to_string(),
+            package: parts[4].to_string(),
+            profile_id: num(5) as i32,
+            profile_serial: num(6),
+            rank: num(7) as i32,
+            is_dynamic: kind & 1 != 0,
+            is_manifest: kind & 2 != 0,
+            is_pinned: kind & 4 != 0,
+            is_managed: parts[9].trim() == "1",
+            is_private: parts[10].trim() == "1",
+        });
+    }
+    out
 }
 
 /// One app-widget provider, as enumerated by the widget bridge.
@@ -86,6 +170,14 @@ pub struct Insets {
 /// known on API 35+ (LauncherUserInfo user type); below that it is
 /// false and a non-primary profile is reported as managed, matching
 /// the Java heuristic. Private Space itself is an API 35+ feature.
+///
+/// A locked Private Space profile still appears here (so the shell
+/// can offer an unlock entrypoint) with `is_locked`, but none of
+/// its apps/shortcuts/widgets/badges are enumerated anywhere.
+/// When `is_entrypoint_hidden` is also set, the shell must not
+/// show even the entrypoint while locked. A paused work/clone
+/// profile is `is_quiet` but not `is_locked`: its apps stay
+/// listed, its shortcuts stay out of search until unpaused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProfileInfo {
     pub profile_id: i32,
@@ -94,6 +186,13 @@ pub struct ProfileInfo {
     pub is_quiet: bool,
     pub is_primary: bool,
     pub is_private: bool,
+    /// Locked Private Space (private + quiet), or a quiet
+    /// non-primary profile whose type could not be determined on
+    /// API 35+ (fail-closed: treated as locked for enumeration).
+    pub is_locked: bool,
+    /// System config says hide the Private Space entrypoint
+    /// while locked. Only ever true for a private profile.
+    pub is_entrypoint_hidden: bool,
 }
 
 /// Display configuration from `LauncherBridge.configInfo`.
@@ -153,13 +252,20 @@ pub fn parse_profiles(raw: &str) -> Vec<ProfileInfo> {
                     .unwrap_or(0)
             };
             let flag = |i: usize| parts.get(i).map(|v| v.trim() == "1").unwrap_or(false);
+            let is_private = flag(5);
+            let is_quiet = flag(3);
             Some(ProfileInfo {
                 profile_id: num(0) as i32,
                 profile_serial: num(1),
                 is_managed: flag(2),
-                is_quiet: flag(3),
+                is_quiet,
                 is_primary: flag(4),
-                is_private: flag(5),
+                is_private,
+                // Derived as well as parsed, so an older bridge
+                // without the locked column still reports a
+                // locked Private Space correctly.
+                is_locked: flag(6) || (is_private && is_quiet),
+                is_entrypoint_hidden: is_private && flag(7),
             })
         })
         .collect()
@@ -632,8 +738,9 @@ mod android_impl {
     /// rendered at 144px circle-masked. Sorted by label (case-insensitive).
     /// Wire format from Java, one app per line, tab-separated:
     /// `key, label, package, base64-png-icon, class, profileId,
-    ///  profileSerial, isManaged, isQuiet, versionCode, lastUpdateMs`
-    /// (trailing fields default if absent).
+    ///  profileSerial, isManaged, isQuiet, versionCode, lastUpdateMs,
+    ///  isPrivate, isLocked` (trailing fields default if absent).
+    /// Apps of a locked Private Space profile are never listed.
     pub fn load_apps() -> Result<Vec<AppEntry>, String> {
         let raw = call_string_activity(jni::jni_str!("listApps"))?;
         let mut apps = Vec::new();
@@ -653,6 +760,10 @@ mod android_impl {
                 profile_serial: parse_i64(6),
                 is_managed: get(7) == "1",
                 is_quiet: get(8) == "1",
+                is_private: get(11) == "1",
+                // Derived too: private+quiet is locked even if
+                // an older bridge omitted the column.
+                is_locked: get(12) == "1" || (get(11) == "1" && get(8) == "1"),
                 version_code: parse_i64(9),
                 last_update_ms: parse_i64(10),
                 icon_png: b64_decode(get(3)),
@@ -754,8 +865,10 @@ mod android_impl {
         status(call_string_activity_str(jni::jni_str!("uninstall"), key))
     }
 
-    /// App shortcuts for an app key, in rank order. Empty if none, if
-    /// the key is unknown, or if we are not the default launcher.
+    /// App shortcuts for an app key, in rank order (enabled only,
+    /// capped per app). Empty if none, if the key is unknown, if
+    /// we are not the default launcher, or if the app's profile
+    /// is quiet (paused work/clone, locked Private Space).
     pub fn shortcuts(key: &str) -> Vec<Shortcut> {
         let raw = match call_string_activity_str(jni::jni_str!("shortcuts"), key) {
             Ok(raw) => raw,
@@ -774,6 +887,25 @@ mod android_impl {
                 })
             })
             .collect()
+    }
+
+    /// Shortcut sweep for search: every enabled dynamic/manifest/
+    /// pinned shortcut of every launchable app in every non-quiet
+    /// profile (one `getShortcuts` query per package+profile in
+    /// Java, failure-isolated, capped per app and in total; a cap
+    /// hit queues a `shortcuts_sweep_truncated` event). Locked
+    /// Private Space and paused work/clone profiles contribute
+    /// nothing and are not queried. Empty when we are not the
+    /// default launcher. Call after [`load_apps`] on startup and
+    /// whenever a `shortcuts` / `profile_available` /
+    /// `profile_unavailable` / package event arrives; the result
+    /// replaces the previous sweep wholesale. Launch an entry
+    /// with `launch_shortcut(&entry.app_key, &entry.id)`.
+    pub fn list_all_shortcuts() -> Vec<ShortcutEntry> {
+        match call_string_activity(jni::jni_str!("listAllShortcuts")) {
+            Ok(raw) => parse_shortcut_sweep(&raw),
+            Err(_) => Vec::new(),
+        }
     }
 
     pub fn launch_shortcut(key: &str, shortcut_id: &str) -> Result<(), String> {
@@ -819,7 +951,14 @@ mod android_impl {
     /// `config_changed <fontScale> <uiMode> <night>`, or `home_intent`
     /// (explicit MAIN+HOME / MAIN+LAUNCHER intent — HOME button or our
     /// own icon; reset to the home surface. Never sent on plain
-    /// resume, and pin-confirmation intents never produce it).
+    /// resume, and pin-confirmation intents never produce it), or
+    /// `profile_available <profileId>` / `profile_unavailable
+    /// <profileId>` / `profile_removed <profileId>` (profile
+    /// unlock/lock/pause broadcasts: re-list apps, profiles and
+    /// the shortcut sweep; on unavailable also drop every cached
+    /// app/shortcut row for that profile — a locked Private Space
+    /// must vanish from search and home immediately), or
+    /// `shortcuts_sweep_truncated` (a sweep cap was hit).
     pub fn poll_events() -> Vec<String> {
         match call_string_activity(jni::jni_str!("pollEvents")) {
             Ok(raw) => raw
@@ -1290,6 +1429,9 @@ mod stub {
     pub fn shortcuts(_key: &str) -> Vec<Shortcut> {
         Vec::new()
     }
+    pub fn list_all_shortcuts() -> Vec<ShortcutEntry> {
+        Vec::new()
+    }
     pub fn launch_shortcut(_key: &str, _shortcut_id: &str) -> Result<(), String> {
         Err("not Android".into())
     }
@@ -1418,12 +1560,76 @@ mod tests {
         assert_eq!(profiles.len(), 3);
         assert!(profiles[0].is_primary && !profiles[0].is_private);
         assert!(profiles[1].is_managed && profiles[1].is_quiet);
+        assert!(!profiles[1].is_locked, "paused work is not locked");
         assert!(profiles[2].is_private && !profiles[2].is_managed);
+        assert!(!profiles[2].is_locked, "unlocked private space");
         // Older bridge without the private column defaults to false.
         let old = parse_profiles("0\t0\t0\t0\t1\n");
         assert_eq!(old.len(), 1);
         assert!(!old[0].is_private);
         assert!(parse_profiles("").is_empty());
+    }
+
+    #[test]
+    fn profiles_parse_locked_and_entrypoint_hidden() {
+        // Locked private, entrypoint hidden.
+        let locked = parse_profiles("12\t13\t0\t1\t0\t1\t1\t1\n");
+        assert!(locked[0].is_locked && locked[0].is_entrypoint_hidden);
+        // Locked is derived from private+quiet for an older bridge
+        // without the locked/hidden columns.
+        let derived = parse_profiles("12\t13\t0\t1\t0\t1\n");
+        assert!(derived[0].is_locked && !derived[0].is_entrypoint_hidden);
+        // Fail-closed unknown-type quiet profile: bridge sets
+        // locked without private.
+        let unknown = parse_profiles("14\t15\t1\t1\t0\t0\t1\t0\n");
+        assert!(unknown[0].is_locked && !unknown[0].is_private);
+        // Entrypoint-hidden is forced off for non-private rows.
+        let work = parse_profiles("10\t11\t1\t0\t0\t0\t0\t1\n");
+        assert!(!work[0].is_entrypoint_hidden && !work[0].is_locked);
+    }
+
+    #[test]
+    fn shortcut_sweep_parses_kinds_and_profiles() {
+        let raw = concat!(
+            "a.a/a.a.Main@0\tid1\tNew chat\tChat\ta.a\t0\t0\t0\t3\t0\t0\n",
+            "b.b/b.b.Main@11\tid2\tWork doc\tDocs\tb.b\t10\t11\t1\t4\t1\t0\n",
+            "c.c/c.c.Main@13\tid3\tSecret\tVault\tc.c\t12\t13\t0\t2\t0\t1\n",
+        );
+        let entries = parse_shortcut_sweep(raw);
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].is_dynamic && entries[0].is_manifest && !entries[0].is_pinned);
+        assert!(entries[1].is_pinned && entries[1].is_managed && entries[1].profile_id == 10);
+        assert!(entries[2].is_manifest && entries[2].is_private);
+        assert_eq!(entries[0].app_label, "Chat");
+        assert!(parse_shortcut_sweep("").is_empty());
+    }
+
+    #[test]
+    fn shortcut_sweep_dedupes_caps_and_skips_malformed() {
+        let mut raw = String::new();
+        // Duplicate (app_key, id) keeps the first row.
+        raw.push_str("a.a/a.a.Main@0\tid0\tFirst\tA\ta.a\t0\t0\t0\t1\t0\t0\n");
+        raw.push_str("a.a/a.a.Main@0\tid0\tDupe\tA\ta.a\t0\t0\t1\t1\t0\t0\n");
+        // Malformed / empty-id rows are skipped.
+        raw.push_str("too\tfew\n");
+        raw.push_str("a.a/a.a.Main@0\t\tNoId\tA\ta.a\t0\t0\t0\t1\t0\t0\n");
+        // Per-app cap.
+        for i in 1..(MAX_SHORTCUTS_PER_APP + 5) {
+            raw.push_str(&format!(
+                "a.a/a.a.Main@0\tid{i}\tL{i}\tA\ta.a\t0\t0\t{i}\t1\t0\t0\n"
+            ));
+        }
+        let entries = parse_shortcut_sweep(&raw);
+        assert_eq!(entries.len(), MAX_SHORTCUTS_PER_APP);
+        assert_eq!(entries[0].label, "First");
+        // Total cap across many apps.
+        let mut big = String::new();
+        for app in 0..(MAX_SHORTCUT_SWEEP_ENTRIES + 10) {
+            big.push_str(&format!(
+                "p{app}.x/p{app}.x.Main@0\tid\tL\tA\tp{app}.x\t0\t0\t0\t1\t0\t0\n"
+            ));
+        }
+        assert_eq!(parse_shortcut_sweep(&big).len(), MAX_SHORTCUT_SWEEP_ENTRIES);
     }
 
     #[test]
