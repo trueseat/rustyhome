@@ -607,6 +607,199 @@ const DRAG_EDGE_DROP: f32 = 24.0;
 /// affordance, so the drop zone is discoverable before it arms.
 const DRAG_EDGE_HINT: f32 = 56.0;
 
+/// Small anchored context-menu popup (owner feedback: long-press
+/// menus took the whole screen). App/shortcut/folder-icon, widget
+/// and home-options menus render as a compact card next to the
+/// long-pressed item over a light scrim; only large lists
+/// (folder contents, Apps, Settings, pickers) and decision/input
+/// dialogs (agent prompt, alias editor, pin/rebind prompts) keep
+/// the full-width sheet. Longer menus scroll inside the popup.
+const POPUP_W: f32 = 320.0;
+const POPUP_MARGIN: f32 = 12.0;
+const POPUP_GAP: f32 = 8.0;
+/// Popup height cap as a fraction of the viewport height.
+const POPUP_MAX_H_FRAC: f32 = 0.62;
+/// Below this much room on both sides of the anchor (a widget
+/// spanning most of the screen) the popup centres instead of
+/// squeezing into a sliver next to the anchor.
+const POPUP_MIN_SIDE_H: f32 = 160.0;
+
+/// On-screen rect of the item a context menu belongs to (grid or
+/// dock cell, widget rect, or a finger-sized box around a touch
+/// point in the drawer/folder where no cell geometry is known).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct AnchorRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl AnchorRect {
+    fn point(pos: (f32, f32)) -> AnchorRect {
+        AnchorRect {
+            x: pos.0 - 28.0,
+            y: pos.1 - 28.0,
+            w: 56.0,
+            h: 56.0,
+        }
+    }
+
+    fn contains(&self, pos: (f32, f32)) -> bool {
+        pos.0 >= self.x && pos.0 < self.x + self.w && pos.1 >= self.y && pos.1 < self.y + self.h
+    }
+
+    fn is_finite(&self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.w.is_finite() && self.h.is_finite()
+    }
+}
+
+/// Where a context-menu popup goes. Exactly one of `top` (below
+/// the anchor, or centred when there is no usable anchor) and
+/// `bottom` (above the anchor) is set: anchoring by the bottom
+/// edge lets a short menu hug the icon above it instead of
+/// floating at a distance guessed from its estimated height,
+/// while `max_h` still clamps it inside the safe area.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct PopupPlacement {
+    x: f32,
+    w: f32,
+    max_h: f32,
+    top: Option<f32>,
+    bottom: Option<f32>,
+}
+
+impl PopupPlacement {
+    /// Approximate occupied rect (height is the cap, so the real
+    /// card may be shorter): used to keep pan-scrolling of the
+    /// menu list to pans that start on the popup, not the scrim.
+    fn bounds(&self, viewport_h: f32) -> AnchorRect {
+        let y = match (self.top, self.bottom) {
+            (Some(top), _) => top,
+            (None, Some(bottom)) => (viewport_h - bottom - self.max_h).max(0.0),
+            (None, None) => 0.0,
+        };
+        AnchorRect {
+            x: self.x,
+            y,
+            w: self.w,
+            h: self.max_h,
+        }
+    }
+}
+
+/// Place a popup of estimated height `estimated_h` near
+/// `anchor`, clamped to the viewport safe area (`safe_top` /
+/// `safe_bottom` are the system insets). Prefers below the
+/// anchor, flips above when below cannot fit the estimate and
+/// above has more room, and centres when there is no anchor
+/// (screen-reader opening from the drawer/folder) or the anchor
+/// leaves no usable room on either side. Pure so the clamp/flip
+/// rules are unit-tested.
+fn popup_placement(
+    anchor: Option<AnchorRect>,
+    viewport: (f32, f32),
+    safe_top: f32,
+    safe_bottom: f32,
+    estimated_h: f32,
+) -> PopupPlacement {
+    let vw = if viewport.0.is_finite() && viewport.0 > 0.0 {
+        viewport.0
+    } else {
+        400.0
+    };
+    let vh = if viewport.1.is_finite() && viewport.1 > 0.0 {
+        viewport.1
+    } else {
+        800.0
+    };
+    let safe_top = if safe_top.is_finite() {
+        safe_top.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_bottom = if safe_bottom.is_finite() {
+        safe_bottom.max(0.0)
+    } else {
+        0.0
+    };
+    let mut top_limit = safe_top + POPUP_MARGIN;
+    let mut bottom_limit = vh - safe_bottom - POPUP_MARGIN;
+    if bottom_limit <= top_limit {
+        // Degenerate insets/viewport: fall back to plain margins.
+        top_limit = POPUP_MARGIN.min(vh / 2.0);
+        bottom_limit = (vh - POPUP_MARGIN).max(top_limit);
+    }
+    let w = POPUP_W.min(vw - 2.0 * POPUP_MARGIN).max(0.0);
+    let max_h_cap = (vh * POPUP_MAX_H_FRAC)
+        .min(bottom_limit - top_limit)
+        .max(0.0);
+    let estimated_h = if estimated_h.is_finite() && estimated_h > 0.0 {
+        estimated_h.min(max_h_cap)
+    } else {
+        max_h_cap
+    };
+    let clamp_x = |center_x: f32| {
+        let hi = (vw - POPUP_MARGIN - w).max(POPUP_MARGIN);
+        (center_x - w / 2.0).clamp(POPUP_MARGIN, hi)
+    };
+    let centred = |x: f32| PopupPlacement {
+        x,
+        w,
+        max_h: max_h_cap,
+        top: Some(
+            ((vh - estimated_h) / 2.0)
+                .clamp(top_limit, (bottom_limit - estimated_h).max(top_limit)),
+        ),
+        bottom: None,
+    };
+    let Some(anchor) = anchor.filter(|a| a.is_finite()) else {
+        return centred(clamp_x(vw / 2.0));
+    };
+    let x = clamp_x(anchor.x + anchor.w / 2.0);
+    let below_top = anchor.y + anchor.h + POPUP_GAP;
+    let below_space = bottom_limit - below_top;
+    let above_bottom_edge = anchor.y - POPUP_GAP;
+    let above_space = above_bottom_edge - top_limit;
+    if below_space < POPUP_MIN_SIDE_H && above_space < POPUP_MIN_SIDE_H {
+        // Anchor spans most of the screen (large widget): a
+        // centred card is more usable than a sliver beside it.
+        return centred(x);
+    }
+    if below_space >= estimated_h || below_space >= above_space {
+        PopupPlacement {
+            x,
+            w,
+            max_h: below_space.min(max_h_cap).max(0.0),
+            top: Some(below_top.max(top_limit)),
+            bottom: None,
+        }
+    } else {
+        PopupPlacement {
+            x,
+            w,
+            max_h: above_space.min(max_h_cap).max(0.0),
+            top: None,
+            // Distance from the viewport bottom; clamped so the
+            // card's bottom edge never enters the bottom inset.
+            bottom: Some((vh - above_bottom_edge).max(vh - bottom_limit)),
+        }
+    }
+}
+
+/// Whether a tap on the scrim may dismiss the overlay. The press
+/// that opened the overlay (long press, options button, swipe)
+/// must not dismiss it again on release: only a tap whose
+/// press-down started after the overlay opened counts. A tap
+/// with no recorded press-down (screen-reader activation) may
+/// dismiss; the Close row and Back remain available regardless.
+fn scrim_tap_dismisses(opened_at: Option<Instant>, tap_down_at: Option<Instant>) -> bool {
+    match (opened_at, tap_down_at) {
+        (Some(opened), Some(down)) => down > opened,
+        _ => true,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Screen {
     Home,
@@ -839,6 +1032,16 @@ fn topmost_modal(flags: ModalFlags) -> Option<ModalLayer> {
     } else {
         None
     }
+}
+
+/// Layers that render as a small anchored popup instead of a
+/// full-width sheet (see `POPUP_W`). Everything else — folder
+/// contents, decision/input dialogs — keeps the sheet.
+fn is_popup_layer(layer: ModalLayer) -> bool {
+    matches!(
+        layer,
+        ModalLayer::Menu | ModalLayer::WidgetMenu | ModalLayer::HomeOptions
+    )
 }
 
 /// Apps/Search section summary heading: result count plus, while
@@ -1481,6 +1684,10 @@ struct Menu {
     shortcut: Option<ShortcutPlacement>,
     source: Source,
     shortcuts: Vec<platform::Shortcut>,
+    /// Rect of the long-pressed item the popup anchors to;
+    /// `None` (screen-reader opening from drawer/folder, where
+    /// no cell geometry is known) centres the popup.
+    anchor: Option<AnchorRect>,
 }
 
 #[derive(Clone)]
@@ -1749,6 +1956,20 @@ pub struct Home {
     menu_scroll: ScrollHandle,
     reset_armed: bool,
     home_options: bool,
+    /// Touch point the home-options popup anchors to (long-press
+    /// empty space / swipe / double-tap position).
+    home_options_anchor: Option<AnchorRect>,
+    /// When the current overlay layer first rendered (or was
+    /// explicitly reopened), and the last recorded press-down:
+    /// together they stop the opening press from dismissing the
+    /// overlay via the scrim on release (`scrim_tap_dismisses`).
+    overlay_opened_at: Option<Instant>,
+    last_tap_down_at: Option<Instant>,
+    last_modal_layer: Option<ModalLayer>,
+    /// Bounds of the popup rendered last frame, for gating
+    /// menu-list pan scrolling to the popup itself. A cell
+    /// because popup render takes `&self` (like drawer geometry).
+    popup_bounds: std::cell::Cell<Option<AnchorRect>>,
     last_drop_at: Option<Instant>,
     // Touch-delivery diagnostics (local display only).
     diag: VecDeque<String>,
@@ -2139,6 +2360,11 @@ impl Home {
             menu_scroll: ScrollHandle::new(),
             reset_armed: false,
             home_options: false,
+            home_options_anchor: None,
+            overlay_opened_at: None,
+            last_tap_down_at: None,
+            last_modal_layer: None,
+            popup_bounds: std::cell::Cell::new(None),
             last_drop_at: None,
             diag: VecDeque::new(),
             diag_seq: 0,
@@ -2964,7 +3190,9 @@ impl Home {
         self.sync_wallpaper_offset();
     }
 
-    fn run_gesture_action(&mut self, action: GestureAction) {
+    /// `anchor` is the touch point that triggered the gesture,
+    /// used to place the home-options popup next to it.
+    fn run_gesture_action(&mut self, action: GestureAction, anchor: Option<(f32, f32)>) {
         match action {
             GestureAction::None => {}
             GestureAction::OpenDrawer => self.open_drawer(),
@@ -2974,7 +3202,12 @@ impl Home {
                 }
             }
             GestureAction::OpenSettings => self.screen = Screen::Settings,
-            GestureAction::HomeOptions => self.home_options = true,
+            GestureAction::HomeOptions => {
+                self.home_options = true;
+                self.home_options_anchor = anchor.map(AnchorRect::point);
+                self.overlay_opened_at = Some(Instant::now());
+                self.menu_scroll.set_offset(point(px(0.0), px(0.0)));
+            }
             GestureAction::AddWidget => {
                 self.open_widgets();
             }
@@ -3089,13 +3322,18 @@ impl Home {
 
     /// The scrollable list a touch pan starting at `pos` drives,
     /// if any: the topmost modal's list when a modal is open
-    /// (menu/widget-menu panels), else the current screen's list.
+    /// (the popup menus), else the current screen's list.
     /// On Home only the agent-cards strip is a list; the rest of
-    /// Home is gesture territory.
+    /// Home is gesture territory. A pan starting on the scrim
+    /// around a popup drives nothing — the popup is small now,
+    /// so swiping empty space must not scroll its list.
     fn current_list_kind(&self, pos: (f32, f32)) -> Option<ListKind> {
         match topmost_modal(self.modal_flags()) {
-            Some(ModalLayer::Menu) | Some(ModalLayer::WidgetMenu) => {
-                return Some(ListKind::Menu);
+            Some(layer) if is_popup_layer(layer) => {
+                return match self.popup_bounds.get() {
+                    Some(bounds) if !bounds.contains(pos) => None,
+                    _ => Some(ListKind::Menu),
+                };
             }
             Some(_) => return None,
             None => {}
@@ -3489,7 +3727,9 @@ impl Home {
         }
     }
 
-    fn open_menu(&mut self, kind: &PressKind) {
+    fn open_menu(&mut self, kind: &PressKind, anchor: Option<AnchorRect>) {
+        self.overlay_opened_at = Some(Instant::now());
+        self.menu_scroll.set_offset(point(px(0.0), px(0.0)));
         match kind {
             PressKind::App(app, source) => {
                 let shortcuts = if is_synthetic(app)
@@ -3525,6 +3765,7 @@ impl Home {
                     shortcut: None,
                     source: *source,
                     shortcuts,
+                    anchor,
                 });
             }
             PressKind::Folder(id, source) => {
@@ -3541,6 +3782,7 @@ impl Home {
                     shortcut: None,
                     source: *source,
                     shortcuts: Vec::new(),
+                    anchor,
                 });
             }
             PressKind::Shortcut(sc, source) => {
@@ -3551,7 +3793,149 @@ impl Home {
                     shortcut: Some(sc.clone()),
                     source: *source,
                     shortcuts: Vec::new(),
+                    anchor,
                 });
+            }
+        }
+    }
+
+    /// Anchor rect for a menu opened on `kind`: the exact cell
+    /// rect on home/dock, else a finger-sized box around the
+    /// touch point (drawer/folder), else `None` (screen-reader
+    /// opening with no known geometry — popup centres).
+    fn anchor_for_kind(&self, kind: &PressKind, pos: Option<(f32, f32)>) -> Option<AnchorRect> {
+        let source = match kind {
+            PressKind::App(_, source)
+            | PressKind::Folder(_, source)
+            | PressKind::Shortcut(_, source) => *source,
+        };
+        match source {
+            Source::Home(loc) => Some(self.cell_rect(loc)),
+            Source::Drawer | Source::Folder(_) => pos.map(AnchorRect::point),
+        }
+    }
+
+    /// On-screen rect of a home/dock cell, matching render and
+    /// `loc_at` geometry (including the page-slide offset).
+    fn cell_rect(&self, loc: Loc) -> AnchorRect {
+        match loc {
+            Loc::Home { col, row, .. } => AnchorRect {
+                x: 16.0 + col as f32 * self.cell_w() + self.page_offset,
+                y: self.grid_top() + row as f32 * self.cell_h(),
+                w: self.cell_w(),
+                h: self.cell_h(),
+            },
+            Loc::Dock { slot } => {
+                let slot_w = (self.viewport.0 - 32.0) / self.layout.grid.dock_slots as f32;
+                AnchorRect {
+                    x: 16.0 + slot as f32 * slot_w,
+                    y: self.dock_top(),
+                    w: slot_w,
+                    h: DOCK_H,
+                }
+            }
+        }
+    }
+
+    /// On-screen rect of a placed widget (same geometry as the
+    /// native overlay sync and the placeholder).
+    fn widget_rect(&self, widget: &WidgetPlacement) -> AnchorRect {
+        AnchorRect {
+            x: 16.0 + widget.col as f32 * self.cell_w() + self.page_offset,
+            y: self.grid_top() + widget.row as f32 * self.cell_h(),
+            w: widget.span_cols as f32 * self.cell_w(),
+            h: widget.span_rows as f32 * self.cell_h(),
+        }
+    }
+
+    fn popup_placement_for(&self, anchor: Option<AnchorRect>, estimated_h: f32) -> PopupPlacement {
+        popup_placement(
+            anchor,
+            self.viewport,
+            self.insets.top,
+            self.insets.bottom,
+            estimated_h,
+        )
+    }
+
+    /// Rough height of the app/shortcut/folder menu, for the
+    /// popup above/below decision only (the card sizes to its
+    /// content up to the placement cap and scrolls past it).
+    /// Rows are 48dp plus the 4dp gap; long labels may wrap, so
+    /// this can underestimate — the cap and scrolling absorb it.
+    fn menu_estimated_h(&self, menu: &Menu) -> f32 {
+        // Title, Move (tap destination), Close.
+        let mut rows = 3.0;
+        if let Some(app) = &menu.app {
+            // Each shortcut gets a launch row and a pin row.
+            rows += menu.shortcuts.len() as f32 * 2.0;
+            if !is_synthetic(app) {
+                rows += 3.0; // icon override, app info, uninstall
+            }
+            rows += 1.5; // current-aliases label + edit row
+            rows += match menu.source {
+                Source::Drawer => 1.0,
+                Source::Home(Loc::Dock { .. }) => 2.0,
+                Source::Home(Loc::Home { page, .. }) => {
+                    if page > 0 {
+                        3.0
+                    } else {
+                        2.0
+                    }
+                }
+                Source::Folder(_) => 4.0,
+            };
+            if app.profile != ProfileId::PERSONAL {
+                rows += 1.0; // pause/resume profile
+            }
+        }
+        if menu.shortcut.is_some() {
+            rows += 1.0;
+            if matches!(menu.source, Source::Home(_)) {
+                rows += 1.0;
+            }
+        }
+        if menu.folder.is_some() {
+            rows += 2.0;
+            if matches!(menu.source, Source::Home(_)) {
+                rows += 1.0;
+            }
+        }
+        rows * 52.0 + 24.0
+    }
+
+    /// Tap on the scrim around an overlay: dismiss exactly the
+    /// topmost layer, mirroring `handle_back` for that layer.
+    /// The agent approval prompt is the exception — a capability
+    /// decision needs an explicit Allow/Deny (Back denies), so
+    /// an outside tap must not decide it.
+    fn dismiss_overlay_scrim(&mut self, layer: ModalLayer) {
+        if !scrim_tap_dismisses(self.overlay_opened_at, self.last_tap_down_at) {
+            self.diag(format!(
+                "scrim tap ignored for {layer:?}: opening press release"
+            ));
+            return;
+        }
+        self.diag(format!("scrim tap dismisses {layer:?}"));
+        match layer {
+            ModalLayer::AgentPrompt => {}
+            ModalLayer::HomeOptions => self.home_options = false,
+            ModalLayer::AliasEditor => {
+                self.alias_edit = None;
+                self.alias_text.clear();
+                platform::hide_keyboard();
+            }
+            ModalLayer::RebindPrompt => self.rebind_prompt_open = false,
+            ModalLayer::PinPrompt => {
+                platform::decline_pin();
+                self.pin_prompt = None;
+            }
+            ModalLayer::WidgetMenu => self.widget_menu = None,
+            ModalLayer::Menu => self.menu = None,
+            ModalLayer::Folder => {
+                self.open_folder = None;
+                self.rename_folder = None;
+                platform::hide_keyboard();
             }
         }
     }
@@ -4213,6 +4597,8 @@ impl Home {
                     if let Some(id) = parts.next().and_then(|v| v.parse::<i32>().ok()) {
                         self.close_widget_editor();
                         self.widget_menu = Some(id);
+                        self.overlay_opened_at = Some(Instant::now());
+                        self.menu_scroll.set_offset(point(px(0.0), px(0.0)));
                         changed = true;
                     }
                 }
@@ -4614,12 +5000,13 @@ impl Home {
         if pan.fired || pan.blocked.is_some() {
             return;
         }
-        let (dx, dy, drawer_at_top, scroll_kind, scroll_start_offset) = (
+        let (dx, dy, drawer_at_top, scroll_kind, scroll_start_offset, pan_start) = (
             pan.dx,
             pan.dy,
             pan.drawer_at_top,
             pan.scroll_kind,
             pan.scroll_start_offset,
+            pan.start,
         );
         let ms = pan.at.elapsed().as_millis();
         // Manual list scrolling: vertical-dominant pans only;
@@ -4661,7 +5048,7 @@ impl Home {
                             "pan fired {} dx={dx:.0} dy={dy:.0} {ms}ms",
                             gesture.label()
                         ));
-                        self.run_gesture_action(gesture);
+                        self.run_gesture_action(gesture, Some(pan_start));
                     }
                     PanAction::NextPage => {
                         self.diag(format!("pan fired next-page dx={dx:.0} dy={dy:.0} {ms}ms"));
@@ -4901,7 +5288,8 @@ impl Home {
                         }
                         let key = press_kind_key(&kind);
                         self.diag(format!("long-press claimed {key}: menu opened"));
-                        self.open_menu(&kind);
+                        let anchor = self.anchor_for_kind(&kind, Some(start));
+                        self.open_menu(&kind, anchor);
                         self.long_press = Some(LongPressState {
                             key,
                             kind: Some(kind),
@@ -4932,7 +5320,7 @@ impl Home {
                             start,
                             dragging: false,
                         });
-                        self.run_gesture_action(action);
+                        self.run_gesture_action(action, Some(start));
                         true
                     }
                 }
@@ -5038,12 +5426,13 @@ impl Home {
                     _ => false,
                 };
                 if should_open {
-                    let kind = this.press.as_ref().map(|p| p.kind.clone());
-                    if let Some(kind) = kind {
+                    let kind = this.press.as_ref().map(|p| (p.kind.clone(), p.start));
+                    if let Some((kind, start)) = kind {
                         if let Some(p) = &mut this.press {
                             p.menu_opened = true;
                         }
-                        this.open_menu(&kind);
+                        let anchor = this.anchor_for_kind(&kind, Some(start));
+                        this.open_menu(&kind, anchor);
                         cx.notify();
                     }
                 }
@@ -5090,7 +5479,7 @@ impl Home {
                         };
                         if action != GestureAction::None {
                             self.gesture_start = None;
-                            self.run_gesture_action(action);
+                            self.run_gesture_action(action, Some((sx, sy)));
                             cx.notify();
                             return;
                         }
@@ -5126,8 +5515,9 @@ impl Home {
                 self.gestures.swipe_down
             };
             if action != GestureAction::None {
+                let start = press.start;
                 self.press = None;
-                self.run_gesture_action(action);
+                self.run_gesture_action(action, Some(start));
                 cx.notify();
                 return;
             }
@@ -5209,7 +5599,7 @@ impl Home {
                 if is_double {
                     self.last_empty_tap = None;
                     let action = self.gestures.double_tap_empty;
-                    self.run_gesture_action(action);
+                    self.run_gesture_action(action, Some(pos));
                     cx.notify();
                     return;
                 }
@@ -5240,7 +5630,8 @@ impl Home {
             cx.notify();
         } else if press.at.elapsed().as_millis() >= LONG_PRESS_MS && !press.menu_opened {
             // Timer race fallback: treat as long-press.
-            self.open_menu(&press.kind);
+            let anchor = self.anchor_for_kind(&press.kind, Some(press.start));
+            self.open_menu(&press.kind, anchor);
             cx.notify();
         }
     }
@@ -6438,9 +6829,11 @@ impl Home {
             .justify_center()
             .text_color(rgb(0xffffff))
             .child("⋯")
-            .on_click(cx.listener(move |this, _ev, _win, cx| {
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _win, cx| {
                 cx.stop_propagation();
-                this.open_menu(&kind);
+                let pos = (f32::from(ev.position().x), f32::from(ev.position().y));
+                let anchor = this.anchor_for_kind(&kind, Some(pos));
+                this.open_menu(&kind, anchor);
                 cx.notify();
             }))
     }
@@ -6505,7 +6898,8 @@ impl Home {
             .on_a11y_action(AccessibleAction::ShowContextMenu, move |_, _, cx| {
                 let kind = menu_kind.clone();
                 let _ = weak.update(cx, |this, cx| {
-                    this.open_menu(&kind);
+                    let anchor = this.anchor_for_kind(&kind, None);
+                    this.open_menu(&kind, anchor);
                     cx.notify();
                 });
             });
@@ -6624,7 +7018,8 @@ impl Home {
             .on_a11y_action(AccessibleAction::ShowContextMenu, move |_, _, cx| {
                 let kind = menu_kind.clone();
                 let _ = weak.update(cx, |this, cx| {
-                    this.open_menu(&kind);
+                    let anchor = this.anchor_for_kind(&kind, None);
+                    this.open_menu(&kind, anchor);
                     cx.notify();
                 });
             });
@@ -6723,7 +7118,8 @@ impl Home {
             .on_a11y_action(AccessibleAction::ShowContextMenu, move |_, _, cx| {
                 let kind = menu_kind.clone();
                 let _ = weak.update(cx, |this, cx| {
-                    this.open_menu(&kind);
+                    let anchor = this.anchor_for_kind(&kind, None);
+                    this.open_menu(&kind, anchor);
                     cx.notify();
                 });
             });
@@ -6832,6 +7228,20 @@ impl Home {
         handle: ScrollHandle,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        self.scrollable_as(el, label, handle, gpui::Role::ScrollView, cx)
+    }
+
+    /// `scrollable` with a caller-chosen role: the context-menu
+    /// popup is a Menu that also scrolls, so it keeps the Menu
+    /// role and label while retaining the scroll actions.
+    fn scrollable_as(
+        &self,
+        el: gpui::Stateful<Div>,
+        label: String,
+        handle: ScrollHandle,
+        role: gpui::Role,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
         let page = (self.viewport.1 * 0.7).max(200.0);
         let down_handle = handle.clone();
         let up_handle = handle.clone();
@@ -6848,7 +7258,7 @@ impl Home {
             let y = (f32::from(offset.y) + delta).clamp(min_y.min(0.0), 0.0);
             handle.set_offset(point(offset.x, px(y)));
         };
-        el.role(gpui::Role::ScrollView)
+        el.role(role)
             .aria_label(label)
             .track_scroll(&handle)
             .on_a11y_action(AccessibleAction::ScrollDown, move |_, _, cx| {
@@ -7074,41 +7484,24 @@ impl Home {
         cx: &mut Context<Self>,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> gpui::Stateful<Div> {
-        div()
-            .id(ElementId::Name(id.into()))
-            .role(gpui::Role::Button)
-            .aria_label(label.clone())
-            .w_full()
-            .min_h(px(48.0))
-            .flex()
-            .items_center()
-            .px_4()
-            .py_3()
-            .rounded_lg()
-            .bg(rgba(0xffffff14))
-            .text_color(rgb(0xffffff))
-            .child(label)
-            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                action(this, cx);
-                cx.notify();
-            }))
+        self.row_impl(id, label.clone(), label, gpui::Role::Button, cx, action)
     }
-}
 
-impl Home {
-    /// Menu row whose spoken label carries more context than the
-    /// visible text (e.g. which app a shortcut belongs to, G9).
-    fn menu_row_aria(
+    /// Shared action row. Settings/dialog rows are Buttons;
+    /// rows inside a context-menu popup are MenuItems. Either
+    /// way the row keeps a 48dp touch target (audit G7).
+    fn row_impl(
         &self,
         id: String,
         label: String,
         aria: String,
+        role: gpui::Role,
         cx: &mut Context<Self>,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> gpui::Stateful<Div> {
         div()
             .id(ElementId::Name(id.into()))
-            .role(gpui::Role::Button)
+            .role(role)
             .aria_label(aria)
             .w_full()
             .min_h(px(48.0))
@@ -7124,6 +7517,70 @@ impl Home {
                 action(this, cx);
                 cx.notify();
             }))
+    }
+
+    /// Compact anchored context-menu card at `placement`,
+    /// recording its bounds for pan-scroll gating. Clicks on
+    /// the card never reach the scrim dismiss handler.
+    fn popup_panel(
+        &self,
+        id: &str,
+        placement: PopupPlacement,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        self.popup_bounds
+            .set(Some(placement.bounds(self.viewport.1)));
+        let panel = div()
+            .id(ElementId::Name(id.to_string().into()))
+            .absolute()
+            .left(px(placement.x))
+            .w(px(placement.w))
+            .max_h(px(placement.max_h))
+            .overflow_y_scroll()
+            .p_3()
+            .rounded_2xl()
+            .bg(rgba(0x1c1c22f5))
+            .border_1()
+            .border_color(rgba(0xffffff2e))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .on_click(cx.listener(|_this, _ev, _win, cx| {
+                cx.stop_propagation();
+            }));
+        match (placement.top, placement.bottom) {
+            (Some(top), _) => panel.top(px(top)),
+            (None, Some(bottom)) => panel.bottom(px(bottom)),
+            (None, None) => panel,
+        }
+    }
+}
+
+impl Home {
+    /// Context-menu popup row: a MenuItem inside the popup's
+    /// Menu role, with the same actions as the old sheet rows.
+    fn popup_row(
+        &self,
+        id: String,
+        label: String,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<Div> {
+        self.row_impl(id, label.clone(), label, gpui::Role::MenuItem, cx, action)
+    }
+
+    /// Popup row whose spoken label carries more context than
+    /// the visible text (e.g. which app a shortcut belongs to, G9).
+    fn popup_row_aria(
+        &self,
+        id: String,
+        label: String,
+        aria: String,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<Div> {
+        self.row_impl(id, label, aria, gpui::Role::MenuItem, cx, action)
     }
 
     /// Boolean setting as a real Switch with toggled state (G8),
@@ -9235,24 +9692,22 @@ impl Home {
         self.scrollable(col, "Icon picker".into(), self.override_scroll.clone(), cx)
     }
 
-    fn render_widget_menu(&self, id: i32, cx: &mut Context<Self>) -> Div {
+    /// Widget context menu: small popup anchored to the widget
+    /// rect (centred when the widget spans most of the screen).
+    /// All resize/move/refresh/repair/remove actions are kept;
+    /// the long list scrolls inside the popup.
+    fn render_widget_menu(&self, id: i32, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let widget = self.layout.widget(id).cloned();
         let title = widget
             .as_ref()
             .map(|w| format!("Widget · {}", w.provider_package))
             .unwrap_or_else(|| "Widget".into());
-        let mut panel = div()
-            .id("widget-menu")
-            .mx_4()
-            .mb_4()
-            .p_4()
-            .max_h(px((self.viewport.1 * 0.85).max(240.0)))
-            .overflow_y_scroll()
-            .rounded_3xl()
-            .bg(rgba(0x1c1c22f5))
-            .flex()
-            .flex_col()
-            .gap_2()
+        let anchor = widget.as_ref().map(|w| self.widget_rect(w));
+        // Title, summary, editor, two headings, size/move rows,
+        // refresh, repair, remove, Close.
+        let placement = self.popup_placement_for(anchor, 18.0 * 52.0 + 24.0);
+        let mut panel = self
+            .popup_panel("widget-menu", placement, cx)
             .child(self.heading("widget-menu-title", title, 1).text_lg());
         if let Some(w) = widget {
             let (sc, sr, page, col, row) = (w.span_cols, w.span_rows, w.page, w.col, w.row);
@@ -9314,7 +9769,7 @@ impl Home {
                     });
                     (label, action)
                 };
-            panel = panel.child(self.menu_row(
+            panel = panel.child(self.popup_row(
                 "w-editor".into(),
                 "Resize / move by dragging…".into(),
                 cx,
@@ -9350,7 +9805,7 @@ impl Home {
                 ),
             ];
             for (i, (label, action)) in size_actions.into_iter().enumerate() {
-                panel = panel.child(self.menu_row(
+                panel = panel.child(self.popup_row(
                     format!("w-size-{i}"),
                     label,
                     cx,
@@ -9418,7 +9873,7 @@ impl Home {
             });
             move_actions.push(("Move to next page".into(), next_action));
             for (i, (label, action)) in move_actions.into_iter().enumerate() {
-                panel = panel.child(self.menu_row(
+                panel = panel.child(self.popup_row(
                     format!("w-move-{i}"),
                     label,
                     cx,
@@ -9427,7 +9882,7 @@ impl Home {
                     },
                 ));
             }
-            panel = panel.child(self.menu_row(
+            panel = panel.child(self.popup_row(
                 "w-refresh".into(),
                 "Refresh widget".into(),
                 cx,
@@ -9438,7 +9893,7 @@ impl Home {
                     this.set_status("Refreshing widget…");
                 },
             ));
-            panel = panel.child(self.menu_row(
+            panel = panel.child(self.popup_row(
                 "w-repair".into(),
                 "Repair / rebind widget".into(),
                 cx,
@@ -9446,7 +9901,7 @@ impl Home {
                     this.start_widget_repair(id);
                 },
             ));
-            panel = panel.child(self.menu_row(
+            panel = panel.child(self.popup_row(
                 "w-remove".into(),
                 "Remove widget".into(),
                 cx,
@@ -9468,12 +9923,17 @@ impl Home {
                 this.widget_menu = None;
             },
         ));
-        // Scrollable panel: many rows overflow small screens.
-        let panel = self.scrollable(panel, "Widget options".into(), self.menu_scroll.clone(), cx);
-        div().flex().flex_col().child(panel)
+        // Scrollable Menu: many rows overflow the popup cap.
+        self.scrollable_as(
+            panel,
+            "Widget options".into(),
+            self.menu_scroll.clone(),
+            gpui::Role::Menu,
+            cx,
+        )
     }
 
-    fn render_alias_editor(&self, app: &AppId, cx: &mut Context<Self>) -> Div {
+    fn render_alias_editor(&self, app: &AppId, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let label = self.label_of(app);
         let panel = div()
             .id("alias-panel")
@@ -9547,12 +10007,19 @@ impl Home {
                         platform::hide_keyboard();
                     })),
             );
-        div().flex().flex_col().child(panel)
+        div()
+            .id("alias-wrap")
+            .flex()
+            .flex_col()
+            .on_click(cx.listener(|_this, _ev, _win, cx| {
+                cx.stop_propagation();
+            }))
+            .child(panel)
     }
 
-    fn render_rebind_prompt(&self, cx: &mut Context<Self>) -> Div {
+    fn render_rebind_prompt(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let Some(spec) = self.pending_rebind.first() else {
-            return div();
+            return div().id("rebind-empty");
         };
         let remaining = self.pending_rebind.len();
         let panel = div()
@@ -9629,10 +10096,17 @@ impl Home {
             .child(self.chip("rebind-later", "Later".into(), cx, |this, _cx| {
                 this.rebind_prompt_open = false;
             }));
-        div().flex().flex_col().child(panel)
+        div()
+            .id("rebind-wrap")
+            .flex()
+            .flex_col()
+            .on_click(cx.listener(|_this, _ev, _win, cx| {
+                cx.stop_propagation();
+            }))
+            .child(panel)
     }
 
-    fn render_pin_prompt(&self, kind: &str, cx: &mut Context<Self>) -> Div {
+    fn render_pin_prompt(&self, kind: &str, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let info = platform::pin_info();
         let mut parts = info.split('\t');
         let first = parts.next().unwrap_or("").to_string();
@@ -9739,7 +10213,14 @@ impl Home {
                         this.pin_prompt = None;
                     })),
             );
-        div().flex().flex_col().child(panel)
+        div()
+            .id("pin-wrap")
+            .flex()
+            .flex_col()
+            .on_click(cx.listener(|_this, _ev, _win, cx| {
+                cx.stop_propagation();
+            }))
+            .child(panel)
     }
 
     fn refresh_icons(&mut self) {
@@ -9791,7 +10272,7 @@ impl Home {
 }
 
 impl Home {
-    fn render_folder_overlay(&self, id: FolderId, cx: &mut Context<Self>) -> Div {
+    fn render_folder_overlay(&self, id: FolderId, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let folder = self.layout.folders.get(&id);
         let name = folder.map(|f| f.name.clone()).unwrap_or_default();
         // Locked-profile items are not shown (placement kept in
@@ -9943,26 +10424,26 @@ impl Home {
                 platform::hide_keyboard();
             },
         ));
-        div().flex().flex_col().child(panel)
+        div()
+            .id("folder-wrap")
+            .flex()
+            .flex_col()
+            .on_click(cx.listener(|_this, _ev, _win, cx| {
+                cx.stop_propagation();
+            }))
+            .child(panel)
     }
 
     /// Long-press empty home space: screens, widgets, wallpaper,
     /// Apps, rustyhome Settings — no header buttons anywhere.
-    fn render_home_options(&self, cx: &mut Context<Self>) -> Div {
+    /// Small popup anchored to the touch point.
+    fn render_home_options(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let page = self.page + 1;
         let pages = self.layout.pages.len();
-        let panel = div()
-            .id("home-options")
-            .role(gpui::Role::Dialog)
-            .aria_label(format!("Home options, screen {page} of {pages}"))
-            .mx_4()
-            .mb_4()
-            .p_4()
-            .rounded_3xl()
-            .bg(rgba(0x1c1c22f5))
-            .flex()
-            .flex_col()
-            .gap_2()
+        // Title, six actions, Close.
+        let placement = self.popup_placement_for(self.home_options_anchor, 8.0 * 52.0 + 24.0);
+        let panel = self
+            .popup_panel("home-options", placement, cx)
             .child(
                 self.heading(
                     "home-options-title",
@@ -9972,12 +10453,12 @@ impl Home {
                 .text_lg(),
             )
             .child(
-                self.menu_row("home-opt-apps".into(), "Apps".into(), cx, |this, _cx| {
+                self.popup_row("home-opt-apps".into(), "Apps".into(), cx, |this, _cx| {
                     this.home_options = false;
                     this.open_drawer();
                 }),
             )
-            .child(self.menu_row(
+            .child(self.popup_row(
                 "home-opt-add-page".into(),
                 "Add screen".into(),
                 cx,
@@ -9986,7 +10467,7 @@ impl Home {
                     this.add_page();
                 },
             ))
-            .child(self.menu_row(
+            .child(self.popup_row(
                 "home-opt-remove-page".into(),
                 "Remove this screen (empty screens only)".into(),
                 cx,
@@ -9995,7 +10476,7 @@ impl Home {
                     this.remove_current_page();
                 },
             ))
-            .child(self.menu_row(
+            .child(self.popup_row(
                 "home-opt-widgets".into(),
                 "Add widget…".into(),
                 cx,
@@ -10004,7 +10485,7 @@ impl Home {
                     this.open_widgets();
                 },
             ))
-            .child(self.menu_row(
+            .child(self.popup_row(
                 "home-opt-wallpaper".into(),
                 "Wallpaper…".into(),
                 cx,
@@ -10013,7 +10494,7 @@ impl Home {
                     platform::open_wallpaper_picker();
                 },
             ))
-            .child(self.menu_row(
+            .child(self.popup_row(
                 "home-opt-settings".into(),
                 "rustyhome Settings".into(),
                 cx,
@@ -10031,22 +10512,23 @@ impl Home {
                     this.home_options = false;
                 },
             ));
-        div().flex().flex_col().child(panel)
+        self.scrollable_as(
+            panel,
+            format!("Home options, screen {page} of {pages}"),
+            self.menu_scroll.clone(),
+            gpui::Role::Menu,
+            cx,
+        )
     }
 
-    fn render_menu_overlay(&self, menu: &Menu, cx: &mut Context<Self>) -> Div {
-        let mut panel = div()
-            .id("app-menu")
-            .mx_4()
-            .mb_4()
-            .p_4()
-            .max_h(px((self.viewport.1 * 0.85).max(240.0)))
-            .overflow_y_scroll()
-            .rounded_3xl()
-            .bg(rgba(0x1c1c22f5))
-            .flex()
-            .flex_col()
-            .gap_2()
+    /// App/shortcut/folder-icon context menu (home, dock,
+    /// drawer and folder contents alike): small popup anchored
+    /// to the long-pressed item, keeping every existing action;
+    /// long shortcut lists scroll inside the popup.
+    fn render_menu_overlay(&self, menu: &Menu, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let placement = self.popup_placement_for(menu.anchor, self.menu_estimated_h(menu));
+        let mut panel = self
+            .popup_panel("app-menu", placement, cx)
             .child(self.heading("menu-title", menu.title.clone(), 1).text_lg());
 
         // Tap-to-place move: guaranteed alternative to drag.
@@ -10063,7 +10545,7 @@ impl Home {
             if let Some(kind) = kind {
                 if self.drag_for_kind(&kind, (0.0, 0.0)).is_some() {
                     let label = menu.title.clone();
-                    panel = panel.child(self.menu_row(
+                    panel = panel.child(self.popup_row(
                         "menu-move-tap".into(),
                         "Move (tap destination)".into(),
                         cx,
@@ -10081,7 +10563,7 @@ impl Home {
                 let sid = shortcut.id.clone();
                 let app2 = app.clone();
                 let aria = format!("{} shortcut for {}", shortcut.label, menu.title);
-                panel = panel.child(self.menu_row_aria(
+                panel = panel.child(self.popup_row_aria(
                     format!("shortcut-{sid}"),
                     shortcut.label.clone(),
                     aria,
@@ -10100,7 +10582,7 @@ impl Home {
                 let sid = shortcut.id.clone();
                 let slabel = shortcut.label.clone();
                 let a = app.clone();
-                panel = panel.child(self.menu_row(
+                panel = panel.child(self.popup_row(
                     format!("pin-shortcut-{sid}"),
                     format!("Pin shortcut to home: {slabel}"),
                     cx,
@@ -10131,7 +10613,7 @@ impl Home {
             }
             if !is_synthetic(&app) {
                 let a = app.clone();
-                panel = panel.child(self.menu_row(
+                panel = panel.child(self.popup_row(
                     "menu-icon-override".into(),
                     "Icon override…".into(),
                     cx,
@@ -10162,7 +10644,7 @@ impl Home {
                     .text_xs()
                     .text_color(rgb(0xd0d0d0)),
                 );
-                panel = panel.child(self.menu_row(
+                panel = panel.child(self.popup_row(
                     "menu-aliases".into(),
                     "Edit search aliases…".into(),
                     cx,
@@ -10177,7 +10659,7 @@ impl Home {
             match menu.source {
                 Source::Drawer => {
                     let a = app.clone();
-                    panel = panel.child(self.menu_row(
+                    panel = panel.child(self.popup_row(
                         "menu-add-home".into(),
                         "Add to home screen".into(),
                         cx,
@@ -10197,7 +10679,7 @@ impl Home {
                     ));
                 }
                 Source::Home(loc) => {
-                    panel = panel.child(self.menu_row(
+                    panel = panel.child(self.popup_row(
                         "menu-remove".into(),
                         "Remove from home".into(),
                         cx,
@@ -10214,7 +10696,7 @@ impl Home {
                     ));
                     // TalkBack / no-drag move alternative.
                     let a = app.clone();
-                    panel = panel.child(self.menu_row(
+                    panel = panel.child(self.popup_row(
                         "menu-move-page".into(),
                         match loc {
                             Loc::Dock { .. } => "Move to home screen".into(),
@@ -10248,7 +10730,7 @@ impl Home {
                     ));
                     if let Loc::Home { page, .. } = loc {
                         if page > 0 {
-                            panel = panel.child(self.menu_row(
+                            panel = panel.child(self.popup_row(
                                 "menu-move-prev-page".into(),
                                 "Move to previous page".into(),
                                 cx,
@@ -10275,7 +10757,7 @@ impl Home {
                 }
                 Source::Folder(fid) => {
                     let a = app.clone();
-                    panel = panel.child(self.menu_row(
+                    panel = panel.child(self.popup_row(
                         "menu-folder-remove".into(),
                         "Remove from folder".into(),
                         cx,
@@ -10297,7 +10779,7 @@ impl Home {
                         ("menu-folder-later", "Move later in folder", 1i32),
                     ] {
                         let a = app.clone();
-                        panel = panel.child(self.menu_row(
+                        panel = panel.child(self.popup_row(
                             row_id.into(),
                             label.into(),
                             cx,
@@ -10318,7 +10800,7 @@ impl Home {
                         ));
                     }
                     let a = app.clone();
-                    panel = panel.child(self.menu_row(
+                    panel = panel.child(self.popup_row(
                         "menu-folder-home".into(),
                         "Move to home screen".into(),
                         cx,
@@ -10341,7 +10823,7 @@ impl Home {
                     let profile = app.profile;
                     let paused = info.quiet;
                     let profile_label = self.profile_label(profile);
-                    panel = panel.child(self.menu_row(
+                    panel = panel.child(self.popup_row(
                         "menu-profile".into(),
                         if paused {
                             format!("Resume {profile_label}")
@@ -10358,7 +10840,7 @@ impl Home {
             }
             if !is_synthetic(&app) {
                 let a = app.clone();
-                panel = panel.child(self.menu_row(
+                panel = panel.child(self.popup_row(
                     "menu-info".into(),
                     "App info".into(),
                     cx,
@@ -10372,7 +10854,7 @@ impl Home {
                     },
                 ));
                 let a = app.clone();
-                panel = panel.child(self.menu_row(
+                panel = panel.child(self.popup_row(
                     "menu-uninstall".into(),
                     "Uninstall".into(),
                     cx,
@@ -10390,7 +10872,7 @@ impl Home {
 
         if let Some(sc) = &menu.shortcut {
             let sc2 = sc.clone();
-            panel = panel.child(self.menu_row(
+            panel = panel.child(self.popup_row(
                 "menu-shortcut-open".into(),
                 "Open shortcut".into(),
                 cx,
@@ -10399,7 +10881,7 @@ impl Home {
                 },
             ));
             if let Source::Home(loc) = menu.source {
-                panel = panel.child(self.menu_row(
+                panel = panel.child(self.popup_row(
                     "menu-shortcut-remove".into(),
                     "Remove from home".into(),
                     cx,
@@ -10415,7 +10897,7 @@ impl Home {
         }
 
         if let Some(fid) = menu.folder {
-            panel = panel.child(self.menu_row(
+            panel = panel.child(self.popup_row(
                 "menu-folder-open".into(),
                 "Open folder".into(),
                 cx,
@@ -10424,7 +10906,7 @@ impl Home {
                     this.menu = None;
                 },
             ));
-            panel = panel.child(self.menu_row(
+            panel = panel.child(self.popup_row(
                 "menu-folder-rename".into(),
                 "Rename folder".into(),
                 cx,
@@ -10442,7 +10924,7 @@ impl Home {
                 },
             ));
             if let Source::Home(loc) = menu.source {
-                panel = panel.child(self.menu_row(
+                panel = panel.child(self.popup_row(
                     "menu-folder-remove".into(),
                     "Remove folder from home".into(),
                     cx,
@@ -10466,13 +10948,13 @@ impl Home {
                 this.menu = None;
             },
         ));
-        let panel = self.scrollable(
+        self.scrollable_as(
             panel,
             format!("Options for {}", menu.title),
             self.menu_scroll.clone(),
+            gpui::Role::Menu,
             cx,
-        );
-        div().flex().flex_col().child(panel)
+        )
     }
 }
 
@@ -10582,9 +11064,19 @@ impl Render for Home {
         // `ModalLayer`) — a menu over a folder, or the alias
         // editor over both, leaves nothing traversable or painted
         // behind its scrim. Visual cost: wallpaper + scrim only
-        // behind the panel.
+        // behind the panel; context-menu popups use a light scrim
+        // so the wallpaper stays visible around the small card.
         let modal = topmost_modal(self.modal_flags());
         let overlay_open = modal.is_some();
+        if modal != self.last_modal_layer {
+            self.last_modal_layer = modal;
+            if modal.is_some() {
+                self.overlay_opened_at = Some(Instant::now());
+            }
+        }
+        if !modal.map(is_popup_layer).unwrap_or(false) {
+            self.popup_bounds.set(None);
+        }
         let body: gpui::AnyElement = if overlay_open {
             div().flex_1().into_any_element()
         } else {
@@ -10607,11 +11099,15 @@ impl Render for Home {
             // Apps/Settings keep a readable scrim. The GPUI surface
             // itself is transparent (vendored patch, 0.4.0) — before
             // that it was opaque and the wallpaper never showed.
-            .bg(if self.screen == Screen::Home && !overlay_open {
-                rgba(0x1010141a)
-            } else {
-                rgba(0x101014d9)
-            })
+            .bg(
+                if (self.screen == Screen::Home && !overlay_open)
+                    || modal.map(is_popup_layer).unwrap_or(false)
+                {
+                    rgba(0x1010141a)
+                } else {
+                    rgba(0x101014d9)
+                },
+            )
             .text_color(rgb(0xffffff))
             .pt(px(top_pad))
             .pb(px(bottom_pad))
@@ -10626,6 +11122,7 @@ impl Render for Home {
             .capture_any_mouse_down(cx.listener(|this, ev: &gpui::MouseDownEvent, _win, cx| {
                 let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
                 this.tap_downs += 1;
+                this.last_tap_down_at = Some(Instant::now());
                 if matches!(this.screen, Screen::Home | Screen::Drawer) {
                     this.diag(format!(
                         "tap-down {} at ({:.0},{:.0}) clicks={}",
@@ -10661,7 +11158,7 @@ impl Render for Home {
                             if still {
                                 this.gesture_consumed = true;
                                 let action = this.gestures.long_press_empty;
-                                this.run_gesture_action(action);
+                                this.run_gesture_action(action, Some(pos));
                                 cx.notify();
                             }
                         });
@@ -10719,6 +11216,7 @@ impl Render for Home {
                         folder: menu.folder,
                         shortcut: menu.shortcut.clone(),
                         source: menu.source,
+                        anchor: menu.anchor,
                         shortcuts: menu
                             .shortcuts
                             .iter()
@@ -10750,18 +11248,38 @@ impl Render for Home {
                     self.render_pin_prompt(&kind, cx).into_any_element()
                 }
             };
-            let scrim = div()
+            // Scrim tap dismisses the topmost layer (Back does
+            // the same); the agent prompt alone needs an explicit
+            // decision. Popup panels are siblings above the
+            // scrim, positioned at their anchor; sheet panels
+            // sit inside the scrim and stop click propagation.
+            let mut scrim = div()
+                .id("overlay-scrim")
                 .absolute()
                 .inset_0()
                 .flex()
                 .flex_col()
-                .bg(rgba(0x00000055))
-                .child(panel);
-            root = root.child(if layer == ModalLayer::Folder {
-                scrim.justify_center()
+                .bg(if is_popup_layer(layer) {
+                    rgba(0x00000033)
+                } else {
+                    rgba(0x00000055)
+                });
+            if layer != ModalLayer::AgentPrompt {
+                scrim = scrim.on_click(cx.listener(move |this, _ev, _win, cx| {
+                    this.dismiss_overlay_scrim(layer);
+                    cx.notify();
+                }));
+            }
+            if is_popup_layer(layer) {
+                root = root.child(scrim).child(panel);
             } else {
-                scrim.justify_end()
-            });
+                let scrim = scrim.child(panel);
+                root = root.child(if layer == ModalLayer::Folder {
+                    scrim.justify_center()
+                } else {
+                    scrim.justify_end()
+                });
+            }
         }
         if self.screen == Screen::Home
             && !overlay_open
@@ -10823,6 +11341,8 @@ impl Render for Home {
                                 "widget placeholder tapped id={widget_id} (native view absent?)"
                             ));
                             this.widget_menu = Some(widget_id);
+                            this.overlay_opened_at = Some(Instant::now());
+                            this.menu_scroll.set_offset(point(px(0.0), px(0.0)));
                             cx.notify();
                         })),
                 );
@@ -11484,6 +12004,178 @@ mod tests {
         ] {
             assert_eq!(back_decision(state), expected);
         }
+    }
+
+    fn assert_approx(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 0.01,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn popup_placement_below_anchor_clamps_to_edges() {
+        // Top-left home icon: popup below it, clamped to the
+        // left margin instead of centring off-screen.
+        let anchor = AnchorRect {
+            x: 16.0,
+            y: 100.0,
+            w: 92.0,
+            h: 110.0,
+        };
+        let p = popup_placement(Some(anchor), (400.0, 800.0), 24.0, 16.0, 300.0);
+        assert_approx(p.w, POPUP_W);
+        assert_approx(p.x, POPUP_MARGIN);
+        assert_approx(p.top.unwrap(), 218.0);
+        assert_eq!(p.bottom, None);
+        assert_approx(p.max_h, 496.0); // 62% of 800
+                                       // Right-edge icon: clamped to the right margin.
+        let anchor = AnchorRect { x: 292.0, ..anchor };
+        let p = popup_placement(Some(anchor), (400.0, 800.0), 24.0, 16.0, 300.0);
+        assert_approx(p.x, 400.0 - POPUP_MARGIN - POPUP_W);
+        // Middle icon: centred on the icon.
+        let anchor = AnchorRect { x: 154.0, ..anchor };
+        let p = popup_placement(Some(anchor), (400.0, 800.0), 24.0, 16.0, 300.0);
+        assert_approx(p.x, 200.0 - POPUP_W / 2.0);
+    }
+
+    #[test]
+    fn popup_placement_flips_above_dock_and_low_icons() {
+        // Dock icon at the bottom: popup above it, anchored by
+        // its bottom edge so a short menu hugs the dock.
+        let dock = AnchorRect {
+            x: 154.0,
+            y: 680.0,
+            w: 92.0,
+            h: 96.0,
+        };
+        let p = popup_placement(Some(dock), (400.0, 800.0), 24.0, 16.0, 300.0);
+        assert_eq!(p.top, None);
+        assert_approx(p.bottom.unwrap(), 800.0 - (680.0 - POPUP_GAP));
+        assert_approx(p.max_h, 496.0);
+        // Bounds rect sits above the dock.
+        let bounds = p.bounds(800.0);
+        assert!(bounds.contains((200.0, 300.0)));
+        assert!(!bounds.contains((200.0, 700.0)));
+        // Low grid icon where the estimate fits above but not
+        // below also flips.
+        let low = AnchorRect {
+            x: 154.0,
+            y: 500.0,
+            w: 92.0,
+            h: 90.0,
+        };
+        let p = popup_placement(Some(low), (400.0, 800.0), 24.0, 16.0, 400.0);
+        assert_eq!(p.top, None);
+        assert!(p.bottom.is_some());
+        // When neither side fits the estimate, the roomier side
+        // wins and max_h shrinks to the available space (the
+        // menu scrolls inside).
+        let mid = AnchorRect { y: 350.0, ..low };
+        let p = popup_placement(Some(mid), (400.0, 800.0), 24.0, 16.0, 900.0);
+        assert_approx(p.top.unwrap(), 448.0);
+        assert_approx(p.max_h, 772.0 - 448.0);
+    }
+
+    #[test]
+    fn popup_placement_centres_without_anchor_or_room() {
+        // Screen-reader opening from drawer/folder: centred.
+        let p = popup_placement(None, (400.0, 800.0), 24.0, 16.0, 300.0);
+        assert_approx(p.x, 200.0 - POPUP_W / 2.0);
+        assert_approx(p.top.unwrap(), 250.0);
+        assert_eq!(p.bottom, None);
+        // Widget spanning most of the screen: no usable room
+        // beside it, so the popup centres over it.
+        let big_widget = AnchorRect {
+            x: 16.0,
+            y: 100.0,
+            w: 368.0,
+            h: 560.0,
+        };
+        let p = popup_placement(Some(big_widget), (400.0, 800.0), 24.0, 16.0, 300.0);
+        assert_approx(p.top.unwrap(), 250.0);
+        assert_approx(p.x, 200.0 - POPUP_W / 2.0);
+    }
+
+    #[test]
+    fn popup_placement_small_viewport_and_insets() {
+        // Narrow phone: width shrinks to the margins, height
+        // cap follows the viewport fraction.
+        let anchor = AnchorRect {
+            x: 114.0,
+            y: 40.0,
+            w: 92.0,
+            h: 80.0,
+        };
+        let p = popup_placement(Some(anchor), (320.0, 480.0), 0.0, 0.0, 400.0);
+        assert_approx(p.w, 320.0 - 2.0 * POPUP_MARGIN);
+        assert_approx(p.x, POPUP_MARGIN);
+        assert_approx(p.max_h, 480.0 * POPUP_MAX_H_FRAC);
+        assert_approx(p.top.unwrap(), 128.0);
+        // Anchor below the visible area with a large bottom
+        // inset: the card's bottom edge stays above the inset.
+        let offscreen = AnchorRect {
+            x: 154.0,
+            y: 900.0,
+            w: 92.0,
+            h: 90.0,
+        };
+        let p = popup_placement(Some(offscreen), (400.0, 800.0), 100.0, 50.0, 300.0);
+        assert_eq!(p.top, None);
+        assert_approx(p.bottom.unwrap(), 62.0); // 50 inset + 12 margin
+                                                // Degenerate inputs never panic and still place a card.
+        let nan_anchor = AnchorRect {
+            x: f32::NAN,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+        };
+        let p = popup_placement(
+            Some(nan_anchor),
+            (f32::NAN, f32::NAN),
+            f32::NAN,
+            f32::NAN,
+            f32::NAN,
+        );
+        assert_approx(p.w, POPUP_W);
+        assert!(p.top.is_some());
+        assert!(p.max_h > 0.0);
+    }
+
+    #[test]
+    fn scrim_tap_dismisses_only_after_opening_press() {
+        let opened = Instant::now();
+        // The opening press went down before the overlay opened:
+        // its release must not dismiss.
+        assert!(!scrim_tap_dismisses(Some(opened), Some(opened)));
+        assert!(!scrim_tap_dismisses(
+            Some(opened + Duration::from_millis(450)),
+            Some(opened)
+        ));
+        // A fresh tap after opening dismisses.
+        assert!(scrim_tap_dismisses(
+            Some(opened),
+            Some(opened + Duration::from_millis(1))
+        ));
+        // No recorded press (screen-reader activation) or no
+        // recorded open: dismiss is allowed.
+        assert!(scrim_tap_dismisses(Some(opened), None));
+        assert!(scrim_tap_dismisses(None, Some(opened)));
+        assert!(scrim_tap_dismisses(None, None));
+    }
+
+    #[test]
+    fn popup_layers_are_context_menus_only() {
+        // Converted to anchored popups.
+        assert!(is_popup_layer(ModalLayer::Menu));
+        assert!(is_popup_layer(ModalLayer::WidgetMenu));
+        assert!(is_popup_layer(ModalLayer::HomeOptions));
+        // Kept as sheets/dialogs: large list and decisions.
+        assert!(!is_popup_layer(ModalLayer::Folder));
+        assert!(!is_popup_layer(ModalLayer::AgentPrompt));
+        assert!(!is_popup_layer(ModalLayer::AliasEditor));
+        assert!(!is_popup_layer(ModalLayer::RebindPrompt));
+        assert!(!is_popup_layer(ModalLayer::PinPrompt));
     }
 
     #[test]

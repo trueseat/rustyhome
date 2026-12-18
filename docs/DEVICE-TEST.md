@@ -212,6 +212,16 @@ Report PASS/FAIL per line; one line each is enough.
   turns; off restores both.
 - **Regressions:** folders, dock, badges (if enabled), icon pack
   (if set), aliases/frequency (if enabled) still work.
+- **Context-menu popups (post-0.8.0):** long-press a home icon,
+  a dock icon, an Apps/search item, a folder item, a widget and
+  empty home space: each opens a small card next to the item
+  (above dock/low icons), not a full-screen sheet; wallpaper
+  visible around it. Tap outside the card dismisses; Back
+  dismisses one layer (menu over folder returns to the folder).
+  Releasing the long press must not dismiss it, and dragging
+  from the long press still drags. A menu with many shortcuts
+  scrolls inside the card. TalkBack: card announces as a menu
+  ("Options for …"), rows are menu items, Close and Back work.
 
 ## Part 5 — 0.6.0 placeholders (not shipped; do not test yet)
 

@@ -6,6 +6,24 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
+## [Unreleased]
+
+### Changed
+
+- Context menus are small anchored popups, not full-screen
+  sheets (owner feedback on 0.8.0): long-pressing an app,
+  shortcut or folder icon (home, dock, Apps/search, folder
+  contents), a widget, or empty home space opens a compact card
+  next to the item — clamped to the screen, flipping above
+  dock/low icons, scrolling internally when long — over a light
+  scrim that leaves the wallpaper visible. Tap outside or Back
+  dismisses. All existing actions are kept. Large lists
+  (folder contents, Apps, Settings, widget/icon pickers) and
+  decision/input dialogs (agent approval, alias editor,
+  pin/rebind prompts) keep their full-width form; those sheets
+  also dismiss on an outside tap now, except the agent prompt,
+  which still needs an explicit Allow/Deny.
+
 ## [0.8.0] — 2026-12-18 (versionCode 800)
 
 Owner's 0.7.0 device report: "I'm still seeing loading widget,
