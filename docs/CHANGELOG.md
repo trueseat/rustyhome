@@ -6,6 +6,49 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
+## [0.8.0] — 2026-12-18 (versionCode 800)
+
+Owner's 0.7.0 device report: "I'm still seeing loading widget,
+drag and drop is not working." Root causes found in code (below);
+not device-verified yet. No permission change (exactly three,
+no `INTERNET`).
+
+### Fixed
+
+- Drag and drop: claiming a long press opens the menu, and a
+  modal un-renders the body — including the cell canvas that
+  claimed the press — while a claimed long press suppresses the
+  pan stream. Moved/Ended therefore arrived only at the root
+  canvas and were dropped on a key mismatch, so drag could
+  never start (and the leaked long-press state poisoned later
+  holds). Moved/Ended now route state-authoritatively via the
+  root canvas; pan-drag hijack by a merely-claimed long press
+  is gated; silent failure points now record diagnostics.
+- Widgets stuck on "Loading widget…": a null RemoteViews
+  placeholder call counted as delivery, stopping recovery;
+  stale/unbound/provider-mismatched bindings (e.g. created
+  under broken versions) were indistinguishable from loading;
+  `widget_gone` deleted the placement. Now: only real
+  RemoteViews count as loaded (`widget_views` event, placeholder
+  off once loaded), sync validates bound-id membership and
+  expected provider (`stale_binding` / `provider_mismatch`
+  stages), placements are kept, and the widget menu gains
+  **Repair / rebind widget** (fresh binding swapped into the
+  same rect, old binding deleted). Periodic overlay re-sync
+  while any widget is unloaded.
+
+### Added
+
+- **Move (tap destination)** in every app/folder/shortcut menu:
+  tap-to-place move mode with banner, highlighted empty cells,
+  page change while moving, Back/Cancel to abort — a guaranteed
+  path needing only taps.
+- **rustyhome test widget**: built-in self-test provider in the
+  widget picker proving picker → bind → RemoteViews → overlay
+  on device.
+- Widget diagnostics: `bound=`, `expected=`, `measured=`,
+  `window_visibility=` per widget.
+
 ## [0.7.0] — 2026-12-18 (versionCode 700)
 
 Agent-native support plus the owner's 0.6.0 device-feedback round:

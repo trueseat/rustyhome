@@ -207,6 +207,11 @@ public final class WidgetBridge {
         int layerIndex = -1;
         String rectPx = "";
         String errorNotified = "";
+        // Binding validity + measured geometry (0.8.0).
+        String bound = "?";
+        String expectedProvider = "";
+        String measured = "";
+        int windowVisibility = -1;
     }
 
     private static final Map<Integer, WidgetState> STATES = new HashMap<>();
@@ -226,6 +231,7 @@ public final class WidgetBridge {
     private static long lastSyncMs;
     private static String lastSpecIds = "";
     private static String lastSpec;
+    private static String hostBoundIdsSnapshot = "";
     private static int layerIndexInParentSnapshot = -1;
     private static String layerParentSnapshot = "";
 
@@ -299,6 +305,8 @@ public final class WidgetBridge {
             st.layerIndex = layer != null ? layer.indexOfChild(view) : -1;
             st.childCount = view.getChildCount();
             st.visibility = view.getVisibility();
+            st.measured = view.getMeasuredWidth() + "x" + view.getMeasuredHeight();
+            st.windowVisibility = view.getWindowVisibility();
             if (!px.isEmpty()) st.rectPx = px;
         }
     }
@@ -425,21 +433,40 @@ public final class WidgetBridge {
 
         @Override
         public void updateAppWidget(RemoteViews views) {
-            super.updateAppWidget(views);
+            try {
+                super.updateAppWidget(views);
+            } catch (Exception e) {
+                // A throwing RemoteViews apply must not crash the
+                // host callback; record it for diagnostics.
+                recordError("sync", e);
+                notifyWidgetError(getAppWidgetId(), "views_apply_failed",
+                        errorString(e));
+                return;
+            }
             int id = getAppWidgetId();
             if (id < 0) return;
+            if (views != null && getChildCount() > 0) {
+                // Shell marks the widget loaded (placeholder off).
+                LauncherBridge.queueEvent("widget_views " + id);
+            }
             WidgetState st = stateFor(id);
             synchronized (WidgetBridge.class) {
-                st.receivedViews = true;
-                st.viewsMs = nowMs();
-                st.stage = "views_attached";
+                // A null RemoteViews (setAppWidget placeholder
+                // call) is not delivery: only real views count,
+                // else recovery stops and the widget stays blank
+                // forever while diagnostics claim views_attached.
+                if (views != null && getChildCount() > 0) {
+                    st.receivedViews = true;
+                    st.viewsMs = nowMs();
+                    st.stage = "views_attached";
+                    st.errorNotified = "";
+                }
                 st.childCount = getChildCount();
                 st.visibility = getVisibility();
-                st.errorNotified = "";
             }
             snapshotView(id, this);
-            recordDiag("sync", "views_attached id=" + id
-                    + " children=" + getChildCount());
+            recordDiag("sync", (views != null && getChildCount() > 0 ? "views_attached" : "views_empty")
+                    + " id=" + id + " children=" + getChildCount());
         }
     }
 
@@ -537,6 +564,7 @@ public final class WidgetBridge {
             Intent intent = new Intent(AppWidgetManager.ACTION_APPWIDGET_UPDATE);
             intent.setComponent(info.provider);
             intent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, new int[]{id});
+            intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             // Same-profile providers receive this; a cross-profile
             // provider may not (no INTERACT_ACROSS_USERS, by design),
             // in which case the listening replay is what fills it.
@@ -712,6 +740,24 @@ public final class WidgetBridge {
                     notifyWidgetError(id, "awaiting_views_exhausted",
                             "no RemoteViews after " + st.recreated
                                     + " recreates");
+                    // Non-terminal: one slow retry cycle a minute
+                    // later (provider may wake up / be updated).
+                    UI_HANDLER.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            WidgetState s = stateFor(id);
+                            synchronized (WidgetBridge.class) {
+                                if (!s.receivedViews) {
+                                    s.recreated = 0;
+                                    s.createdMs = 0;
+                                    s.lastRecoveryMs = 0;
+                                    s.stage = "awaiting_views";
+                                    s.errorNotified = "";
+                                }
+                            }
+                            checkWidgetViews(id);
+                        }
+                    }, 60000);
                 }
                 return;
             }
@@ -801,8 +847,70 @@ public final class WidgetBridge {
         snapshotView(id, view);
         bringLayerToFront();
         reportSize(id, view, Math.round(rect[2]), Math.round(rect[3]));
+        rewriteOptions(activity, id);
         scheduleReplay(activity, "recreate id=" + id);
         nudgeProvider(activity, id, info);
+    }
+
+    /**
+     * Force an options rewrite for one id (system-delivered
+     * onAppWidgetOptionsChanged, unlike the nudge broadcast which
+     * an exported=false provider receiver silently drops). UI thread.
+     */
+    private static void rewriteOptions(Activity activity, int id) {
+        float[] rect = RECTS.get(id);
+        if (rect == null) return;
+        try {
+            AppWidgetManager manager = AppWidgetManager.getInstance(activity);
+            if (manager == null) return;
+            Bundle options = new Bundle();
+            int w = Math.max(1, Math.round(rect[2]));
+            int h = Math.max(1, Math.round(rect[3]));
+            options.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, w);
+            options.putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, w);
+            options.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, h);
+            options.putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, h);
+            options.putInt(AppWidgetManager.OPTION_APPWIDGET_HOST_CATEGORY,
+                    AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN);
+            manager.updateAppWidgetOptions(id, options);
+            recordDiag("sync", "options rewritten id=" + id + " " + w + "x" + h);
+        } catch (Exception e) {
+            recordError("sync", e);
+        }
+    }
+
+    /**
+     * User-initiated refresh (widget menu): reset recovery
+     * counters, replay stored views, rewrite options, nudge.
+     * Safe from any thread.
+     */
+    public static String refreshWidget(final Activity activity, final int id) {
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                WidgetState st = stateFor(id);
+                synchronized (WidgetBridge.class) {
+                    st.recreated = 0;
+                    st.createdMs = 0;
+                    st.lastRecoveryMs = 0;
+                    st.errorNotified = "";
+                    if (!st.receivedViews) st.stage = "awaiting_views";
+                }
+                recordDiag("sync", "refresh requested id=" + id);
+                rewriteOptions(activity, id);
+                scheduleReplay(activity, "refresh id=" + id);
+                AppWidgetManager manager = AppWidgetManager.getInstance(activity);
+                AppWidgetProviderInfo info = null;
+                try {
+                    info = manager != null ? manager.getAppWidgetInfo(id) : null;
+                } catch (Exception e) {
+                    recordError("sync", e);
+                }
+                nudgeProvider(activity, id, info);
+                scheduleRecoveryCheck(id, RECOVERY_GRACE_MS);
+            }
+        });
+        return "ok";
     }
 
     /**
@@ -856,6 +964,7 @@ public final class WidgetBridge {
                     .append(lastSyncMs > 0 ? now - lastSyncMs : -1)
                     .append(" last_spec_ids=").append(lastSpecIds)
                     .append('\n');
+            sb.append("host_bound_ids=").append(hostBoundIdsSnapshot).append('\n');
             sb.append("pending_bind_id=").append(pendingBindId)
                     .append(" pending_stage=").append(pendingStage)
                     .append(" pending_provider=")
@@ -881,6 +990,10 @@ public final class WidgetBridge {
                         .append(" layer_index=").append(st.layerIndex)
                         .append(" rect=").append(st.rect)
                         .append(" rect_px=").append(st.rectPx)
+                        .append(" bound=").append(st.bound)
+                        .append(" expected=").append(st.expectedProvider)
+                        .append(" measured=").append(st.measured)
+                        .append(" window_visibility=").append(st.windowVisibility)
                         .append(" recreated=").append(st.recreated)
                         .append(" age_ms=").append(now - st.createdMs)
                         .append(" views_age_ms=")
@@ -1209,9 +1322,25 @@ public final class WidgetBridge {
             pendingConfigure = info.configure;
         }
 
+        // Options at bind time (Launcher3 pattern): providers
+        // that size from options (Glance SizeMode, chart bitmaps)
+        // otherwise render an empty first RemoteViews and cache
+        // it; onAppWidgetOptionsChanged is a no-op by default.
+        Bundle bindOptions = new Bundle();
+        bindOptions.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH,
+                Math.max(1, info.minWidth));
+        bindOptions.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT,
+                Math.max(1, info.minHeight));
+        bindOptions.putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH,
+                maxWidthDp(info) > 0 ? maxWidthDp(info) : Math.max(1, info.minWidth));
+        bindOptions.putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT,
+                maxHeightDp(info) > 0 ? maxHeightDp(info) : Math.max(1, info.minHeight));
+        bindOptions.putInt(AppWidgetManager.OPTION_APPWIDGET_HOST_CATEGORY,
+                AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN);
         boolean allowed = false;
         try {
-            allowed = manager.bindAppWidgetIdIfAllowed(appWidgetId, user, provider, null);
+            allowed = manager.bindAppWidgetIdIfAllowed(
+                    appWidgetId, user, provider, bindOptions);
         } catch (Exception e) {
             // SecurityException etc.: fall through to the consent UI.
             recordDiag("bind", "bindAppWidgetIdIfAllowed threw: "
@@ -1227,14 +1356,22 @@ public final class WidgetBridge {
         intent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId);
         intent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, provider);
         intent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER_PROFILE, user);
+        intent.putExtra(AppWidgetManager.EXTRA_APPWIDGET_OPTIONS, bindOptions);
         setPendingStage("consent");
-        try {
-            activity.startActivityForResult(intent, RC_BIND);
-        } catch (Exception e) {
-            recordError("consent", e);
-            cancelPending(activity);
-            return errorString(e);
-        }
+        // startBind runs on the Rust/JNI thread; activity launches
+        // belong on the UI thread.
+        final Intent consentIntent = intent;
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    activity.startActivityForResult(consentIntent, RC_BIND);
+                } catch (Exception e) {
+                    recordError("consent", e);
+                    cancelPending(activity);
+                }
+            }
+        });
         return String.valueOf(appWidgetId);
     }
 
@@ -1260,13 +1397,19 @@ public final class WidgetBridge {
         setPendingStage("configure");
         recordDiag("configure", "launch id=" + appWidgetId
                 + " component=" + configure.flattenToShortString());
-        try {
-            ensureHost(activity).startAppWidgetConfigureActivityForResult(
-                    activity, appWidgetId, 0, RC_CONFIGURE, null);
-        } catch (Exception e) {
-            recordError("configure", e);
-            finishReady();
-        }
+        final int configureId = appWidgetId;
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ensureHost(activity).startAppWidgetConfigureActivityForResult(
+                            activity, configureId, 0, RC_CONFIGURE, null);
+                } catch (Exception e) {
+                    recordError("configure", e);
+                    finishReady();
+                }
+            }
+        });
     }
 
     private static void finishReady() {
@@ -1434,9 +1577,26 @@ public final class WidgetBridge {
         AppWidgetHost h = ensureHost(activity);
         AppWidgetManager manager = AppWidgetManager.getInstance(activity);
         float density = activity.getResources().getDisplayMetrics().density;
+        try {
+            int[] hostIds = h.getAppWidgetIds();
+            StringBuilder hb = new StringBuilder();
+            if (hostIds != null) {
+                for (int hostId : hostIds) {
+                    if (hb.length() > 0) hb.append(',');
+                    hb.append(hostId);
+                }
+            }
+            synchronized (WidgetBridge.class) {
+                hostBoundIdsSnapshot = hb.toString();
+            }
+        } catch (Exception e) {
+            recordError("sync", e);
+        }
 
-        // Parse desired layout: id -> {x, y, w, h, visible} in dp.
+        // Parse desired layout: id -> {x, y, w, h, visible} in dp,
+        // plus optional 7th field expected provider pkg/class.
         Map<Integer, float[]> desired = new HashMap<>();
+        Map<Integer, String> expectedProviders = new HashMap<>();
         if (spec != null) {
             for (String line : spec.split("\n")) {
                 line = line.trim();
@@ -1450,6 +1610,9 @@ public final class WidgetBridge {
                         rect[i] = Float.parseFloat(parts[i + 1].trim());
                     }
                     desired.put(id, rect);
+                    if (parts.length >= 7) {
+                        expectedProviders.put(id, parts[6].trim());
+                    }
                 } catch (NumberFormatException e) {
                     // Skip malformed lines; Rust owns the format.
                 }
@@ -1524,6 +1687,56 @@ public final class WidgetBridge {
                         LauncherBridge.queueEvent("widget_gone " + id);
                     }
                     continue;
+                }
+                // Stale-binding validation (0.8.0): the id must
+                // still be bound to the provider the placement
+                // expects. A mismatch / unbound id can never
+                // receive RemoteViews; surface it for Repair
+                // instead of "Loading widget…" forever.
+                {
+                    String expected = expectedProviders.get(id);
+                    String actual = info.provider != null
+                            ? info.provider.getPackageName() + "/"
+                                    + info.provider.getClassName()
+                            : "";
+                    boolean bound = false;
+                    try {
+                        int[] boundIds = manager.getAppWidgetIds(info.provider);
+                        if (boundIds != null) {
+                            for (int boundId : boundIds) {
+                                if (boundId == id) bound = true;
+                            }
+                        }
+                    } catch (Exception e) {
+                        recordError("create", e);
+                        bound = true; // unknown: do not false-flag
+                    }
+                    WidgetState st = stateFor(id);
+                    synchronized (WidgetBridge.class) {
+                        st.bound = bound ? "1" : "0";
+                        st.expectedProvider = expected != null ? expected : "";
+                        st.provider = actual;
+                    }
+                    if (expected != null && !expected.isEmpty()
+                            && !expected.equals(actual)) {
+                        synchronized (WidgetBridge.class) {
+                            st.stage = "provider_mismatch";
+                        }
+                        notifyWidgetError(id, "provider_mismatch",
+                                "expected " + expected + " bound to " + actual);
+                        continue;
+                    }
+                    if (!bound) {
+                        synchronized (WidgetBridge.class) {
+                            st.stage = "stale_binding";
+                        }
+                        notifyWidgetError(id, "stale_binding",
+                                "id not in bound ids for " + actual);
+                        if (GONE_NOTIFIED.add(id)) {
+                            LauncherBridge.queueEvent("widget_gone " + id);
+                        }
+                        continue;
+                    }
                 }
                 {
                     // Throttle create retries: sync can run often,

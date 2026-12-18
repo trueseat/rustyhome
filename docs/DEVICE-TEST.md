@@ -136,6 +136,19 @@ widget/wallpaper failure.
 | F7 | Swipe past last screen repeatedly | Hint toast each time, no new screen created; + creates one |
 | F8 | Agent access in Settings | Section explains local API; no grants listed initially |
 
+## Part 1c — 0.8.0 loading-widget + drag fixes
+
+Owner report on 0.7.0: "I'm still seeing loading widget, drag
+and drop is not working."
+
+| # | Exact steps | PASS looks like |
+|---|---|---|
+| D1 | Long-press a home icon, keep holding, drag to another cell, release | Menu opens on hold; moving closes it, icon follows finger, drop applies. Repeat for dock, folder item, Apps→home |
+| D2 | Long-press icon → **Move (tap destination)** → tap an empty cell; repeat and tap a page dot first, then a cell; repeat and press Back | Banner "Moving X…", highlighted empty cells, tap places; page change keeps move mode; Back cancels |
+| D3 | Add **rustyhome test widget** from the picker | Shows "rustyhome test widget, id=…, time" — proves host pipeline. If this stays loading, screenshot Settings → diagnostics widget lines |
+| D4 | Tap the stuck PV widget placeholder → **Repair / rebind widget**, accept any system dialog | Toast "Widget repaired: pl.codziennik.pvprognoza", same position/size, real content replaces placeholder |
+| D5 | If D4 still loading: Settings → diagnostics, copy the `widget id=… stage=… bound=… received=… child_count=… attached=… measured=…` line + placeholder exact text | — (evidence, not pass/fail) |
+
 ## Part 2 — Widgets (W)
 
 Use a simple, known-good widget first (e.g. a clock), then the one

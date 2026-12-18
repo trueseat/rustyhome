@@ -1406,12 +1406,32 @@ struct Drag {
     pos: (f32, f32),
 }
 
+/// Tap-to-place move mode: same payload as a drag, but the
+/// destination is chosen by tapping a cell (Back / Cancel /
+/// tapping the origin cancels). Guaranteed path that needs no
+/// long-press, pan, or drag delivery at all.
+struct MoveMode {
+    placement: Placement,
+    from: Option<Loc>,
+    from_folder: Option<FolderId>,
+    label: String,
+}
+
 /// Movement past this distance after a claimed long press turns
 /// the press into a drag (menu closes).
 const DRAG_START_PX: f32 = 18.0;
 
 fn drag_should_start(dx: f32, dy: f32) -> bool {
     dx * dx + dy * dy > DRAG_START_PX * DRAG_START_PX
+}
+
+/// Whether a LongPressEvent Moved/Ended routes to the claimed
+/// state: the claiming cell canvas (key match) or the always-
+/// rendered root canvas (`kind: None`) — the latter is the only
+/// listener left after the menu modal un-renders the body,
+/// which is why drag never started before 0.8.0.
+fn long_press_routes(kind_is_some: bool, state_key: &str, event_key: &str) -> bool {
+    !kind_is_some || state_key == event_key
 }
 
 /// Drag ghost position from a pan: pan-start point plus total
@@ -1610,6 +1630,9 @@ pub struct Home {
     menu: Option<Menu>,
     press: Option<Press>,
     drag: Option<Drag>,
+    /// Tap-to-place move mode (menu "Move (tap destination)"):
+    /// guaranteed fallback when drag gestures fail on device.
+    move_mode: Option<MoveMode>,
     press_seq: u64,
     gesture_start: Option<(f32, f32, Instant)>,
     gesture_id: u64,
@@ -1657,6 +1680,16 @@ pub struct Home {
     /// Last native widget error per id (widget_error events):
     /// shown on the placeholder instead of a bare package name.
     widget_errors: HashMap<i32, String>,
+    /// Ids whose native view has received RemoteViews this
+    /// session (`widget_views` platform event): placeholder is
+    /// only drawn for ids not in here, so a loaded widget never
+    /// shows "Loading widget…" through a transparent provider
+    /// layout.
+    widget_loaded: HashSet<i32>,
+    /// Old appWidgetId being repaired/rebound: on widget_ready
+    /// the new id replaces this placement in place (same rect),
+    /// then the old binding is deleted.
+    widget_repair_old: Option<i32>,
     last_widget_spec: String,
     pin_prompt: Option<String>,
     icon_packs: Vec<platform::IconPack>,
@@ -2021,6 +2054,7 @@ impl Home {
             menu: None,
             press: None,
             drag: None,
+            move_mode: None,
             press_seq: 0,
             gesture_start: None,
             gesture_id: 0,
@@ -2059,6 +2093,8 @@ impl Home {
             pending_pin_widget: false,
             widget_menu: None,
             widget_errors: HashMap::new(),
+            widget_loaded: HashSet::new(),
+            widget_repair_old: None,
             last_widget_spec: String::new(),
             pin_prompt: None,
             icon_packs: Vec::new(),
@@ -2920,6 +2956,9 @@ impl Home {
         self.widget_menu = None;
         self.alias_edit = None;
         self.home_options = false;
+        self.move_mode = None;
+        self.drag = None;
+        self.long_press = None;
         self.close_widget_editor();
         platform::hide_keyboard();
         self.sync_wallpaper_offset();
@@ -3519,7 +3558,12 @@ impl Home {
 
     // ---- geometry (shared by render + hit-testing) ----
     fn grid_top(&self) -> f32 {
-        self.insets.top.max(20.0) + HEADER_H + self.agent_cards_reserved_h()
+        self.insets.top.max(20.0)
+            + HEADER_H
+            + self.agent_cards_reserved_h()
+            // Move-mode banner reserves its height so tap
+            // geometry (loc_at) matches the painted grid.
+            + if self.move_mode.is_some() { 72.0 } else { 0.0 }
     }
     /// Height reserved above the grid for the agent-cards strip.
     /// Reserved whenever cards exist (even under a modal, where
@@ -4135,10 +4179,23 @@ impl Home {
                     self.on_widget_ready(id);
                     changed = true;
                 }
+                Some("widget_views") => {
+                    if let Some(id) = parts.next().and_then(|v| v.parse::<i32>().ok()) {
+                        self.widget_loaded.insert(id);
+                        self.widget_errors.remove(&id);
+                        self.diag(format!("widget_views id={id} loaded"));
+                        changed = true;
+                    }
+                }
                 Some("widget_cancelled") => {
                     self.pending_widget = None;
                     self.pending_pin_widget = false;
-                    if let Some(spec) = self.rebind_in_flight.take() {
+                    if self.widget_repair_old.take().is_some() {
+                        self.set_status("Widget repair cancelled — old widget kept");
+                    }
+                    if self.status.starts_with("Widget repair cancelled") {
+                        // Repair status already set above.
+                    } else if let Some(spec) = self.rebind_in_flight.take() {
                         // Queue mutation (in-flight spec skipped):
                         // persist what remains before prompting.
                         self.persist_rebind_queue();
@@ -4160,14 +4217,20 @@ impl Home {
                     }
                 }
                 Some("widget_gone") => {
+                    // System no longer knows this id (stale/unbound
+                    // binding, e.g. created under a broken version).
+                    // Keep the placement so Repair can rebind it in
+                    // place; deleting it destroyed the user's layout
+                    // and the evidence. Remove stays in the menu.
                     if let Some(id) = parts.next().and_then(|v| v.parse::<i32>().ok()) {
                         if self.widget_editor.as_ref().map(|e| e.id) == Some(id) {
                             self.close_widget_editor();
                         }
-                        if self.layout.remove_widget(id).is_some() {
-                            self.set_status("Widget provider gone — removed");
-                            self.after_layout_change();
-                        }
+                        self.widget_loaded.remove(&id);
+                        self.widget_errors
+                            .insert(id, "stale_binding — tap widget, then Repair".into());
+                        self.diag(format!("widget_gone id={id}: placement kept for repair"));
+                        self.set_status("Widget binding stale — tap it and choose Repair / rebind");
                         changed = true;
                     }
                 }
@@ -4309,18 +4372,17 @@ impl Home {
                 // A new finger ends any momentum drive.
                 self.momentum_list = None;
                 self.momentum_drive = None;
-                // Drag pan: a claimed long press (menu open) or
-                // an active drag owns this pan. The ScrollEvent
-                // stream is the move stream that reliably
-                // arrives on device; gestures/list scrolling are
-                // suppressed until it ends.
-                if self.drag.is_some()
-                    || self
-                        .long_press
-                        .as_ref()
-                        .map(|state| state.kind.is_some())
-                        .unwrap_or(false)
-                {
+                // Drag pan: only an active drag owns this pan.
+                // A claimed long press suppresses the pan stream
+                // in GPUI's recognizer (it emits LongPressEvent
+                // Moved/Ended instead, routed via the root
+                // canvas), so a pan arriving while a long press
+                // is merely claimed is a different touch — it
+                // must not hijack into dragging that item.
+                if self.long_press.is_some() && self.drag.is_none() {
+                    self.diag("pan while long-press claimed (unexpected): not a drag pan".into());
+                }
+                if self.drag.is_some() {
                     self.pan = Some(PanState {
                         start: (f32::from(ev.position.x), f32::from(ev.position.y)),
                         dx: ddx,
@@ -4647,8 +4709,8 @@ impl Home {
     /// device the pan ScrollEvents may be the only move stream
     /// that actually arrives (same delivery gap as list
     /// scrolling), so all three must behave identically.
-    fn start_drag_for_kind(&mut self, kind: &PressKind, pos: (f32, f32), via: &str) -> bool {
-        let drag = match kind {
+    fn drag_for_kind(&self, kind: &PressKind, pos: (f32, f32)) -> Option<Drag> {
+        match kind {
             PressKind::App(_, Source::Home(loc))
             | PressKind::Folder(_, Source::Home(loc))
             | PressKind::Shortcut(_, Source::Home(loc)) => {
@@ -4679,8 +4741,15 @@ impl Home {
                 pos,
             }),
             _ => None,
-        };
-        let Some(drag) = drag else {
+        }
+    }
+
+    fn start_drag_for_kind(&mut self, kind: &PressKind, pos: (f32, f32), via: &str) -> bool {
+        let Some(drag) = self.drag_for_kind(kind, pos) else {
+            self.diag(format!(
+                "drag not started via {via} {}: no placement",
+                press_kind_key(kind)
+            ));
             return false;
         };
         self.menu = None;
@@ -4699,6 +4768,67 @@ impl Home {
         ));
         self.drag = Some(drag);
         true
+    }
+
+    /// Enter tap-to-place move mode from a menu (guaranteed
+    /// fallback: needs only taps, which demonstrably arrive).
+    fn start_move_mode(&mut self, kind: &PressKind, label: String) {
+        let Some(drag) = self.drag_for_kind(kind, (0.0, 0.0)) else {
+            self.set_status("Nothing to move there");
+            return;
+        };
+        self.menu = None;
+        self.open_folder = None;
+        self.screen = Screen::Home;
+        self.query.clear();
+        self.search_focused = false;
+        platform::hide_keyboard();
+        self.diag(format!("move mode started {}", press_kind_key(kind)));
+        self.set_status(format!("Moving {label}: tap a destination cell"));
+        self.move_mode = Some(MoveMode {
+            placement: drag.placement,
+            from: drag.from,
+            from_folder: drag.from_folder,
+            label,
+        });
+    }
+
+    /// Destination tap while in move mode. Returns true when the
+    /// tap was consumed (placed, or cancelled on the origin).
+    fn move_mode_tap(&mut self, pos: (f32, f32)) -> bool {
+        if self.move_mode.is_none() || self.screen != Screen::Home || self.modal_open() {
+            return false;
+        }
+        let Some(to) = self.loc_at(pos) else {
+            return false; // dots/header: keep waiting (page change)
+        };
+        let mode = self.move_mode.take().expect("checked above");
+        if Some(to) == mode.from {
+            self.diag("move mode cancelled on origin".into());
+            self.set_status("Move cancelled");
+            return true;
+        }
+        self.diag(format!(
+            "move mode drop {} at ({:.0},{:.0})",
+            mode.label, pos.0, pos.1
+        ));
+        self.finish_drop(
+            Drag {
+                placement: mode.placement,
+                from: mode.from,
+                from_folder: mode.from_folder,
+                pos,
+            },
+            pos,
+        );
+        true
+    }
+
+    fn cancel_move_mode(&mut self) {
+        if self.move_mode.take().is_some() {
+            self.diag("move mode cancelled".into());
+            self.set_status("Move cancelled");
+        }
     }
 
     /// Feed the current pan's accumulated travel into the drag:
@@ -4747,7 +4877,17 @@ impl Home {
     ) -> bool {
         match phase {
             TouchPhase::Started => {
-                if !inside || self.long_press.is_some() || self.drag.is_some() {
+                if !inside {
+                    return false;
+                }
+                if self.long_press.is_some() || self.drag.is_some() {
+                    if kind.is_some() {
+                        self.diag("long-press unclaimed: another long-press/drag active".into());
+                    }
+                    return false;
+                }
+                if self.move_mode.is_some() && kind.is_some() {
+                    self.diag("long-press unclaimed: move mode active".into());
                     return false;
                 }
                 match kind {
@@ -4805,7 +4945,17 @@ impl Home {
                 let Some(state) = &mut self.long_press else {
                     return false;
                 };
-                if state.key != key {
+                // Root-canvas routing (0.8.0 drag fix): claiming
+                // the long press opens the menu, and a modal
+                // un-renders the body — including the very cell
+                // canvas that claimed it. The claimed recognizer
+                // also suppresses the pan stream, so Moved then
+                // arrived only at the always-rendered root canvas
+                // (kind None, key "empty"), mismatched the state
+                // key, and was dropped: drag could never start.
+                // The root canvas therefore routes Moved/Ended to
+                // whatever long press is claimed.
+                if !long_press_routes(kind.is_some(), &state.key, &key) {
                     return false;
                 }
                 if let Some(drag) = &mut self.drag {
@@ -4821,8 +4971,10 @@ impl Home {
                 let Some(kind) = state.kind.clone() else {
                     return true;
                 };
-                state.dragging = true;
-                self.start_drag_for_kind(&kind, pos, "long-press");
+                let started = self.start_drag_for_kind(&kind, pos, "long-press");
+                if let Some(state) = &mut self.long_press {
+                    state.dragging = started;
+                }
                 true
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
@@ -4833,10 +4985,12 @@ impl Home {
                 let Some(state) = self.long_press.take() else {
                     return false;
                 };
-                if state.key != key {
+                // Root-canvas routing, as in Moved above.
+                if !long_press_routes(kind.is_some(), &state.key, &key) {
                     self.long_press = Some(state);
                     return false;
                 }
+                let key = state.key.clone();
                 if phase == TouchPhase::Cancelled {
                     self.drag = None;
                     self.diag(format!("long-press cancelled {key}"));
@@ -5114,7 +5268,7 @@ impl Home {
             agent_pending: self.agent_pending.is_some(),
             home_options: self.home_options,
             widget_editor: self.widget_editor.is_some(),
-            drag: self.drag.is_some(),
+            drag: self.drag.is_some() || self.move_mode.is_some(),
             alias_editor: self.alias_edit.is_some(),
             rebind_prompt: self.rebind_prompt_open && !self.pending_rebind.is_empty(),
             pin_prompt: self.pin_prompt.is_some(),
@@ -5139,6 +5293,7 @@ impl Home {
             BackAction::CancelWidgetEditor => self.close_widget_editor(),
             BackAction::CancelDrag => {
                 self.drag = None;
+                self.move_mode = None;
                 self.long_press = None;
                 self.press = None;
                 self.page_offset = 0.0;
@@ -5288,6 +5443,33 @@ impl Home {
         };
         if pending_id != id {
             platform::delete_widget(id);
+            return;
+        }
+        // Repair: swap the fresh binding into the old placement.
+        if let Some(old_id) = self.widget_repair_old.take() {
+            let mut replaced = false;
+            for w in &mut self.layout.widgets {
+                if w.app_widget_id == old_id {
+                    w.app_widget_id = id;
+                    w.provider_package = provider.package.clone();
+                    w.provider_class = provider.class.clone();
+                    w.profile = ProfileId(provider.profile_id);
+                    replaced = true;
+                }
+            }
+            if replaced {
+                self.widget_errors.remove(&old_id);
+                self.widget_loaded.remove(&old_id);
+                self.last_widget_spec.clear();
+                platform::delete_widget(old_id);
+                self.screen = Screen::Home;
+                self.after_layout_change();
+                self.diag(format!("widget repair done old={old_id} new={id}"));
+                self.set_status(format!("Widget repaired: {}", provider.package));
+            } else {
+                platform::delete_widget(id);
+                self.set_status("Widget repair: placement gone, new binding removed");
+            }
             return;
         }
         // Import rebind: place at the exported rect/span when it
@@ -5914,6 +6096,68 @@ impl Home {
     /// rebuilt from the spec plus the profile's current serial; a
     /// profile that is not on this device cannot bind and the spec
     /// is reported and dropped.
+    /// Repair a stuck widget: bind a fresh appWidgetId for the
+    /// same provider and, on widget_ready, swap it into the
+    /// existing placement (same page/rect/span) and delete the
+    /// old binding. Covers placements created under broken
+    /// versions whose binding is stale/unbound/provider-mismatched
+    /// — no amount of replay/nudge can fill those. Consent (when
+    /// the system requires it) is the user's flow, as with add.
+    fn start_widget_repair(&mut self, old_id: i32) {
+        if self.pending_widget.is_some() || self.rebind_in_flight.is_some() {
+            self.set_status("Widget setup already in progress");
+            return;
+        }
+        let Some(w) = self.layout.widget(old_id).cloned() else {
+            self.set_status("Widget no longer placed");
+            return;
+        };
+        self.refresh_profiles();
+        let serial = self
+            .profiles
+            .iter()
+            .find(|p| p.profile_id == w.profile.0)
+            .map(|p| p.profile_serial);
+        let Some(serial) = serial else {
+            self.set_status(format!(
+                "Cannot repair {}: profile {} is not on this device",
+                w.provider_package, w.profile.0
+            ));
+            return;
+        };
+        let key = format!("{}/{}@{}", w.provider_package, w.provider_class, serial);
+        match platform::start_widget_bind(&key) {
+            Ok(id) => {
+                let provider = platform::WidgetProvider {
+                    key,
+                    label: w.provider_package.clone(),
+                    package: w.provider_package.clone(),
+                    class: w.provider_class.clone(),
+                    profile_id: w.profile.0,
+                    profile_serial: serial,
+                    min_width_dp: 0,
+                    min_height_dp: 0,
+                    max_width_dp: 0,
+                    max_height_dp: 0,
+                    target_cell_w: w.span_cols as i32,
+                    target_cell_h: w.span_rows as i32,
+                    resize_mode: 0,
+                    configure: String::new(),
+                    icon_png: Vec::new(),
+                };
+                self.pending_widget = Some((id, provider));
+                self.widget_repair_old = Some(old_id);
+                self.widget_menu = None;
+                self.diag(format!(
+                    "widget repair started old={old_id} new={id} {}",
+                    w.provider_package
+                ));
+                self.set_status(format!("Repairing widget {}…", w.provider_package));
+            }
+            Err(e) => self.set_status(format!("Widget repair failed: {e}")),
+        }
+    }
+
     fn start_next_rebind(&mut self) {
         if self.rebind_in_flight.is_some() || self.pending_widget.is_some() {
             self.set_status("Widget setup already in progress");
@@ -6006,21 +6250,42 @@ impl Home {
             let y = self.grid_top() + w.row as f32 * ch + 4.0;
             let width = w.span_cols as f32 * cw - 8.0;
             let height = w.span_rows as f32 * ch - 8.0;
+            // 7th field: expected provider component, so the
+            // bridge can detect a stale id now bound to a
+            // different provider (provider_mismatch).
             spec.push_str(&format!(
-                "{},{:.1},{:.1},{:.1},{:.1},{}\n",
+                "{},{:.1},{:.1},{:.1},{:.1},{},{}/{}\n",
                 w.app_widget_id,
                 x,
                 y,
                 width.max(1.0),
                 height.max(1.0),
-                if visible { 1 } else { 0 }
+                if visible { 1 } else { 0 },
+                w.provider_package,
+                w.provider_class
             ));
         }
-        if spec != self.last_widget_spec {
-            self.last_widget_spec = spec.clone();
-            self.widget_syncs += 1;
-            self.last_overlay_sync = Some(Instant::now());
-            platform::sync_widgets(&spec);
+        // Force a periodic re-sync while any widget is unloaded:
+        // spec-equality suppression must not strand a widget
+        // whose first sync raced activity/surface recreation.
+        let any_unloaded = self
+            .layout
+            .widgets
+            .iter()
+            .any(|w| !self.widget_loaded.contains(&w.app_widget_id));
+        let stale_sync = self
+            .last_overlay_sync
+            .map(|at| at.elapsed() > Duration::from_secs(10))
+            .unwrap_or(true);
+        if spec != self.last_widget_spec || (any_unloaded && stale_sync && !spec.is_empty()) {
+            if platform::sync_widgets(&spec) {
+                self.last_widget_spec = spec.clone();
+                self.widget_syncs += 1;
+                self.last_overlay_sync = Some(Instant::now());
+            } else {
+                self.diag("widget overlay sync failed (JNI); will retry".into());
+                self.last_overlay_sync = Some(Instant::now());
+            }
         }
     }
 
@@ -6221,7 +6486,7 @@ impl Home {
             // launch. Guards keep long-press/drag from double-firing;
             // launch() itself debounces.
             .on_click(cx.listener(move |this, _ev, _win, cx| {
-                if this.menu.is_some() || this.drag.is_some() {
+                if this.menu.is_some() || this.drag.is_some() || this.move_mode.is_some() {
                     return;
                 }
                 if let Some(at) = this.last_drop_at {
@@ -6351,7 +6616,7 @@ impl Home {
                 }),
             )
             .on_click(cx.listener(move |this, _ev, _win, cx| {
-                if this.menu.is_none() && this.drag.is_none() {
+                if this.menu.is_none() && this.drag.is_none() && this.move_mode.is_none() {
                     this.launch_shortcut_placement(&click_sc);
                     cx.notify();
                 }
@@ -6450,7 +6715,7 @@ impl Home {
                 }),
             )
             .on_click(cx.listener(move |this, _ev, _win, cx| {
-                if this.menu.is_none() && this.drag.is_none() {
+                if this.menu.is_none() && this.drag.is_none() && this.move_mode.is_none() {
                     this.open_folder = Some(id);
                     cx.notify();
                 }
@@ -6932,7 +7197,24 @@ impl Home {
                 match self.placement_at(loc) {
                     Some(p) => row_el = row_el.child(self.placement_cell(&p, loc, cw, ch, cx)),
                     None => {
-                        row_el = row_el.child(div().w(px(cw)).h(px(ch)));
+                        let mut cell = div()
+                            .id(ElementId::Name(
+                                format!("empty-cell-{}-{}", col, row).into(),
+                            ))
+                            .w(px(cw))
+                            .h(px(ch));
+                        if self.move_mode.is_some() {
+                            cell = cell
+                                .role(gpui::Role::Button)
+                                .aria_label(format!(
+                                    "Place here, column {}, row {}",
+                                    col + 1,
+                                    row + 1
+                                ))
+                                .rounded_2xl()
+                                .bg(rgba(0x8ab4f833));
+                        }
+                        row_el = row_el.child(cell);
                     }
                 }
             }
@@ -7025,7 +7307,13 @@ impl Home {
             let loc = Loc::Dock { slot };
             match self.placement_at(loc) {
                 Some(p) => dock = dock.child(self.placement_cell(&p, loc, dock_w, DOCK_H, cx)),
-                None => dock = dock.child(div().w(px(dock_w)).h(px(DOCK_H))),
+                None => {
+                    let mut cell = div().w(px(dock_w)).h(px(DOCK_H));
+                    if self.move_mode.is_some() {
+                        cell = cell.rounded_2xl().bg(rgba(0x8ab4f833));
+                    }
+                    dock = dock.child(cell);
+                }
             }
         }
 
@@ -7094,6 +7382,37 @@ impl Home {
                                     }
                                 },
                             )),
+                    ),
+            );
+        }
+        if let Some(mode) = &self.move_mode {
+            root = root.child(
+                div()
+                    .mx_4()
+                    .mb_2()
+                    .h(px(64.0))
+                    .p_3()
+                    .rounded_2xl()
+                    .bg(rgba(0x1c1c22e6))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        self.label_node(
+                            "move-mode-banner",
+                            format!(
+                                "Moving {} — tap a cell or dock slot, or change page first",
+                                mode.label
+                            ),
+                        )
+                        .flex_1()
+                        .text_sm(),
+                    )
+                    .child(
+                        self.chip("move-mode-cancel", "Cancel".into(), cx, |this, _cx| {
+                            this.cancel_move_mode();
+                        }),
                     ),
             );
         }
@@ -7634,7 +7953,7 @@ impl Home {
     /// Display only — never logged, persisted, or exported.
     fn diagnostics_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        lines.push("rustyhome 0.6.0 (versionCode 600)".to_string());
+        lines.push("rustyhome 0.8.0 (versionCode 800)".to_string());
         lines.push(format!(
             "Gestures: swipe up = {}, swipe down = {}, double-tap empty = {}, long-press empty = {}",
             self.gestures.swipe_up.label(),
@@ -9109,6 +9428,25 @@ impl Home {
                 ));
             }
             panel = panel.child(self.menu_row(
+                "w-refresh".into(),
+                "Refresh widget".into(),
+                cx,
+                move |this, _cx| {
+                    platform::refresh_widget(id);
+                    this.widget_errors.remove(&id);
+                    this.widget_menu = None;
+                    this.set_status("Refreshing widget…");
+                },
+            ));
+            panel = panel.child(self.menu_row(
+                "w-repair".into(),
+                "Repair / rebind widget".into(),
+                cx,
+                move |this, _cx| {
+                    this.start_widget_repair(id);
+                },
+            ));
+            panel = panel.child(self.menu_row(
                 "w-remove".into(),
                 "Remove widget".into(),
                 cx,
@@ -9711,6 +10049,32 @@ impl Home {
             .gap_2()
             .child(self.heading("menu-title", menu.title.clone(), 1).text_lg());
 
+        // Tap-to-place move: guaranteed alternative to drag.
+        {
+            let kind = if let Some(app) = &menu.app {
+                Some(PressKind::App(app.clone(), menu.source))
+            } else if let Some(fid) = menu.folder {
+                Some(PressKind::Folder(fid, menu.source))
+            } else {
+                menu.shortcut
+                    .as_ref()
+                    .map(|sc| PressKind::Shortcut(sc.clone(), menu.source))
+            };
+            if let Some(kind) = kind {
+                if self.drag_for_kind(&kind, (0.0, 0.0)).is_some() {
+                    let label = menu.title.clone();
+                    panel = panel.child(self.menu_row(
+                        "menu-move-tap".into(),
+                        "Move (tap destination)".into(),
+                        cx,
+                        move |this, _cx| {
+                            this.start_move_mode(&kind, label.clone());
+                        },
+                    ));
+                }
+            }
+        }
+
         if let Some(app) = &menu.app {
             let app = app.clone();
             for shortcut in &menu.shortcuts {
@@ -10234,6 +10598,7 @@ impl Render for Home {
         };
 
         let mut root = div()
+            .id("root")
             .flex()
             .flex_col()
             .size_full()
@@ -10320,6 +10685,16 @@ impl Render for Home {
             .on_back_gesture(cx.listener(|this, _ev, _win, cx| {
                 this.back(cx);
             }))
+            // Move-mode destination tap (root: empty cells have
+            // no handlers of their own; occupied-cell clicks are
+            // guarded in the cell handlers and bubble here).
+            .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _win, cx| {
+                let pos = (f32::from(ev.position().x), f32::from(ev.position().y));
+                if this.move_mode_tap(pos) {
+                    cx.stop_propagation();
+                }
+                cx.notify();
+            }))
             // Empty-space long-press claim, behind everything so
             // cell canvases (bubble, front-to-back) claim first.
             .child(self.long_press_canvas(None, cx))
@@ -10388,13 +10763,23 @@ impl Render for Home {
                 scrim.justify_end()
             });
         }
-        if self.screen == Screen::Home && !overlay_open {
+        if self.screen == Screen::Home
+            && !overlay_open
+            && self.drag.is_none()
+            && self.move_mode.is_none()
+        {
             // Placeholder under each native widget view: visible if
             // the provider view fails, and marks the occupied rect.
             let cw = self.cell_w();
             let ch = self.cell_h();
             for w in &self.layout.widgets {
                 if w.page != self.page || self.profile_is_locked(w.profile) {
+                    continue;
+                }
+                // Loaded widgets get no placeholder: it would show
+                // through transparent provider layouts as a false
+                // "Loading widget…".
+                if self.widget_loaded.contains(&w.app_widget_id) {
                     continue;
                 }
                 let widget_id = w.app_widget_id;
@@ -10419,10 +10804,13 @@ impl Render for Home {
                         .text_color(rgb(0xd0d0d0))
                         .child(match self.widget_errors.get(&widget_id) {
                             Some(err) => format!(
-                                "Widget not loading ({err}) — tap for options\n{}",
+                                "Widget not loading ({err}) — tap, then Repair / rebind\n{}",
                                 w.provider_package
                             ),
-                            None => format!("Loading widget…\n{}", w.provider_package),
+                            None => format!(
+                                "Loading widget… (tap for options if stuck)\n{}",
+                                w.provider_package
+                            ),
                         })
                         // Reachable only when the native host view
                         // is absent/hidden (it composites above
@@ -11096,6 +11484,18 @@ mod tests {
         ] {
             assert_eq!(back_decision(state), expected);
         }
+    }
+
+    #[test]
+    fn long_press_root_routing_after_menu_modal() {
+        // Claiming cell canvas: key match routes, mismatch does not.
+        assert!(long_press_routes(true, "app:x", "app:x"));
+        assert!(!long_press_routes(true, "app:x", "app:y"));
+        // Root canvas (kind None, key "empty") routes to whatever
+        // is claimed — the menu modal un-rendered the cell canvas,
+        // so this is the only Moved/Ended path on device.
+        assert!(long_press_routes(false, "app:x", "empty"));
+        assert!(long_press_routes(false, "empty", "empty"));
     }
 
     #[test]

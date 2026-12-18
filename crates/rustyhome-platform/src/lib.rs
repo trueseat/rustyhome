@@ -1090,8 +1090,10 @@ mod android_impl {
 
     /// Position the native widget overlay. Spec lines:
     /// `id,x,y,w,h,visible` in logical pixels (dp).
-    pub fn sync_widgets(spec: &str) {
-        let _ = with_class("dev.rustyhome.WidgetBridge", |env, activity, cls| {
+    /// Returns false on JNI failure so the shell does not mark
+    /// the spec sent and lose it until geometry changes.
+    pub fn sync_widgets(spec: &str) -> bool {
+        with_class("dev.rustyhome.WidgetBridge", |env, activity, cls| {
             let j_spec = env.new_string(spec).map_err(|e| e.to_string())?;
             env.call_static_method(
                 cls,
@@ -1104,6 +1106,19 @@ mod android_impl {
                 e.to_string()
             })?;
             Ok(())
+        })
+        .is_ok()
+    }
+
+    pub fn refresh_widget(id: i32) {
+        let _ = with_class("dev.rustyhome.WidgetBridge", |env, activity, cls| {
+            call_string(
+                env,
+                cls,
+                jni::jni_str!("refreshWidget"),
+                jni::jni_sig!("(Landroid/app/Activity;I)Ljava/lang/String;"),
+                &[JValue::Object(activity), JValue::Int(id)],
+            )
         });
     }
 
@@ -1531,7 +1546,10 @@ mod stub {
     pub fn start_widget_bind(_provider_key: &str) -> Result<i32, String> {
         Err("not Android".into())
     }
-    pub fn sync_widgets(_spec: &str) {}
+    pub fn sync_widgets(_spec: &str) -> bool {
+        true
+    }
+    pub fn refresh_widget(_id: i32) {}
     pub fn delete_widget(_id: i32) {}
     pub fn widget_diagnostics() -> String {
         "widget_diagnostics unavailable: not Android\n".to_string()

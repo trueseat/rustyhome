@@ -130,6 +130,23 @@
         </service>
 
         <!--
+          Built-in self-test widget provider (0.8.0): proves the
+          host pipeline on device. Exported as widget providers
+          must be; it only renders its own id + time locally.
+        -->
+        <receiver
+            android:name=".TestWidgetProvider"
+            android:exported="true"
+            android:label="@string/test_widget_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/test_widget_info" />
+        </receiver>
+
+        <!--
           Notification listener for app badges. Inert until the user
           grants notification access in system settings; the service
           itself is implemented in BadgeListenerService.java.
