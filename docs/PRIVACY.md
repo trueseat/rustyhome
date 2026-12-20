@@ -72,7 +72,7 @@ Android side (no AndroidX, no network stack).
 | Icon/label cache | App-private cache dir | No |
 | Search index | In memory, built from installed-app labels | No |
 | Badge counts | In memory only, if badges are enabled | No |
-| Launch/search history | Only if the user opts in to frequency ranking (off by default; PLAN D5); local, clearable, turning it off deletes the counts, never exported | No |
+| Launch/search history | Frequency counts only if the user opts in (off by default; PLAN D5). Last-opened times for the Apps "By usage" mode are recorded for launches through rustyhome only; local, clearable in Settings, never exported | No |
 
 - `android:allowBackup="false"`: no cloud backup, no device-to-device
   transfer by default. Layout export/import is a local file (JSON,

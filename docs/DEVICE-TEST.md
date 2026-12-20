@@ -193,6 +193,7 @@ first build where widget content can physically appear.
 | S3 | On the new last screen, swipe right once, wait >4 s for the message to disappear, swipe right again | Hint shows again; still no new screen (expired hint re-arms, does not create) |
 | S4 | Tap **+** / home options → add screen | Screen created directly with the same "Screen created" message |
 | S5 | Open **Add widget** (first time after reboot, then again) | Page appears immediately (skeleton or list), list fills in; second open is instant from cache. Diagnostics shows picker load ms |
+| S6 | In Apps tap the mode button repeatedly | Cycles Alphabetical -> By usage (Today/This week/This month/Later) -> Install newest -> Install oldest, immediately each tap; search still works in each mode; mode persists after reopen |
 
 ## Part 2 — Widgets (W)
 

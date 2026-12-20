@@ -95,6 +95,9 @@ pub const LAYOUT_FORMAT: &str = "rustyhome-layout";
 pub const EXPORT_FORMAT: &str = "rustyhome-export";
 pub const ALIASES_FORMAT: &str = "rustyhome-aliases";
 pub const FREQUENCY_FORMAT: &str = "rustyhome-frequency";
+pub const USAGE_FORMAT: &str = "rustyhome-usage";
+/// Cap on local usage entries (last-launched per app).
+pub const MAX_USAGE_ENTRIES: usize = 2048;
 pub const UNDO_FORMAT: &str = "rustyhome-import-undo";
 pub const REBIND_FORMAT: &str = "rustyhome-widget-rebind";
 /// Widget-rebind queue file version written by this build. A
@@ -2057,6 +2060,76 @@ pub fn decode_frequency(text: &str) -> Result<FrequencyStore> {
     }
     // Rejects counts-while-disabled: that state must not exist.
     FrequencyStore::restore(enabled, counts).map_err(PersistError::Invalid)
+}
+
+/// Local usage history: last-launched epoch ms per app, recorded
+/// only for launches through rustyhome. Local-only, clearable in
+/// Settings, never exported/shared (like frequency counts).
+pub fn encode_usage(usage: &std::collections::BTreeMap<AppId, i64>) -> String {
+    let mut out = String::new();
+    Json::Obj(vec![
+        ("format".into(), Json::Str(USAGE_FORMAT.into())),
+        ("version".into(), Json::Int(1)),
+        (
+            "launches".into(),
+            Json::Arr(
+                usage
+                    .iter()
+                    .map(|(app, at)| {
+                        Json::Obj(vec![
+                            ("app".into(), app_json(app)),
+                            ("at_ms".into(), Json::Int(*at)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+    .write(&mut out);
+    out.push('\n');
+    out
+}
+
+pub fn decode_usage(text: &str) -> Result<std::collections::BTreeMap<AppId, i64>> {
+    let json = Parser::parse(text)?;
+    let format = json
+        .get("format")
+        .map(|f| f.as_str())
+        .transpose()?
+        .unwrap_or("");
+    if format != USAGE_FORMAT {
+        return Err(PersistError::WrongFormat(format.to_string()));
+    }
+    let version = json
+        .get("version")
+        .ok_or_else(|| PersistError::Parse("version missing".into()))?
+        .as_int()?;
+    if version != 1 {
+        return Err(PersistError::UnsupportedVersion(version));
+    }
+    let launches = json
+        .get("launches")
+        .ok_or_else(|| PersistError::Parse("launches missing".into()))?
+        .as_arr()?;
+    if launches.len() > MAX_USAGE_ENTRIES {
+        return Err(PersistError::Invalid("too many usage entries".into()));
+    }
+    let mut usage = std::collections::BTreeMap::new();
+    for entry in launches {
+        let app = app_from_json(
+            entry
+                .get("app")
+                .ok_or_else(|| PersistError::Parse("launch.app missing".into()))?,
+        )?;
+        let at = entry
+            .get("at_ms")
+            .ok_or_else(|| PersistError::Parse("launch.at_ms missing".into()))?
+            .as_int()?;
+        if at <= 0 || usage.insert(app, at).is_some() {
+            return Err(PersistError::Invalid("bad usage entry".into()));
+        }
+    }
+    Ok(usage)
 }
 
 // ---------- import undo ----------

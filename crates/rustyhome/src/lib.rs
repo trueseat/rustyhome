@@ -54,7 +54,8 @@ use gpui::{
     WindowOptions,
 };
 use rustyhome_core::apps_groups::{
-    apps_window, build_apps_presentation, AppsGroupEntry, AppsGroupKey, AppsRow,
+    apps_window, build_apps_presentation_mode, AppsDisplayMode, AppsGroupEntry, AppsGroupKey,
+    AppsRow,
 };
 use rustyhome_core::badges::BadgeCounts;
 use rustyhome_core::icon_cache::{
@@ -877,6 +878,8 @@ struct ShellPrefs {
     /// starts expanded rather than importing another device's
     /// profile ids as group keys.
     collapsed_groups: BTreeSet<AppsGroupKey>,
+    /// Apps display mode (alphabetical / usage / install date).
+    apps_mode: AppsDisplayMode,
 }
 
 /// Cap on persisted collapsed groups: letters + profiles + home
@@ -890,6 +893,7 @@ impl Default for ShellPrefs {
             reduce_motion: false,
             settings_icons: true,
             collapsed_groups: BTreeSet::new(),
+            apps_mode: AppsDisplayMode::Alphabetical,
         }
     }
 }
@@ -897,9 +901,10 @@ impl Default for ShellPrefs {
 impl ShellPrefs {
     fn encode(&self) -> String {
         let mut text = format!(
-            "reduce_motion={}\nsettings_icons={}\n",
+            "reduce_motion={}\nsettings_icons={}\napps_mode={}\n",
             if self.reduce_motion { "1" } else { "0" },
-            if self.settings_icons { "1" } else { "0" }
+            if self.settings_icons { "1" } else { "0" },
+            self.apps_mode.id()
         );
         // One line per collapsed group, in key order. Older
         // builds ignore the unknown key, so downgrading loses
@@ -931,6 +936,11 @@ impl ShellPrefs {
                     "0" | "false" => prefs.settings_icons = false,
                     _ => {}
                 },
+                "apps_mode" => {
+                    if let Some(mode) = AppsDisplayMode::parse_id(value.trim()) {
+                        prefs.apps_mode = mode;
+                    }
+                }
                 "collapsed_group" => {
                     let group = AppsGroupKey::parse_id(value.trim())
                         .filter(|_| prefs.collapsed_groups.len() < MAX_COLLAPSED_GROUPS);
@@ -1817,6 +1827,7 @@ struct AppInfo {
     locked: bool,
     version_code: i64,
     last_update_ms: i64,
+    first_install_ms: i64,
 }
 
 /// rustyhome's own surfaces as apps (0.4.0 feedback: Settings
@@ -1858,6 +1869,7 @@ fn synthetic_info(label: &str) -> AppInfo {
         locked: false,
         version_code: 0,
         last_update_ms: 0,
+        first_install_ms: 0,
     }
 }
 
@@ -2035,6 +2047,11 @@ pub struct Home {
     aliases_path: Option<PathBuf>,
     frequency: FrequencyStore,
     frequency_path: Option<PathBuf>,
+    /// Local last-launched times (usage display mode): only
+    /// launches through rustyhome, on-device, clearable in
+    /// Settings, never exported.
+    usage: std::collections::BTreeMap<AppId, i64>,
+    usage_path: Option<PathBuf>,
     alias_edit: Option<AppId>,
     alias_text: String,
     profiles: Vec<platform::ProfileInfo>,
@@ -2326,6 +2343,23 @@ impl Home {
             },
             None => FrequencyStore::new(),
         };
+        let usage_path = files_dir.as_ref().map(|d| d.join("usage.json"));
+        let usage = match usage_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+        {
+            Some(text) => match rustyhome_core::decode_usage(&text) {
+                Ok(usage) => usage,
+                Err(e) => {
+                    log::error!("rustyhome: usage file unreadable ({e}); deleting");
+                    if let Some(path) = &usage_path {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    Default::default()
+                }
+            },
+            None => Default::default(),
+        };
         let undo_path = files_dir.as_ref().map(|d| d.join("import-undo.json"));
         let (undo_available, undo_widget_ids) = match undo_path
             .as_ref()
@@ -2476,6 +2510,8 @@ impl Home {
             aliases_path,
             frequency,
             frequency_path,
+            usage,
+            usage_path,
             alias_edit: None,
             alias_text: String::new(),
             profiles: platform::list_profiles(),
@@ -2737,6 +2773,43 @@ impl Home {
     fn record_launch(&mut self, app: &AppId) {
         if self.frequency.record_launch(app) {
             self.save_frequency();
+        }
+        // Usage history for the Apps "By usage" mode: launches
+        // through rustyhome only, local file, clearable in
+        // Settings, never exported.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if now_ms > 0 {
+            self.usage.insert(app.clone(), now_ms);
+            if self.usage.len() > 2048 {
+                if let Some(oldest) = self
+                    .usage
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(app, _)| app.clone())
+                {
+                    self.usage.remove(&oldest);
+                }
+            }
+            self.save_usage();
+        }
+    }
+
+    fn save_usage(&mut self) {
+        if let Some(path) = &self.usage_path {
+            let text = rustyhome_core::encode_usage(&self.usage);
+            if let Err(e) = atomic_write(path, text.as_bytes()) {
+                log::error!("rustyhome: save usage failed: {e}");
+            }
+        }
+    }
+
+    fn clear_usage(&mut self) {
+        self.usage.clear();
+        if let Some(path) = &self.usage_path {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -3610,6 +3683,7 @@ impl Home {
                         locked: e.is_locked,
                         version_code: e.version_code,
                         last_update_ms: e.last_update_ms,
+                        first_install_ms: e.first_install_ms,
                     };
                     // Icon: enumeration PNG -> memory cache (pinned later
                     // for home/dock) + disk cache for next cold start.
@@ -8601,11 +8675,31 @@ impl Home {
                         private,
                         self.profile_label(profile),
                     ),
+                    last_launched_ms: hit
+                        .target
+                        .app()
+                        .and_then(|app| self.usage.get(app).copied()),
+                    install_ms: hit
+                        .target
+                        .app()
+                        .and_then(|app| self.apps.get(app))
+                        .map(|info| info.first_install_ms)
+                        .unwrap_or(0),
                 }
             })
             .collect();
-        let presentation =
-            build_apps_presentation(entries, searching, &self.shell_prefs.collapsed_groups, cols);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let presentation = build_apps_presentation_mode(
+            entries,
+            searching,
+            &self.shell_prefs.collapsed_groups,
+            cols,
+            self.shell_prefs.apps_mode,
+            now_ms,
+        );
         let row_heights: Vec<f32> = presentation
             .rows
             .iter()
@@ -8854,6 +8948,28 @@ impl Home {
                         cx.notify();
                     })),
             );
+        // Display-mode button (owner feedback 2026-12-20): one
+        // tap cycles alphabetical -> usage -> install newest ->
+        // install oldest. Pure re-presentation of enumerated
+        // entries, so switching is immediate; persisted.
+        {
+            let mode = self.shell_prefs.apps_mode;
+            search_row = search_row.child(self.chip_aria(
+                "apps-mode",
+                format!("{} {}", mode.glyph(), mode.label()),
+                format!("Apps display mode: {}. Tap to change", mode.label()),
+                cx,
+                |this, _cx| {
+                    this.shell_prefs.apps_mode = this.shell_prefs.apps_mode.next();
+                    this.drawer_offset.set(0.0);
+                    this.save_shell_prefs();
+                    let _ = platform::announce(&format!(
+                        "Apps display: {}",
+                        this.shell_prefs.apps_mode.label()
+                    ));
+                },
+            ));
+        }
         if !self.query.is_empty() {
             // Clear-query control (audit G13). Spoken label says
             // what is being cleared; clearing announces itself and
@@ -8928,7 +9044,7 @@ impl Home {
     /// Display only — never logged, persisted, or exported.
     fn diagnostics_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        lines.push("rustyhome 0.10.1 (versionCode 1001)".to_string());
+        lines.push("rustyhome 0.10.2 (versionCode 1002)".to_string());
         lines.push(format!(
             "Gestures: swipe up = {}, swipe down = {}, double-tap empty = {}, long-press empty = {}",
             self.gestures.swipe_up.label(),
@@ -9629,6 +9745,38 @@ impl Home {
                         this.frequency.clear();
                         this.save_frequency();
                         this.set_status("Launch-frequency data cleared");
+                    },
+                ))
+                .child(self.menu_row_icon(
+                    "set-apps-mode".into(),
+                    "▦",
+                    0x0f766e,
+                    format!(
+                        "Apps display mode: {} (tap to change)",
+                        self.shell_prefs.apps_mode.label()
+                    ),
+                    cx,
+                    |this, _cx| {
+                        this.shell_prefs.apps_mode = this.shell_prefs.apps_mode.next();
+                        this.save_shell_prefs();
+                        this.set_status(format!(
+                            "Apps display: {}",
+                            this.shell_prefs.apps_mode.label()
+                        ));
+                    },
+                ))
+                .child(self.menu_row_icon(
+                    "set-usage-clear".into(),
+                    "✕",
+                    0x0f766e,
+                    format!(
+                        "Clear usage history ({} app(s); last-opened times for By usage, on-device only, never exported)",
+                        self.usage.len()
+                    ),
+                    cx,
+                    |this, _cx| {
+                        this.clear_usage();
+                        this.set_status("Usage history cleared");
                     },
                 ));
         }
@@ -12990,8 +13138,17 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            apps_mode: AppsDisplayMode::Usage,
         };
         assert_eq!(ShellPrefs::decode(&prefs.encode()), prefs);
+        assert_eq!(
+            ShellPrefs::default().apps_mode,
+            AppsDisplayMode::Alphabetical
+        );
+        assert_eq!(
+            ShellPrefs::decode("apps_mode=bogus\n").apps_mode,
+            AppsDisplayMode::Alphabetical
+        );
         assert!(ShellPrefs::decode("reduce_motion=true\n").reduce_motion);
         // Old files without the keys keep icons on, all expanded.
         let old = ShellPrefs::decode("reduce_motion=1\n");

@@ -36,6 +36,8 @@ pub struct AppEntry {
     pub version_code: i64,
     /// Last update time in epoch ms; 0 if unknown.
     pub last_update_ms: i64,
+    /// First install time in epoch ms; 0 if unknown.
+    pub first_install_ms: i64,
     /// PNG bytes of the rendered icon (144px, circle-masked adaptive;
     /// may be empty if rendering failed).
     pub icon_png: Vec<u8>,
@@ -766,6 +768,7 @@ mod android_impl {
                 is_locked: get(12) == "1" || (get(11) == "1" && get(8) == "1"),
                 version_code: parse_i64(9),
                 last_update_ms: parse_i64(10),
+                first_install_ms: parse_i64(13),
                 icon_png: b64_decode(get(3)),
             });
         }

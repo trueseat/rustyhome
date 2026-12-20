@@ -68,8 +68,9 @@ pub use agent::{
     MAX_JSON_NODES,
 };
 pub use apps_groups::{
-    apps_window, build_apps_presentation, group_browse_apps, AppsGroup, AppsGroupEntry,
-    AppsGroupKey, AppsPresentation, AppsRow, AppsWindow,
+    apps_window, build_apps_presentation, build_apps_presentation_mode, group_browse_apps,
+    group_usage_apps, sort_install_apps, usage_bucket, AppsDisplayMode, AppsGroup, AppsGroupEntry,
+    AppsGroupKey, AppsPresentation, AppsRow, AppsWindow, USAGE_TITLES,
 };
 pub use badges::BadgeCounts;
 pub use gestures::{GestureAction, GestureConfig};
@@ -84,12 +85,12 @@ pub use model::{
 };
 pub use persist::{
     clear_rebind_queue, decode_aliases, decode_export, decode_export_bundle, decode_frequency,
-    decode_layout, encode_aliases, encode_export, encode_export_bundle, encode_frequency,
-    encode_layout, is_safe_bundle_entry_name, load_layout, load_rebind_queue, prepare_import,
-    prepare_import_with_gestures, preview_export, save_layout, save_rebind_queue, ExportBundle,
-    ExportOptions, ExportPreview, ExportedWidget, ImportUndoSnapshot, PreparedImport,
-    WidgetRebindQueue, EXPORT_FORMAT_VERSION, FORMAT_VERSION, MAX_EXPORT_BYTES, MAX_IMPORT_BYTES,
-    MAX_REBIND_SPECS, REBIND_FORMAT, REBIND_FORMAT_VERSION,
+    decode_layout, decode_usage, encode_aliases, encode_export, encode_export_bundle,
+    encode_frequency, encode_layout, encode_usage, is_safe_bundle_entry_name, load_layout,
+    load_rebind_queue, prepare_import, prepare_import_with_gestures, preview_export, save_layout,
+    save_rebind_queue, ExportBundle, ExportOptions, ExportPreview, ExportedWidget,
+    ImportUndoSnapshot, PreparedImport, WidgetRebindQueue, EXPORT_FORMAT_VERSION, FORMAT_VERSION,
+    MAX_EXPORT_BYTES, MAX_IMPORT_BYTES, MAX_REBIND_SPECS, REBIND_FORMAT, REBIND_FORMAT_VERSION,
 };
 pub use search::{
     clean_alias, normalize, AliasError, AliasStore, FolderSearchEntry, FrequencyStore, SearchHit,

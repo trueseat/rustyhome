@@ -74,6 +74,70 @@ pub enum AppsGroupKey {
     Letter(char),
     /// One non-personal profile.
     Profile(ProfileId),
+    /// Usage bucket: 0 today, 1 this week, 2 this month,
+    /// 3 later/never (rolling windows, see `usage_bucket`).
+    Usage(u8),
+    /// Install-date list; true = newest first.
+    Install(bool),
+}
+
+/// Apps display mode (owner feedback 2026-12-20): one button
+/// cycles alphabetical groups -> usage groups -> install date
+/// newest -> install date oldest. Switching is a pure
+/// re-presentation of already-enumerated entries: no platform
+/// query, no icon reload, so it is immediate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppsDisplayMode {
+    #[default]
+    Alphabetical,
+    Usage,
+    InstallNewest,
+    InstallOldest,
+}
+
+impl AppsDisplayMode {
+    pub fn next(self) -> AppsDisplayMode {
+        match self {
+            AppsDisplayMode::Alphabetical => AppsDisplayMode::Usage,
+            AppsDisplayMode::Usage => AppsDisplayMode::InstallNewest,
+            AppsDisplayMode::InstallNewest => AppsDisplayMode::InstallOldest,
+            AppsDisplayMode::InstallOldest => AppsDisplayMode::Alphabetical,
+        }
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            AppsDisplayMode::Alphabetical => "alphabetical",
+            AppsDisplayMode::Usage => "usage",
+            AppsDisplayMode::InstallNewest => "install-newest",
+            AppsDisplayMode::InstallOldest => "install-oldest",
+        }
+    }
+    pub fn parse_id(id: &str) -> Option<AppsDisplayMode> {
+        match id {
+            "alphabetical" => Some(AppsDisplayMode::Alphabetical),
+            "usage" => Some(AppsDisplayMode::Usage),
+            "install-newest" => Some(AppsDisplayMode::InstallNewest),
+            "install-oldest" => Some(AppsDisplayMode::InstallOldest),
+            _ => None,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            AppsDisplayMode::Alphabetical => "Alphabetical",
+            AppsDisplayMode::Usage => "By usage",
+            AppsDisplayMode::InstallNewest => "Install date, newest first",
+            AppsDisplayMode::InstallOldest => "Install date, oldest first",
+        }
+    }
+    /// Short glyph for the mode button.
+    pub fn glyph(self) -> &'static str {
+        match self {
+            AppsDisplayMode::Alphabetical => "A\u{2013}Z",
+            AppsDisplayMode::Usage => "\u{25f7}",
+            AppsDisplayMode::InstallNewest => "\u{2193}",
+            AppsDisplayMode::InstallOldest => "\u{2191}",
+        }
+    }
 }
 
 impl AppsGroupKey {
@@ -85,6 +149,14 @@ impl AppsGroupKey {
             AppsGroupKey::Home => "home".to_string(),
             AppsGroupKey::Letter(letter) => format!("letter-{:x}", *letter as u32),
             AppsGroupKey::Profile(profile) => format!("profile-{}", profile.0),
+            AppsGroupKey::Usage(bucket) => format!("usage-{bucket}"),
+            AppsGroupKey::Install(newest) => {
+                if *newest {
+                    "install-newest".into()
+                } else {
+                    "install-oldest".into()
+                }
+            }
         }
     }
 
@@ -106,6 +178,19 @@ impl AppsGroupKey {
             // group we can render.
             if letter == '#' || (letter.is_alphabetic() && !letter.is_uppercase()) {
                 return Some(AppsGroupKey::Letter(letter));
+            }
+            return None;
+        }
+        if id == "install-newest" {
+            return Some(AppsGroupKey::Install(true));
+        }
+        if id == "install-oldest" {
+            return Some(AppsGroupKey::Install(false));
+        }
+        if let Some(raw) = id.strip_prefix("usage-") {
+            let bucket: u8 = raw.parse().ok()?;
+            if bucket <= 3 {
+                return Some(AppsGroupKey::Usage(bucket));
             }
             return None;
         }
@@ -136,6 +221,13 @@ pub struct AppsGroupEntry {
     /// the app groups by letter. The shell decides which profile
     /// is primary; core never assumes id 0 is personal here.
     pub profile_title: Option<String>,
+    /// Last launched through rustyhome (epoch ms), from the
+    /// local usage store; `None` = never launched via
+    /// rustyhome (honestly bucketed as Later).
+    pub last_launched_ms: Option<i64>,
+    /// First install time (epoch ms); 0 = unknown (sorts last
+    /// in both install directions).
+    pub install_ms: i64,
 }
 
 /// One browse group: header identity plus its items in input
@@ -288,6 +380,149 @@ pub fn group_browse_apps(
         });
     }
     groups
+}
+
+pub const USAGE_TITLES: [&str; 4] = ["Today", "This week", "This month", "Later"];
+
+/// Rolling usage bucket for a last-launched time: today =
+/// last 24 h, this week = last 7 days, this month = last
+/// 30 days, later = older or never launched via rustyhome.
+/// Rolling windows need no timezone/calendar data.
+pub fn usage_bucket(last_launched_ms: Option<i64>, now_ms: i64) -> u8 {
+    let Some(at) = last_launched_ms else { return 3 };
+    let age = now_ms.saturating_sub(at);
+    if age < 24 * 60 * 60 * 1000 {
+        0
+    } else if age < 7 * 24 * 60 * 60 * 1000 {
+        1
+    } else if age < 30 * 24 * 60 * 60 * 1000 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Partition into usage groups; inside a bucket, most recently
+/// launched first (never-launched keep input/alphabetical
+/// order in Later).
+pub fn group_usage_apps(
+    entries: Vec<AppsGroupEntry>,
+    now_ms: i64,
+    collapsed: &BTreeSet<AppsGroupKey>,
+) -> Vec<AppsGroup> {
+    let mut buckets: [Vec<AppsGroupEntry>; 4] = Default::default();
+    for entry in entries {
+        buckets[usage_bucket(entry.last_launched_ms, now_ms) as usize].push(entry);
+    }
+    let mut groups = Vec::new();
+    for (bucket, mut items) in buckets.into_iter().enumerate() {
+        if items.is_empty() {
+            continue;
+        }
+        items.sort_by(|a, b| {
+            b.last_launched_ms
+                .unwrap_or(i64::MIN)
+                .cmp(&a.last_launched_ms.unwrap_or(i64::MIN))
+        });
+        let key = AppsGroupKey::Usage(bucket as u8);
+        groups.push(AppsGroup {
+            key,
+            title: if bucket == 3 {
+                "Later / never opened here".to_string()
+            } else {
+                USAGE_TITLES[bucket].to_string()
+            },
+            collapsed: collapsed.contains(&key),
+            items,
+        });
+    }
+    groups
+}
+
+/// Install-date order: known install times first (newest or
+/// oldest per `newest`), unknown (0) always last; ties keep
+/// input order.
+pub fn sort_install_apps(entries: &mut [AppsGroupEntry], newest: bool) {
+    entries.sort_by(|a, b| match (a.install_ms > 0, b.install_ms > 0) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (true, true) if newest => b.install_ms.cmp(&a.install_ms),
+        (true, true) => a.install_ms.cmp(&b.install_ms),
+        (false, false) => std::cmp::Ordering::Equal,
+    });
+}
+
+fn groups_to_presentation(groups: Vec<AppsGroup>, cols: usize) -> AppsPresentation {
+    let mut rows = Vec::new();
+    let mut visible_items = 0usize;
+    for group in &groups {
+        rows.push(AppsRow::Header {
+            key: group.key,
+            title: group.title.clone(),
+            count: group.count(),
+            collapsed: group.collapsed,
+        });
+        if !group.collapsed {
+            visible_items += group.count();
+            for chunk in group.items.chunks(cols) {
+                rows.push(AppsRow::Cells {
+                    targets: chunk.iter().map(|e| e.target.clone()).collect(),
+                });
+            }
+        }
+    }
+    AppsPresentation {
+        groups,
+        rows,
+        visible_items,
+    }
+}
+
+/// Mode-aware presentation. Search is flat in every mode.
+pub fn build_apps_presentation_mode(
+    mut entries: Vec<AppsGroupEntry>,
+    searching: bool,
+    collapsed: &BTreeSet<AppsGroupKey>,
+    cols: usize,
+    mode: AppsDisplayMode,
+    now_ms: i64,
+) -> AppsPresentation {
+    let cols = cols.max(1);
+    if searching {
+        return build_apps_presentation(entries, true, collapsed, cols);
+    }
+    match mode {
+        AppsDisplayMode::Alphabetical => {
+            groups_to_presentation(group_browse_apps(entries, collapsed), cols)
+        }
+        AppsDisplayMode::Usage => {
+            groups_to_presentation(group_usage_apps(entries, now_ms, collapsed), cols)
+        }
+        AppsDisplayMode::InstallNewest | AppsDisplayMode::InstallOldest => {
+            let newest = mode == AppsDisplayMode::InstallNewest;
+            sort_install_apps(&mut entries, newest);
+            let key = AppsGroupKey::Install(newest);
+            let group = AppsGroup {
+                key,
+                title: if newest {
+                    "Installed, newest first".to_string()
+                } else {
+                    "Installed, oldest first".to_string()
+                },
+                collapsed: collapsed.contains(&key),
+                items: entries,
+            };
+            if group.items.is_empty() {
+                AppsPresentation {
+                    groups: Vec::new(),
+                    rows: Vec::new(),
+                    visible_items: 0,
+                }
+            } else {
+                groups_to_presentation(vec![group], cols)
+            }
+        }
+    }
 }
 
 /// Build the row model for one frame. `searching` selects the
@@ -446,6 +681,8 @@ mod tests {
             on_home: false,
             profile: ProfileId::PERSONAL,
             profile_title: None,
+            last_launched_ms: None,
+            install_ms: 0,
         }
     }
 
@@ -463,6 +700,8 @@ mod tests {
             on_home: false,
             profile: ProfileId(profile),
             profile_title: Some(title.to_string()),
+            last_launched_ms: None,
+            install_ms: 0,
         }
     }
 
@@ -614,6 +853,8 @@ mod tests {
                 on_home: false,
                 profile: ProfileId::PERSONAL,
                 profile_title: None,
+                last_launched_ms: None,
+                install_ms: 0,
             },
             AppsGroupEntry {
                 target: SearchTarget::Folder {
@@ -624,6 +865,8 @@ mod tests {
                 on_home: false,
                 profile: ProfileId::PERSONAL,
                 profile_title: None,
+                last_launched_ms: None,
+                install_ms: 0,
             },
         ];
         entries[0].on_home = true;
@@ -674,6 +917,71 @@ mod tests {
         ] {
             assert_eq!(AppsGroupKey::parse_id(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn usage_buckets_and_install_sort_and_mode_cycle() {
+        let now = 100 * 24 * 60 * 60 * 1000i64;
+        let day = 24 * 60 * 60 * 1000i64;
+        assert_eq!(usage_bucket(Some(now - day + 1), now), 0);
+        assert_eq!(usage_bucket(Some(now - day), now), 1);
+        assert_eq!(usage_bucket(Some(now - 7 * day), now), 2);
+        assert_eq!(usage_bucket(Some(now - 30 * day), now), 3);
+        assert_eq!(usage_bucket(None, now), 3);
+        let mut a = entry("Alpha", "a.alpha");
+        a.last_launched_ms = Some(now - 1000);
+        a.install_ms = 300;
+        let mut b = entry("Bank", "b.bank");
+        b.last_launched_ms = Some(now - 3 * day);
+        b.install_ms = 100;
+        let c = entry("Chat", "c.chat"); // never, install unknown
+        let groups = group_usage_apps(vec![b.clone(), c.clone(), a.clone()], now, &BTreeSet::new());
+        assert_eq!(
+            titles(&groups),
+            ["Today", "This week", "Later / never opened here"]
+        );
+        let mut entries = vec![b, c, a];
+        sort_install_apps(&mut entries, true);
+        assert_eq!(
+            entries.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(),
+            ["Alpha", "Bank", "Chat"]
+        );
+        sort_install_apps(&mut entries, false);
+        assert_eq!(
+            entries.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(),
+            ["Bank", "Alpha", "Chat"]
+        );
+        // Mode cycle + ids round-trip; group keys too.
+        let mut mode = AppsDisplayMode::Alphabetical;
+        for expected in [
+            AppsDisplayMode::Usage,
+            AppsDisplayMode::InstallNewest,
+            AppsDisplayMode::InstallOldest,
+            AppsDisplayMode::Alphabetical,
+        ] {
+            mode = mode.next();
+            assert_eq!(mode, expected);
+            assert_eq!(AppsDisplayMode::parse_id(mode.id()), Some(mode));
+        }
+        for key in [
+            AppsGroupKey::Usage(0),
+            AppsGroupKey::Usage(3),
+            AppsGroupKey::Install(true),
+            AppsGroupKey::Install(false),
+        ] {
+            assert_eq!(AppsGroupKey::parse_id(&key.id()), Some(key));
+        }
+        assert_eq!(AppsGroupKey::parse_id("usage-4"), None);
+        // Search stays flat in usage mode.
+        let p = build_apps_presentation_mode(
+            vec![entry("Alpha", "a.alpha")],
+            true,
+            &BTreeSet::new(),
+            4,
+            AppsDisplayMode::Usage,
+            now,
+        );
+        assert!(p.groups.is_empty() && p.visible_items == 1);
     }
 
     const HEADER_H: f32 = 48.0;

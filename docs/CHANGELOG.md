@@ -6,7 +6,7 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
-## [0.10.1] — 2026-12-20 (versionCode 1001)
+## [0.10.2] — 2026-12-20 (versionCode 1002)
 
 Owner feedback: creating a screen by moving right should still
 be possible — first move shows the message, moving right one
@@ -34,6 +34,15 @@ more time creates the screen and shows that it was created.
   "Loading widgets…" skeleton + deferred load after first
   paint, rendered rows capped at 60 (search narrows), picker
   load timing in diagnostics. Not device-verified yet.
+- Apps display modes: one button in Apps cycles Alphabetical
+  groups -> By usage (Today / This week / This month /
+  Later-never, rolling windows from local last-opened times
+  recorded only for launches through rustyhome, clearable in
+  Settings, never exported) -> Install date newest -> oldest
+  (firstInstallTime; unknown sorts last). Switching is a pure
+  re-presentation of enumerated entries (immediate, no
+  re-enumeration/icon reload), persisted; search stays flat
+  relevance order in every mode.
 
 ## [0.10.0] — 2026-12-20 (versionCode 1000)
 

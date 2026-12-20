@@ -61,7 +61,8 @@ import java.util.Set;
  *   <li>listApps, one app per line:
  *       key \t label \t package \t base64-png-icon \t class \t profileId
  *       \t profileSerial \t isManaged(0/1) \t isQuiet(0/1)
- *       \t versionCode \t lastUpdateMs \t isPrivate(0/1) \t isLocked(0/1).
+ *       \t versionCode \t lastUpdateMs \t isPrivate(0/1) \t isLocked(0/1)
+ *       \t firstInstallMs.
  *       Apps of a locked Private Space profile are never listed (the
  *       profile is not even queried); a paused work/clone profile's
  *       apps are listed with isQuiet=1, as before.</li>
@@ -622,7 +623,7 @@ public final class LauncherBridge {
     }
 
     /**
-     * [versionCode, lastUpdateMs] via PackageManager, 0/0 if unknown.
+     * [versionCode, lastUpdateMs, firstInstallMs] via PackageManager, 0s if unknown.
      * Note: this queries the primary profile's PackageManager, so an app
      * installed only in a work profile reports 0/0 (there is no public
      * cross-profile PackageInfo API).
@@ -631,12 +632,13 @@ public final class LauncherBridge {
                                          Map<String, long[]> cache) {
         long[] cached = cache.get(pkg);
         if (cached != null) return cached;
-        long[] result = new long[] {0, 0};
+        long[] result = new long[] {0, 0, 0};
         try {
             PackageInfo info = activity.getPackageManager().getPackageInfo(pkg, 0);
             result[0] = Build.VERSION.SDK_INT >= 28
                     ? info.getLongVersionCode() : info.versionCode;
             result[1] = info.lastUpdateTime;
+            result[2] = info.firstInstallTime;
         } catch (PackageManager.NameNotFoundException | RuntimeException e) {
             // keep 0/0
         }
@@ -840,7 +842,8 @@ public final class LauncherBridge {
                       .append(version[0]).append('\t')
                       .append(version[1]).append('\t')
                       .append(state.privateProfile ? '1' : '0').append('\t')
-                      .append(state.locked ? '1' : '0').append('\n');
+                      .append(state.locked ? '1' : '0').append('\t')
+                      .append(version[2]).append('\n');
                 }
             }
         }
