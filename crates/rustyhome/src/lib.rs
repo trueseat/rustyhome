@@ -823,6 +823,10 @@ enum Screen {
     Home,
     Drawer,
     Settings,
+    /// Debug/diagnostics sub-screen, opened only from the
+    /// single "Diagnostics" row in Settings; Back returns to
+    /// Settings (like Widgets / the icon picker).
+    Diagnostics,
     Widgets,
     OverridePicker,
 }
@@ -880,6 +884,20 @@ struct ShellPrefs {
     collapsed_groups: BTreeSet<AppsGroupKey>,
     /// Apps display mode (alphabetical / usage / install date).
     apps_mode: AppsDisplayMode,
+    /// Low-end mode: flat scrims, no popup shadows, no page
+    /// slide / wallpaper parallax, smaller icons. Manual toggle
+    /// in Settings (Performance); a slow-frame hint can suggest
+    /// it, never enables it silently.
+    low_end: bool,
+    /// Quick-menu pins, in display order: `cmd:<bridge command>`
+    /// or `app:<profile>:<package>/<class>` (see `quick_pin_*`).
+    /// Shell-local like the flags above.
+    quick_pins: Vec<String>,
+    /// Gesture slot the quick menu takes over while set (shell
+    /// placeholder until core `GestureAction` grows a quick-menu
+    /// action; the configured core action for that slot is then
+    /// shadowed, which Settings states next to the row).
+    quick_gesture: QuickGesture,
 }
 
 /// Cap on persisted collapsed groups: letters + profiles + home
@@ -894,6 +912,9 @@ impl Default for ShellPrefs {
             settings_icons: true,
             collapsed_groups: BTreeSet::new(),
             apps_mode: AppsDisplayMode::Alphabetical,
+            low_end: false,
+            quick_pins: default_quick_pins(),
+            quick_gesture: QuickGesture::Off,
         }
     }
 }
@@ -901,11 +922,19 @@ impl Default for ShellPrefs {
 impl ShellPrefs {
     fn encode(&self) -> String {
         let mut text = format!(
-            "reduce_motion={}\nsettings_icons={}\napps_mode={}\n",
+            "reduce_motion={}\nsettings_icons={}\napps_mode={}\nlow_end={}\nquick_gesture={}\nquick_pins_set=1\n",
             if self.reduce_motion { "1" } else { "0" },
             if self.settings_icons { "1" } else { "0" },
-            self.apps_mode.id()
+            self.apps_mode.id(),
+            if self.low_end { "1" } else { "0" },
+            self.quick_gesture.id()
         );
+        // One line per quick pin, in order. `quick_pins_set=1`
+        // above distinguishes "user removed every pin" (no lines)
+        // from an old prefs file (defaults apply).
+        for pin in &self.quick_pins {
+            text.push_str(&format!("quick_pin={pin}\n"));
+        }
         // One line per collapsed group, in key order. Older
         // builds ignore the unknown key, so downgrading loses
         // only the collapse state.
@@ -921,6 +950,8 @@ impl ShellPrefs {
     /// in the set, and the set is capped.
     fn decode(text: &str) -> ShellPrefs {
         let mut prefs = ShellPrefs::default();
+        let mut quick_pins_set = false;
+        let mut quick_pins: Vec<String> = Vec::new();
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -948,11 +979,699 @@ impl ShellPrefs {
                         prefs.collapsed_groups.insert(group);
                     }
                 }
+                "low_end" => match value.trim() {
+                    "1" | "true" => prefs.low_end = true,
+                    "0" | "false" => prefs.low_end = false,
+                    _ => {}
+                },
+                "quick_gesture" => {
+                    if let Some(gesture) = QuickGesture::parse_id(value.trim()) {
+                        prefs.quick_gesture = gesture;
+                    }
+                }
+                "quick_pins_set" => quick_pins_set = value.trim() == "1",
+                "quick_pin" => {
+                    let pin = value.trim();
+                    if valid_quick_pin(pin)
+                        && quick_pins.len() < MAX_QUICK_PINS
+                        && !quick_pins.iter().any(|p| p == pin)
+                    {
+                        quick_pins.push(pin.to_string());
+                    }
+                }
                 _ => {}
             }
         }
+        if quick_pins_set {
+            prefs.quick_pins = quick_pins;
+        }
         prefs
     }
+}
+
+/// Gesture slot the quick menu can take over (shell-local
+/// placeholder: core `GestureAction` has no quick-menu action in
+/// this worktree, and this track may not edit core. When the
+/// integrator adds one, this enum and the shadowing in
+/// `run_gesture_action` go away and the slot's core action simply
+/// becomes "Quick menu".)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum QuickGesture {
+    Off,
+    SwipeUp,
+    SwipeDown,
+    DoubleTap,
+    LongPress,
+}
+
+impl QuickGesture {
+    fn id(self) -> &'static str {
+        match self {
+            QuickGesture::Off => "off",
+            QuickGesture::SwipeUp => "swipe-up",
+            QuickGesture::SwipeDown => "swipe-down",
+            QuickGesture::DoubleTap => "double-tap",
+            QuickGesture::LongPress => "long-press",
+        }
+    }
+
+    fn parse_id(text: &str) -> Option<QuickGesture> {
+        [
+            QuickGesture::Off,
+            QuickGesture::SwipeUp,
+            QuickGesture::SwipeDown,
+            QuickGesture::DoubleTap,
+            QuickGesture::LongPress,
+        ]
+        .into_iter()
+        .find(|g| g.id() == text)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            QuickGesture::Off => "Off",
+            QuickGesture::SwipeUp => "Swipe up",
+            QuickGesture::SwipeDown => "Swipe down",
+            QuickGesture::DoubleTap => "Double-tap empty space",
+            QuickGesture::LongPress => "Long-press empty space",
+        }
+    }
+
+    fn next(self) -> QuickGesture {
+        match self {
+            QuickGesture::Off => QuickGesture::DoubleTap,
+            QuickGesture::DoubleTap => QuickGesture::LongPress,
+            QuickGesture::LongPress => QuickGesture::SwipeUp,
+            QuickGesture::SwipeUp => QuickGesture::SwipeDown,
+            QuickGesture::SwipeDown => QuickGesture::Off,
+        }
+    }
+}
+
+/// Cap on quick-menu pins: the overlay is one glanceable grid,
+/// and the cap stops a corrupt prefs file growing it unboundedly.
+const MAX_QUICK_PINS: usize = 12;
+
+/// Default quick-menu pins: calculator, torch, camera, Settings,
+/// search. Command pins dispatch through
+/// `Home::dispatch_bridge_command`; nothing is enumerated to
+/// render them, so the menu opens instantly.
+fn default_quick_pins() -> Vec<String> {
+    [
+        "cmd:quick_calculator",
+        "cmd:quick_torch",
+        "cmd:quick_camera",
+        "cmd:open_settings_page:main",
+        "cmd:open_search",
+    ]
+    .iter()
+    .map(|pin| pin.to_string())
+    .collect()
+}
+
+/// Pin id for an app: `app:<profile>:<package>/<class>`.
+/// Package/class carry no `/`, whitespace or control chars
+/// (`AppId::validate`), so the encoding round-trips.
+fn app_quick_pin_id(app: &AppId) -> String {
+    format!("app:{}:{}/{}", app.profile.0, app.package, app.class)
+}
+
+/// The app a pin points at, if it is an app pin with a valid id.
+fn quick_pin_app_id(pin: &str) -> Option<AppId> {
+    let rest = pin.strip_prefix("app:")?;
+    let (profile, component) = rest.split_once(':')?;
+    let (package, class) = component.split_once('/')?;
+    AppId::new(package, class, ProfileId(profile.parse().ok()?)).ok()
+}
+
+/// Whether a persisted pin id is well-formed (known command pin
+/// or a valid app pin). Unknown ids drop on decode, like unknown
+/// prefs keys: never guess.
+fn valid_quick_pin(pin: &str) -> bool {
+    if let Some(command) = pin.strip_prefix("cmd:") {
+        matches!(
+            command,
+            "quick_calculator"
+                | "quick_torch"
+                | "quick_camera"
+                | "open_search"
+                | "open_settings_page:main"
+                | "open_settings_page:diagnostics"
+        )
+    } else {
+        quick_pin_app_id(pin).is_some()
+    }
+}
+
+/// Label/glyph/colour for a command pin (`None` for app pins,
+/// whose label/icon come from the app list).
+fn quick_command_pin_meta(pin: &str) -> Option<(&'static str, &'static str, u32)> {
+    match pin {
+        "cmd:quick_calculator" => Some(("Calculator", "=", 0x0f766e)),
+        "cmd:quick_torch" => Some(("Torch", "☀", 0xb45309)),
+        "cmd:quick_camera" => Some(("Camera", "◎", 0x1d4ed8)),
+        "cmd:open_settings_page:main" => Some(("Settings", "⚙", 0x3f6212)),
+        "cmd:open_settings_page:diagnostics" => Some(("Diagnostics", "≡", 0x475569)),
+        "cmd:open_search" => Some(("Search", "⌕", 0x7c3aed)),
+        _ => None,
+    }
+}
+
+/// Whether the slow-frame hint should suggest low-end mode:
+/// measured frame p95 well past a 60 Hz budget, mode still off.
+/// Hint only — enabling is always the user's tap.
+fn low_end_hint(frame_p95_ms: f32, low_end: bool) -> bool {
+    !low_end && frame_p95_ms > 32.0
+}
+
+/// Initial letter for a fallback icon tile: first alphanumeric
+/// char, uppercased; `?` when the label has none.
+fn fallback_initial(label: &str) -> String {
+    label
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+/// Deterministic fallback-tile colour from a seed (package +
+/// label): same app, same colour, every render — no state, no
+/// hashing of anything sensitive, palette entries all carry
+/// white text at AA contrast.
+fn fallback_tile_color(seed: &str) -> u32 {
+    const PALETTE: [u32; 8] = [
+        0x1d4ed8, 0x0f766e, 0x15803d, 0xb45309, 0xb91c1c, 0x7c3aed, 0xbe185d, 0x334155,
+    ];
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in seed.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    PALETTE[(hash % PALETTE.len() as u32) as usize]
+}
+
+// ---- Apps search actions (calculator / units / commands) ----
+//
+// Isolated pure functions: the integrator may swap the local
+// calc/unit evaluation for a core module later; the shell only
+// needs `search_actions(query) -> Vec<SearchAction>` and the
+// bridge command each row dispatches. Early reject keeps normal
+// app search at full speed: a query that cannot be a calculation,
+// conversion or keyword command returns empty after a few prefix
+// checks, and evaluation input is length-capped.
+
+/// One action row above Apps search results.
+#[derive(Clone, PartialEq, Debug)]
+struct SearchAction {
+    label: String,
+    detail: String,
+    glyph: &'static str,
+    color: u32,
+    /// Bridge command for `Home::dispatch_bridge_command`, e.g.
+    /// `copy_text:42`, `set_timer:300`, `web_search:cats`.
+    command: String,
+}
+
+/// Action rows for an Apps search query, best first (at most 3).
+fn search_actions(query: &str) -> Vec<SearchAction> {
+    let q = query.trim();
+    if q.is_empty() || q.chars().count() > 80 {
+        return Vec::new();
+    }
+    // Calculation / unit conversion: must start like a number.
+    let first = q.chars().next().unwrap_or(' ');
+    if first.is_ascii_digit()
+        || ((first == '-' || first == '.' || first == '(')
+            && q.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
+    {
+        if let Some(action) = unit_conversion_action(q) {
+            return vec![action];
+        }
+        if let Some(result) = eval_calculation(q) {
+            let text = format_number(result);
+            return vec![
+                SearchAction {
+                    label: format!("= {text}"),
+                    detail: "Tap to copy the result".into(),
+                    glyph: "=",
+                    color: 0x0f766e,
+                    command: format!("copy_text:{text}"),
+                },
+                SearchAction {
+                    label: "Open calculator".into(),
+                    detail: q.to_string(),
+                    glyph: "=",
+                    color: 0x0f766e,
+                    command: "quick_calculator".into(),
+                },
+            ];
+        }
+        return Vec::new();
+    }
+    // Keyword commands: prefix match only, so ordinary app names
+    // never pay for (or trip) these.
+    let lower = q.to_lowercase();
+    let mut actions = Vec::new();
+    if let Some(rest) = keyword_rest(&lower, "timer") {
+        let (label, command) = match parse_timer_seconds(rest) {
+            Some(seconds) => (
+                format!("Set timer for {}", format_duration(seconds)),
+                format!("set_timer:{seconds}"),
+            ),
+            None => ("Set a timer".to_string(), "set_timer".to_string()),
+        };
+        actions.push(SearchAction {
+            label,
+            detail: "Opens the clock app".into(),
+            glyph: "◷",
+            color: 0xb45309,
+            command,
+        });
+    } else if let Some(rest) = keyword_rest(&lower, "alarm") {
+        let (label, command) = match parse_alarm_time(rest) {
+            Some((h, m)) => (
+                format!("Set alarm for {h:02}:{m:02}"),
+                format!("set_alarm:{h:02}:{m:02}"),
+            ),
+            None => ("Set an alarm".to_string(), "set_alarm".to_string()),
+        };
+        actions.push(SearchAction {
+            label,
+            detail: "Opens the clock app".into(),
+            glyph: "◷",
+            color: 0xb45309,
+            command,
+        });
+    } else if let Some(rest) = keyword_rest(&lower, "settings") {
+        let page = rest.trim().replace(' ', "-");
+        let (label, command) = if page.is_empty() {
+            (
+                "Open rustyhome Settings".to_string(),
+                "open_settings_page:main".to_string(),
+            )
+        } else {
+            (
+                format!("Settings: {}", rest.trim()),
+                format!("open_settings_page:{page}"),
+            )
+        };
+        actions.push(SearchAction {
+            label,
+            detail: "rustyhome Settings".into(),
+            glyph: "⚙",
+            color: 0x3f6212,
+            command,
+        });
+    } else if lower == "diagnostics" {
+        actions.push(SearchAction {
+            label: "Open Diagnostics".into(),
+            detail: "rustyhome Settings".into(),
+            glyph: "≡",
+            color: 0x475569,
+            command: "open_settings_page:diagnostics".into(),
+        });
+    } else if lower == "torch" || lower == "flashlight" {
+        actions.push(SearchAction {
+            label: "Torch".into(),
+            detail: "Toggle the flashlight".into(),
+            glyph: "☀",
+            color: 0xb45309,
+            command: "quick_torch".into(),
+        });
+    } else {
+        for keyword in ["search", "web", "google"] {
+            if let Some(rest) = keyword_rest(&lower, keyword) {
+                let term = rest.trim();
+                if !term.is_empty() {
+                    actions.push(SearchAction {
+                        label: format!("Search the web for “{term}”"),
+                        detail: "Opens your browser".into(),
+                        glyph: "⌕",
+                        color: 0x7c3aed,
+                        command: format!("web_search:{term}"),
+                    });
+                }
+                break;
+            }
+        }
+    }
+    actions
+}
+
+/// `Some(rest)` when `lower` is `keyword` alone or followed by a
+/// space; `None` for mere prefixes ("timers" is an app search).
+fn keyword_rest<'a>(lower: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = lower.strip_prefix(keyword)?;
+    if rest.is_empty() {
+        Some(rest)
+    } else if let Some(rest) = rest.strip_prefix(' ') {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+/// Timer duration in seconds from "5", "5m", "90s", "1h30m",
+/// "5 min", "2 hours" (bare number = minutes). `None` when the
+/// text is not a duration.
+fn parse_timer_seconds(rest: &str) -> Option<u64> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    if let Ok(minutes) = rest.parse::<u64>() {
+        return (minutes > 0 && minutes <= 7 * 24 * 60).then_some(minutes * 60);
+    }
+    let mut total: u64 = 0;
+    let mut number = String::new();
+    let mut chars = rest.chars().peekable();
+    let mut any = false;
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            number.push(c);
+        } else if c == ' ' && number.is_empty() {
+            continue;
+        } else {
+            // Unit word/letter following the number.
+            let mut unit = String::new();
+            if c.is_alphabetic() {
+                unit.push(c);
+                while chars.peek().is_some_and(|n| n.is_alphabetic()) {
+                    unit.push(chars.next().unwrap());
+                }
+            }
+            let value: u64 = number.parse().ok()?;
+            let factor = match unit.as_str() {
+                "s" | "sec" | "secs" | "second" | "seconds" => 1,
+                "m" | "min" | "mins" | "minute" | "minutes" => 60,
+                "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+                _ => return None,
+            };
+            total = total.checked_add(value.checked_mul(factor)?)?;
+            number.clear();
+            any = true;
+        }
+    }
+    if !number.is_empty() || !any || total == 0 || total > 7 * 24 * 3600 {
+        return None;
+    }
+    Some(total)
+}
+
+fn format_duration(seconds: u64) -> String {
+    let (h, m, s) = (seconds / 3600, (seconds % 3600) / 60, seconds % 60);
+    match (h, m, s) {
+        (0, 0, s) => format!("{s} seconds"),
+        (0, m, 0) => format!("{m} minutes"),
+        (h, 0, 0) => format!("{h} hours"),
+        (h, m, 0) => format!("{h} h {m} min"),
+        (0, m, s) => format!("{m} min {s} s"),
+        (h, m, s) => format!("{h} h {m} min {s} s"),
+    }
+}
+
+/// Alarm time from "7", "7:30", "7am", "7:30 pm" (24 h result).
+fn parse_alarm_time(rest: &str) -> Option<(u32, u32)> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let (rest, pm) = if let Some(r) = rest.strip_suffix("pm") {
+        (r.trim(), Some(true))
+    } else if let Some(r) = rest.strip_suffix("am") {
+        (r.trim(), Some(false))
+    } else {
+        (rest, None)
+    };
+    let (h, m) = match rest.split_once(':') {
+        Some((h, m)) => (h.trim().parse::<u32>().ok()?, m.trim().parse::<u32>().ok()?),
+        None => (rest.parse::<u32>().ok()?, 0),
+    };
+    if m > 59 {
+        return None;
+    }
+    let h = match pm {
+        Some(true) if h < 12 => h + 12,
+        Some(false) if h == 12 => 0,
+        _ => h,
+    };
+    (h <= 23).then_some((h, m))
+}
+
+/// Evaluate a plain arithmetic query (`+ - * / % ^`, parens,
+/// unary minus, `x`/`×`/`÷` as operators, trailing `%` as
+/// percent). `None` for anything that is not a complete, finite
+/// calculation — including a bare number, which stays an app
+/// search. Recursive descent over at most 80 chars.
+fn eval_calculation(query: &str) -> Option<f64> {
+    let q = query.replace(['×', 'x', 'X'], "*").replace('÷', "/");
+    // Charset gate + must contain an operator (a bare number or
+    // a phone-number-like string is not a calculation).
+    let mut has_operator = false;
+    for (i, c) in q.chars().enumerate() {
+        match c {
+            '0'..='9' | '.' | ',' | ' ' | '(' | ')' => {}
+            '+' | '*' | '/' | '%' | '^' => has_operator = true,
+            '-' if i > 0 => has_operator = true,
+            '-' => {}
+            _ => return None,
+        }
+    }
+    if !has_operator {
+        return None;
+    }
+    let chars: Vec<char> = q.chars().filter(|c| *c != ' ').collect();
+    let mut parser = CalcParser { chars, pos: 0 };
+    let value = parser.expr()?;
+    if parser.pos != parser.chars.len() || !value.is_finite() || value.abs() >= 1e15 {
+        return None;
+    }
+    Some(value)
+}
+
+struct CalcParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl CalcParser {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn expr(&mut self) -> Option<f64> {
+        let mut value = self.term()?;
+        while matches!(self.peek(), Some('+' | '-')) {
+            let op = self.peek().unwrap();
+            self.pos += 1;
+            let rhs = self.term()?;
+            value = if op == '+' { value + rhs } else { value - rhs };
+        }
+        Some(value)
+    }
+
+    fn term(&mut self) -> Option<f64> {
+        let mut value = self.factor()?;
+        while matches!(self.peek(), Some('*' | '/' | '%')) {
+            // A `%` not followed by an operand was already taken
+            // as percent in `factor`; here it is modulo.
+            let op = self.peek().unwrap();
+            self.pos += 1;
+            let rhs = self.factor()?;
+            value = match op {
+                '*' => value * rhs,
+                '/' if rhs != 0.0 => value / rhs,
+                '%' if rhs != 0.0 => value % rhs,
+                _ => return None,
+            };
+        }
+        Some(value)
+    }
+
+    fn factor(&mut self) -> Option<f64> {
+        let mut value = self.unary()?;
+        if self.peek() == Some('^') {
+            self.pos += 1;
+            value = value.powf(self.factor()?);
+        }
+        // Trailing percent: "50%" or "200+10%"-style operand.
+        if self.peek() == Some('%')
+            && !matches!(
+                self.chars.get(self.pos + 1),
+                Some(c) if c.is_ascii_digit() || *c == '(' || *c == '.'
+            )
+        {
+            self.pos += 1;
+            value /= 100.0;
+        }
+        Some(value)
+    }
+
+    fn unary(&mut self) -> Option<f64> {
+        match self.peek() {
+            Some('-') => {
+                self.pos += 1;
+                Some(-self.unary()?)
+            }
+            Some('+') => {
+                self.pos += 1;
+                self.unary()
+            }
+            _ => self.primary(),
+        }
+    }
+
+    fn primary(&mut self) -> Option<f64> {
+        match self.peek()? {
+            '(' => {
+                self.pos += 1;
+                let value = self.expr()?;
+                if self.peek() != Some(')') {
+                    return None;
+                }
+                self.pos += 1;
+                Some(value)
+            }
+            c if c.is_ascii_digit() || c == '.' || c == ',' => {
+                let start = self.pos;
+                let mut seen_dot = false;
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_digit() {
+                        self.pos += 1;
+                    } else if (c == '.' || c == ',') && !seen_dot {
+                        seen_dot = true;
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let text: String = self.chars[start..self.pos]
+                    .iter()
+                    .collect::<String>()
+                    .replace(',', ".");
+                text.parse().ok()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Compact number for result cards: integers without decimals,
+/// otherwise up to 6 decimal places, trailing zeros trimmed.
+fn format_number(value: f64) -> String {
+    if (value - value.round()).abs() < 1e-9 {
+        return format!("{}", value.round() as i64);
+    }
+    let text = format!("{value:.6}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Unit conversion action for "5 km to mi", "100f to c",
+/// "2 kg lb", "5 km" (default counterpart). Length, mass,
+/// volume and temperature only — the conversions people type
+/// into a launcher.
+fn unit_conversion_action(query: &str) -> Option<SearchAction> {
+    // (aliases, dimension, factor to base unit, display name)
+    const UNITS: &[(&[&str], &str, f64, &str)] = &[
+        (&["km"], "length", 1000.0, "km"),
+        (&["mi", "mile", "miles"], "length", 1609.344, "mi"),
+        (
+            &["m", "meter", "meters", "metre", "metres"],
+            "length",
+            1.0,
+            "m",
+        ),
+        (&["ft", "foot", "feet"], "length", 0.3048, "ft"),
+        (&["cm"], "length", 0.01, "cm"),
+        (&["in", "inch", "inches"], "length", 0.0254, "in"),
+        (&["mm"], "length", 0.001, "mm"),
+        (&["kg"], "mass", 1000.0, "kg"),
+        (&["lb", "lbs", "pound", "pounds"], "mass", 453.59237, "lb"),
+        (&["g", "gram", "grams"], "mass", 1.0, "g"),
+        (&["oz", "ounce", "ounces"], "mass", 28.349523125, "oz"),
+        (
+            &["l", "liter", "liters", "litre", "litres"],
+            "volume",
+            1000.0,
+            "l",
+        ),
+        (&["gal", "gallon", "gallons"], "volume", 3785.411784, "gal"),
+        (&["ml"], "volume", 1.0, "ml"),
+        (&["c", "celsius"], "temp", 1.0, "°C"),
+        (&["f", "fahrenheit"], "temp", 1.0, "°F"),
+    ];
+    let find = |name: &str| {
+        UNITS
+            .iter()
+            .find(|(aliases, _, _, _)| aliases.contains(&name))
+            .map(|(_, dim, factor, display)| (*dim, *factor, *display))
+    };
+    let lower = query.to_lowercase().replace('°', "");
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    // Split a leading "5km" into number + unit.
+    let (value, from_name, rest): (f64, &str, &[&str]) = {
+        let first = tokens.first()?;
+        let split = first
+            .find(|c: char| c.is_alphabetic())
+            .unwrap_or(first.len());
+        let (number, unit) = first.split_at(split);
+        let value: f64 = number.replace(',', ".").parse().ok()?;
+        if unit.is_empty() {
+            (value, *tokens.get(1)?, &tokens[2..])
+        } else {
+            (value, unit, &tokens[1..])
+        }
+    };
+    let (from_dim, from_factor, from_display) = find(from_name)?;
+    let to_name = match rest {
+        [] => match from_display {
+            "km" => "mi",
+            "mi" => "km",
+            "m" => "ft",
+            "ft" => "m",
+            "cm" => "in",
+            "in" => "cm",
+            "mm" => "in",
+            "kg" => "lb",
+            "lb" => "kg",
+            "g" => "oz",
+            "oz" => "g",
+            "l" => "gal",
+            "gal" => "l",
+            "ml" => "l",
+            "°C" => "f",
+            _ => "c",
+        },
+        ["to", to] | ["in", to] | [to] => to,
+        _ => return None,
+    };
+    let (to_dim, to_factor, to_display) = find(to_name)?;
+    if from_dim != to_dim || from_display == to_display {
+        return None;
+    }
+    let converted = if from_dim == "temp" {
+        if from_display == "°C" {
+            value * 9.0 / 5.0 + 32.0
+        } else {
+            (value - 32.0) * 5.0 / 9.0
+        }
+    } else {
+        value * from_factor / to_factor
+    };
+    if !converted.is_finite() {
+        return None;
+    }
+    let text = format_number(converted);
+    Some(SearchAction {
+        label: format!(
+            "{} {from_display} = {text} {to_display}",
+            format_number(value)
+        ),
+        detail: "Tap to copy the result".into(),
+        glyph: "⇄",
+        color: 0x1d4ed8,
+        command: format!("copy_text:{text}"),
+    })
 }
 
 /// One modal overlay layer. Several can be open in state at once
@@ -970,6 +1689,10 @@ enum ModalLayer {
     /// decision must never hide under another overlay, and Back
     /// denies it (see `Home::back`).
     AgentPrompt,
+    /// Quick-access menu: a fast popup grid of pinned commands /
+    /// apps. Opening it closes menu/home-options/folder state,
+    /// so it never stacks over them in practice.
+    QuickMenu,
     HomeOptions,
     AliasEditor,
     RebindPrompt,
@@ -984,6 +1707,7 @@ enum ModalLayer {
 #[derive(Clone, Copy, Default)]
 struct ModalFlags {
     agent_prompt: bool,
+    quick_menu: bool,
     home_options: bool,
     alias_editor: bool,
     rebind_prompt: bool,
@@ -1002,6 +1726,7 @@ struct ModalFlags {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BackAction {
     DenyAgentPrompt,
+    CloseQuickMenu,
     CloseHomeOptions,
     CancelWidgetEditor,
     CancelDrag,
@@ -1022,6 +1747,7 @@ enum BackAction {
 #[derive(Clone, Copy, Default)]
 struct BackState {
     agent_pending: bool,
+    quick_menu: bool,
     home_options: bool,
     widget_editor: bool,
     drag: bool,
@@ -1038,6 +1764,8 @@ struct BackState {
 fn back_decision(state: BackState) -> BackAction {
     if state.agent_pending {
         BackAction::DenyAgentPrompt
+    } else if state.quick_menu {
+        BackAction::CloseQuickMenu
     } else if state.home_options {
         BackAction::CloseHomeOptions
     } else if state.widget_editor {
@@ -1061,7 +1789,9 @@ fn back_decision(state: BackState) -> BackAction {
     } else {
         match state.screen {
             Some(Screen::Drawer) | Some(Screen::Settings) => BackAction::GoHome,
-            Some(Screen::Widgets) | Some(Screen::OverridePicker) => BackAction::GoSettings,
+            Some(Screen::Diagnostics) | Some(Screen::Widgets) | Some(Screen::OverridePicker) => {
+                BackAction::GoSettings
+            }
             Some(Screen::Home) | None => BackAction::Noop,
         }
     }
@@ -1070,6 +1800,8 @@ fn back_decision(state: BackState) -> BackAction {
 fn topmost_modal(flags: ModalFlags) -> Option<ModalLayer> {
     if flags.agent_prompt {
         Some(ModalLayer::AgentPrompt)
+    } else if flags.quick_menu {
+        Some(ModalLayer::QuickMenu)
     } else if flags.home_options {
         Some(ModalLayer::HomeOptions)
     } else if flags.alias_editor {
@@ -1095,7 +1827,7 @@ fn topmost_modal(flags: ModalFlags) -> Option<ModalLayer> {
 fn is_popup_layer(layer: ModalLayer) -> bool {
     matches!(
         layer,
-        ModalLayer::Menu | ModalLayer::WidgetMenu | ModalLayer::HomeOptions
+        ModalLayer::Menu | ModalLayer::WidgetMenu | ModalLayer::HomeOptions | ModalLayer::QuickMenu
     )
 }
 
@@ -1846,6 +2578,15 @@ fn settings_app() -> AppId {
     .expect("static id")
 }
 
+fn quick_app() -> AppId {
+    AppId::new(
+        "dev.rustyhome",
+        "dev.rustyhome.QuickActivity",
+        ProfileId::PERSONAL,
+    )
+    .expect("static id")
+}
+
 fn apps_app() -> AppId {
     AppId::new(
         "dev.rustyhome",
@@ -1856,7 +2597,7 @@ fn apps_app() -> AppId {
 }
 
 fn is_synthetic(app: &AppId) -> bool {
-    *app == settings_app() || *app == apps_app()
+    *app == settings_app() || *app == apps_app() || *app == quick_app()
 }
 
 fn synthetic_info(label: &str) -> AppInfo {
@@ -2120,6 +2861,11 @@ pub struct Home {
     override_scroll: ScrollHandle,
     menu_scroll: ScrollHandle,
     reset_armed: bool,
+    /// Quick-access menu overlay open (see `ModalLayer::QuickMenu`).
+    quick_open: bool,
+    /// When a quick pin was last removed by long-press, so the
+    /// release click does not also dispatch the removed pin.
+    quick_pin_removed_at: Option<Instant>,
     home_options: bool,
     /// Touch point the home-options popup anchors to (long-press
     /// empty space / swipe / double-tap position).
@@ -2167,6 +2913,17 @@ fn decode_icon(png: &[u8]) -> Option<Arc<RenderImage>> {
         return None;
     }
     let decoded = image::load_from_memory(png).ok()?.to_rgba8();
+    // Invalid icons fall back to the initial-letter tile instead
+    // of painting blank: empty/oversized rasters and fully
+    // transparent images (a common broken-provider shape) are
+    // rejected here, once, at decode time.
+    let (w, h) = decoded.dimensions();
+    if w == 0 || h == 0 || w > 1024 || h > 1024 {
+        return None;
+    }
+    if decoded.pixels().all(|pixel| pixel[3] == 0) {
+        return None;
+    }
     let mut bgra = decoded;
     for pixel in bgra.chunks_exact_mut(4) {
         pixel.swap(0, 2);
@@ -2552,6 +3309,8 @@ impl Home {
             override_scroll: ScrollHandle::new(),
             menu_scroll: ScrollHandle::new(),
             reset_armed: false,
+            quick_open: false,
+            quick_pin_removed_at: None,
             home_options: false,
             home_options_anchor: None,
             overlay_opened_at: None,
@@ -2608,6 +3367,7 @@ impl Home {
         home.apps
             .insert(settings_app(), synthetic_info("rustyhome Settings"));
         home.apps.insert(apps_app(), synthetic_info("Apps"));
+        home.apps.insert(quick_app(), synthetic_info("Quick menu"));
         home.rebuild_index();
         // 0.4.0 migration, once: existing layouts get Apps +
         // rustyhome Settings icons (removable afterwards; the
@@ -3371,7 +4131,7 @@ impl Home {
     /// (G15): while reduced, the wallpaper stays centred instead
     /// of sliding on every page change.
     fn sync_wallpaper_offset(&mut self) {
-        let x = if self.shell_prefs.reduce_motion {
+        let x = if self.motion_reduced() {
             0.5
         } else {
             self.wallpaper_x()
@@ -3415,6 +4175,7 @@ impl Home {
         self.widget_menu = None;
         self.alias_edit = None;
         self.home_options = false;
+        self.quick_open = false;
         self.move_mode = None;
         self.drag = None;
         self.long_press = None;
@@ -3423,9 +4184,228 @@ impl Home {
         self.sync_wallpaper_offset();
     }
 
+    /// Effective core action for a gesture slot: when the quick
+    /// menu owns the slot but its core action is `None`, a
+    /// non-`None` sentinel arms the recognizers (pan decision,
+    /// double-tap and long-press checks all gate on the core
+    /// action); `run_gesture_action` intercepts by slot before
+    /// the sentinel can run. Placeholder until core grows a
+    /// quick-menu `GestureAction`.
+    fn effective_gesture(&self, slot: QuickGesture, configured: GestureAction) -> GestureAction {
+        if self.shell_prefs.quick_gesture == slot && configured == GestureAction::None {
+            GestureAction::HomeOptions
+        } else {
+            configured
+        }
+    }
+
+    /// Page slide / wallpaper parallax gate: reduce-motion or
+    /// low-end mode both stop non-essential motion.
+    fn motion_reduced(&self) -> bool {
+        self.shell_prefs.reduce_motion || self.shell_prefs.low_end
+    }
+
+    /// Open the quick-access menu. Instant by construction: pins
+    /// are shell prefs, command pins need no enumeration, app
+    /// pins read the already-enumerated app map/icons.
+    fn open_quick_menu(&mut self) {
+        self.menu = None;
+        self.home_options = false;
+        self.open_folder = None;
+        self.rename_folder = None;
+        self.quick_open = true;
+        self.overlay_opened_at = Some(Instant::now());
+        self.menu_scroll.set_offset(point(px(0.0), px(0.0)));
+        platform::hide_keyboard();
+        self.search_focused = false;
+    }
+
+    /// Remove one quick pin (long-press in the quick menu, or the
+    /// app-menu toggle). Persisted immediately.
+    fn remove_quick_pin(&mut self, pin: &str) {
+        if let Some(index) = self.shell_prefs.quick_pins.iter().position(|p| p == pin) {
+            self.shell_prefs.quick_pins.remove(index);
+            self.quick_pin_removed_at = Some(Instant::now());
+            self.save_shell_prefs();
+            self.set_status("Removed from quick menu");
+        }
+    }
+
+    /// Pin/unpin an app in the quick menu (Apps long-press menu).
+    fn toggle_quick_pin_app(&mut self, app: &AppId) {
+        let pin = app_quick_pin_id(app);
+        if self.shell_prefs.quick_pins.contains(&pin) {
+            self.remove_quick_pin(&pin);
+        } else if self.shell_prefs.quick_pins.len() >= MAX_QUICK_PINS {
+            self.set_status(format!(
+                "Quick menu is full ({MAX_QUICK_PINS} pins) — long-press a pin to remove it"
+            ));
+        } else {
+            self.shell_prefs.quick_pins.push(pin);
+            self.save_shell_prefs();
+            self.set_status("Pinned to quick menu");
+        }
+    }
+
+    /// Launch the first enumerated personal-profile app whose
+    /// package is in `packages`; `false` when none is installed.
+    fn launch_known_package(&mut self, packages: &[&str]) -> bool {
+        let app = packages.iter().find_map(|package| {
+            self.apps
+                .keys()
+                .find(|a| a.package == *package && a.profile == ProfileId::PERSONAL)
+                .cloned()
+        });
+        match app {
+            Some(app) => {
+                self.launch(&app);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Dispatch one bridge command by name. This worktree has no
+    /// generic platform command channel and this track is
+    /// shell-only, so commands the shell can already honour
+    /// (Settings pages, search, copy, launching an installed
+    /// calculator/camera) run here; the rest are placeholders
+    /// that record the exact command name in diagnostics and say
+    /// so in the status toast. The platform track aligns by
+    /// implementing: `quick_torch`, `quick_camera`,
+    /// `quick_calculator`, `open_settings_page:<page>`,
+    /// `web_search:<query>`, `set_alarm[:HH:MM]`,
+    /// `set_timer[:seconds]`, `copy_text:<text>`, `open_search`.
+    fn dispatch_bridge_command(&mut self, command: &str) {
+        self.diag(format!("bridge command {command}"));
+        match command {
+            "quick_calculator" => {
+                if !self.launch_known_package(&[
+                    "com.google.android.calculator",
+                    "com.android.calculator2",
+                    "org.lineageos.calculator",
+                    "com.sec.android.app.popupcalculator",
+                ]) {
+                    self.set_status("Calculator isn't available yet");
+                }
+            }
+            "quick_camera" => {
+                if !self.launch_known_package(&[
+                    "com.google.android.GoogleCamera",
+                    "com.android.camera2",
+                    "com.android.camera",
+                    "org.lineageos.snap",
+                    "com.sec.android.app.camera",
+                ]) {
+                    self.set_status("Camera isn't available yet");
+                }
+            }
+            "quick_torch" => {
+                self.set_status("Torch isn't available yet");
+            }
+            "open_search" => {
+                self.open_drawer();
+                self.search_focused = true;
+                platform::show_keyboard();
+            }
+            _ => {
+                if let Some(page) = command.strip_prefix("open_settings_page:") {
+                    self.open_settings_page(page, command);
+                } else if let Some(text) = command.strip_prefix("copy_text:") {
+                    // Existing clipboard bridge (named for
+                    // diagnostics); the platform track renames /
+                    // generalises it. User-initiated copy only.
+                    match platform::copy_diagnostics(text) {
+                        Ok(()) => self.set_status(format!("Copied {text}")),
+                        Err(e) => self.set_status(format!("Copy failed: {e}")),
+                    }
+                } else if let Some(term) = command.strip_prefix("web_search:") {
+                    // No internet permission by design: the
+                    // platform track opens the browser intent.
+                    self.set_status(format!("Web search for “{term}” isn't available yet"));
+                } else if command == "set_alarm" || command.starts_with("set_alarm:") {
+                    let when = command
+                        .strip_prefix("set_alarm:")
+                        .map(|t| format!(" for {t}"))
+                        .unwrap_or_default();
+                    self.set_status(format!("Setting an alarm{when} isn't available yet"));
+                } else if command == "set_timer" || command.starts_with("set_timer:") {
+                    let when = command
+                        .strip_prefix("set_timer:")
+                        .and_then(|t| t.parse::<u64>().ok())
+                        .map(|seconds| format!(" for {}", format_duration(seconds)))
+                        .unwrap_or_default();
+                    self.set_status(format!("Setting a timer{when} isn't available yet"));
+                } else {
+                    self.set_status("That action isn't available yet");
+                }
+            }
+        }
+    }
+
+    /// `open_settings_page:<page>`: rustyhome pages open Settings
+    /// filtered to that section (the filter is visible and
+    /// clearable); unknown pages are system-settings placeholders
+    /// for the platform track.
+    fn open_settings_page(&mut self, page: &str, command: &str) {
+        let filter = match page {
+            "main" | "home" => Some(""),
+            "diagnostics" => {
+                self.menu = None;
+                self.quick_open = false;
+                self.screen = Screen::Diagnostics;
+                self.search_focused = false;
+                platform::hide_keyboard();
+                return;
+            }
+            "widgets" => {
+                self.quick_open = false;
+                self.open_widgets();
+                return;
+            }
+            "gestures" | "quick-menu" => Some("gestures"),
+            "accessibility" => Some("accessibility"),
+            "performance" | "low-end" => Some("performance"),
+            "search" | "apps" => Some("search"),
+            "backup" => Some("backup"),
+            "agent" => Some("agent"),
+            "profiles" => Some("profiles"),
+            _ => None,
+        };
+        match filter {
+            Some(filter) => {
+                self.menu = None;
+                self.quick_open = false;
+                self.open_folder = None;
+                self.query = filter.to_string();
+                self.search_focused = false;
+                platform::hide_keyboard();
+                self.screen = Screen::Settings;
+            }
+            None => {
+                self.diag(format!("bridge command {command}: no shell page"));
+                self.set_status(format!("Settings page “{page}” isn't available yet"));
+            }
+        }
+    }
+
     /// `anchor` is the touch point that triggered the gesture,
-    /// used to place the home-options popup next to it.
-    fn run_gesture_action(&mut self, action: GestureAction, anchor: Option<(f32, f32)>) {
+    /// used to place the home-options popup next to it. `slot`
+    /// names the gesture that fired, so a quick-menu-owned slot
+    /// opens the quick menu instead of its core action.
+    fn run_gesture_action(
+        &mut self,
+        action: GestureAction,
+        anchor: Option<(f32, f32)>,
+        slot: Option<QuickGesture>,
+    ) {
+        if slot.is_some()
+            && slot == Some(self.shell_prefs.quick_gesture)
+            && self.shell_prefs.quick_gesture != QuickGesture::Off
+        {
+            self.open_quick_menu();
+            return;
+        }
         match action {
             GestureAction::None => {}
             GestureAction::OpenDrawer => self.open_drawer(),
@@ -3539,6 +4519,7 @@ impl Home {
     fn modal_flags(&self) -> ModalFlags {
         ModalFlags {
             agent_prompt: self.agent_pending.is_some(),
+            quick_menu: self.quick_open,
             home_options: self.home_options,
             alias_editor: self.alias_edit.is_some(),
             rebind_prompt: self.rebind_prompt_open && !self.pending_rebind.is_empty(),
@@ -3573,7 +4554,8 @@ impl Home {
         }
         match self.screen {
             Screen::Drawer => Some(ListKind::Drawer),
-            Screen::Settings => Some(ListKind::Settings),
+            // Diagnostics reuses the Settings scroll handle/list.
+            Screen::Settings | Screen::Diagnostics => Some(ListKind::Settings),
             Screen::Widgets => Some(ListKind::Widgets),
             Screen::OverridePicker => Some(ListKind::Override),
             Screen::Home => {
@@ -3711,6 +4693,7 @@ impl Home {
                 }
                 apps.insert(settings_app(), synthetic_info("rustyhome Settings"));
                 apps.insert(apps_app(), synthetic_info("Apps"));
+                apps.insert(quick_app(), synthetic_info("Quick menu"));
                 self.apps = apps;
                 // Cached icon/menu-shortcut rows for apps that are
                 // no longer enumerated (uninstalled, profile
@@ -3726,6 +4709,7 @@ impl Home {
                 self.apps
                     .insert(settings_app(), synthetic_info("rustyhome Settings"));
                 self.apps.insert(apps_app(), synthetic_info("Apps"));
+                self.apps.insert(quick_app(), synthetic_info("Quick menu"));
                 self.rebuild_index();
                 self.set_status(format!("Could not list apps: {e}"));
             }
@@ -3939,6 +4923,10 @@ impl Home {
             self.open_drawer();
             return;
         }
+        if *app == quick_app() {
+            self.open_quick_menu();
+            return;
+        }
         if let Some((last, at)) = &self.last_launch {
             if last == app && at.elapsed() < Duration::from_millis(600) {
                 return; // double-tap debounce
@@ -4115,6 +5103,7 @@ impl Home {
                 rows += 3.0; // icon override, app info, uninstall
             }
             rows += 1.5; // current-aliases label + edit row
+            rows += 1.0; // pin to quick menu
             rows += match menu.source {
                 Source::Drawer => 1.0,
                 Source::Home(Loc::Dock { .. }) => 2.0,
@@ -4161,6 +5150,7 @@ impl Home {
         self.diag(format!("scrim tap dismisses {layer:?}"));
         match layer {
             ModalLayer::AgentPrompt => {}
+            ModalLayer::QuickMenu => self.quick_open = false,
             ModalLayer::HomeOptions => self.home_options = false,
             ModalLayer::AliasEditor => {
                 self.alias_edit = None;
@@ -4541,13 +5531,25 @@ impl Home {
                         }
                         platform::hide_keyboard();
                     } else if self.screen == Screen::Drawer {
-                        // Enter activates the top unified search hit.
+                        // Enter activates the top result: a
+                        // calculation/conversion action, else the
+                        // top unified search hit, else a keyword
+                        // action (timer/alarm/settings/web).
+                        let actions = search_actions(&self.query);
                         let hits = self.index.query_all_with_frequency(
                             &self.query,
                             Some(&self.frequency),
                             1,
                         );
-                        if let Some(hit) = hits.first() {
+                        let calc_first = actions
+                            .first()
+                            .is_some_and(|a| a.command.starts_with("copy_text:"));
+                        if calc_first || hits.is_empty() {
+                            if let Some(action) = actions.first() {
+                                let command = action.command.clone();
+                                self.dispatch_bridge_command(&command);
+                            }
+                        } else if let Some(hit) = hits.first() {
                             let target = hit.target.clone();
                             self.activate_search_target(&target);
                         }
@@ -5026,6 +6028,7 @@ impl Home {
             Screen::Home => "home",
             Screen::Drawer => "apps",
             Screen::Settings => "settings",
+            Screen::Diagnostics => "diagnostics",
             Screen::Widgets => "widgets",
             Screen::OverridePicker => "icon-picker",
         }
@@ -5358,8 +6361,14 @@ impl Home {
                                 pan.drawer_at_top,
                                 pan.dx,
                                 pan.dy,
-                                self.gestures.swipe_up,
-                                self.gestures.swipe_down,
+                                self.effective_gesture(
+                                    QuickGesture::SwipeUp,
+                                    self.gestures.swipe_up,
+                                ),
+                                self.effective_gesture(
+                                    QuickGesture::SwipeDown,
+                                    self.gestures.swipe_down,
+                                ),
                             )
                         });
                         self.diag(format!(
@@ -5419,8 +6428,8 @@ impl Home {
             dx,
             dy,
             overscroll_dy,
-            self.gestures.swipe_up,
-            self.gestures.swipe_down,
+            self.effective_gesture(QuickGesture::SwipeUp, self.gestures.swipe_up),
+            self.effective_gesture(QuickGesture::SwipeDown, self.gestures.swipe_down),
         );
         match decision {
             Some(action) => {
@@ -5434,7 +6443,15 @@ impl Home {
                             "pan fired {} dx={dx:.0} dy={dy:.0} {ms}ms",
                             gesture.label()
                         ));
-                        self.run_gesture_action(gesture, Some(pan_start));
+                        self.run_gesture_action(
+                            gesture,
+                            Some(pan_start),
+                            Some(if dy < 0.0 {
+                                QuickGesture::SwipeUp
+                            } else {
+                                QuickGesture::SwipeDown
+                            }),
+                        );
                     }
                     PanAction::NextPage => {
                         self.diag(format!("pan fired next-page dx={dx:.0} dy={dy:.0} {ms}ms"));
@@ -5464,7 +6481,7 @@ impl Home {
             None => {
                 // Finger-tracked page slide (horizontal home pans).
                 if self.screen == Screen::Home && scroll_kind.is_none() && dx.abs() > dy.abs() {
-                    self.page_offset = if self.shell_prefs.reduce_motion {
+                    self.page_offset = if self.motion_reduced() {
                         0.0
                     } else {
                         dx.clamp(-120.0, 120.0)
@@ -5694,19 +6711,29 @@ impl Home {
                         if !self.is_empty_home_pos(start) {
                             return false;
                         }
-                        let action = self.gestures.long_press_empty;
+                        let action = self.effective_gesture(
+                            QuickGesture::LongPress,
+                            self.gestures.long_press_empty,
+                        );
                         if action == GestureAction::None {
                             self.diag("long-press empty unclaimed: action set to Nothing".into());
                             return false;
                         }
-                        self.diag(format!("long-press empty claimed: {}", action.label()));
+                        self.diag(format!(
+                            "long-press empty claimed: {}",
+                            if self.shell_prefs.quick_gesture == QuickGesture::LongPress {
+                                "Quick menu"
+                            } else {
+                                action.label()
+                            }
+                        ));
                         self.long_press = Some(LongPressState {
                             key: "empty".into(),
                             kind: None,
                             start,
                             dragging: false,
                         });
-                        self.run_gesture_action(action, Some(start));
+                        self.run_gesture_action(action, Some(start), Some(QuickGesture::LongPress));
                         true
                     }
                 }
@@ -5859,13 +6886,24 @@ impl Home {
                         && at.elapsed().as_millis() < 700
                     {
                         let action = if dy < 0.0 {
-                            self.gestures.swipe_up
+                            self.effective_gesture(QuickGesture::SwipeUp, self.gestures.swipe_up)
                         } else {
-                            self.gestures.swipe_down
+                            self.effective_gesture(
+                                QuickGesture::SwipeDown,
+                                self.gestures.swipe_down,
+                            )
                         };
                         if action != GestureAction::None {
                             self.gesture_start = None;
-                            self.run_gesture_action(action, Some((sx, sy)));
+                            self.run_gesture_action(
+                                action,
+                                Some((sx, sy)),
+                                Some(if dy < 0.0 {
+                                    QuickGesture::SwipeUp
+                                } else {
+                                    QuickGesture::SwipeDown
+                                }),
+                            );
                             cx.notify();
                             return;
                         }
@@ -5873,7 +6911,7 @@ impl Home {
                     // Reduced motion (G15): no finger-tracked page
                     // slide; the page still turns on the swipe
                     // threshold/release, instantly.
-                    self.page_offset = if self.shell_prefs.reduce_motion {
+                    self.page_offset = if self.motion_reduced() {
                         0.0
                     } else {
                         dx.clamp(-120.0, 120.0)
@@ -5895,15 +6933,31 @@ impl Home {
             && dy.abs() > dx.abs() * 1.5
             && press.at.elapsed().as_millis() < 700
         {
-            let action = if dy < 0.0 {
-                self.gestures.swipe_up
+            // Field-disjoint version of `effective_gesture`:
+            // `press` mutably borrows `self.press` here.
+            let (slot, configured) = if dy < 0.0 {
+                (QuickGesture::SwipeUp, self.gestures.swipe_up)
             } else {
-                self.gestures.swipe_down
+                (QuickGesture::SwipeDown, self.gestures.swipe_down)
             };
+            let action =
+                if self.shell_prefs.quick_gesture == slot && configured == GestureAction::None {
+                    GestureAction::HomeOptions
+                } else {
+                    configured
+                };
             if action != GestureAction::None {
                 let start = press.start;
                 self.press = None;
-                self.run_gesture_action(action, Some(start));
+                self.run_gesture_action(
+                    action,
+                    Some(start),
+                    Some(if dy < 0.0 {
+                        QuickGesture::SwipeUp
+                    } else {
+                        QuickGesture::SwipeDown
+                    }),
+                );
                 cx.notify();
                 return;
             }
@@ -5974,7 +7028,10 @@ impl Home {
                 && dx * dx + dy * dy < 24.0 * 24.0
                 && at.elapsed().as_millis() < 400
                 && self.is_empty_home_pos(pos);
-            if empty_tap && self.gestures.double_tap_empty != GestureAction::None {
+            if empty_tap
+                && self.effective_gesture(QuickGesture::DoubleTap, self.gestures.double_tap_empty)
+                    != GestureAction::None
+            {
                 let is_double = match self.last_empty_tap {
                     Some(((lx, ly), lat)) => {
                         lat.elapsed().as_millis() < 350
@@ -5984,8 +7041,9 @@ impl Home {
                 };
                 if is_double {
                     self.last_empty_tap = None;
-                    let action = self.gestures.double_tap_empty;
-                    self.run_gesture_action(action, Some(pos));
+                    let action = self
+                        .effective_gesture(QuickGesture::DoubleTap, self.gestures.double_tap_empty);
+                    self.run_gesture_action(action, Some(pos), Some(QuickGesture::DoubleTap));
                     cx.notify();
                     return;
                 }
@@ -6043,6 +7101,7 @@ impl Home {
         self.last_back = Some((Instant::now(), source));
         let action = back_decision(BackState {
             agent_pending: self.agent_pending.is_some(),
+            quick_menu: self.quick_open,
             home_options: self.home_options,
             widget_editor: self.widget_editor.is_some(),
             drag: self.drag.is_some() || self.move_mode.is_some(),
@@ -6066,6 +7125,7 @@ impl Home {
                 // granted or executed.
                 self.resolve_agent_pending(AgentDecision::Deny);
             }
+            BackAction::CloseQuickMenu => self.quick_open = false,
             BackAction::CloseHomeOptions => self.home_options = false,
             BackAction::CancelWidgetEditor => self.close_widget_editor(),
             BackAction::CancelDrag => {
@@ -7098,7 +8158,44 @@ impl Home {
     }
 
     // ---- render helpers ----
+    /// Fallback tile for a missing/invalid icon: deterministic
+    /// colour + initial letter, never a blank or translucent
+    /// ghost. Same shape language as the synthetic icons.
+    fn fallback_tile_el(&self, label: &str, seed: &str, size: f32) -> gpui::AnyElement {
+        div()
+            .size(px(size))
+            .rounded_xl()
+            .bg(rgb(fallback_tile_color(seed)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(rgb(0xffffff))
+            .text_size(px((size * 0.45).max(10.0)))
+            .child(fallback_initial(label))
+            .into_any_element()
+    }
+
     fn icon_el(&self, app: &AppId, size: f32) -> gpui::AnyElement {
+        // Low-end mode renders icons smaller (cheaper raster /
+        // compositing on old GPUs); cell geometry is unchanged,
+        // the badge wrapper centres the smaller icon.
+        let size = if self.shell_prefs.low_end {
+            size * 0.85
+        } else {
+            size
+        };
+        if *app == quick_app() {
+            return div()
+                .size(px(size))
+                .rounded_full()
+                .bg(rgb(0x7c3aed))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(0xffffff))
+                .child("⚡")
+                .into_any_element();
+        }
         if *app == settings_app() {
             return div()
                 .size(px(size))
@@ -7128,16 +8225,11 @@ impl Home {
         }
         match self.icons.get(app) {
             Some(icon) => img(icon.clone()).size(px(size)).into_any_element(),
-            None => div()
-                .size(px(size))
-                .rounded_full()
-                .bg(rgba(0xffffff33))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(0xffffff))
-                .child(self.label_of(app).chars().next().unwrap_or('?').to_string())
-                .into_any_element(),
+            None => {
+                let label = self.label_of(app);
+                let seed = format!("{}/{}", app.package, app.class);
+                self.fallback_tile_el(&label, &seed, size)
+            }
         }
     }
 
@@ -7377,6 +8469,9 @@ impl Home {
         let mut wrap = div()
             .relative()
             .size(px(size))
+            .flex()
+            .items_center()
+            .justify_center()
             .child(self.icon_el(app, size));
         if let Some(badge) = self.badge_el(self.badge_count(app)) {
             wrap = wrap.child(badge);
@@ -7941,7 +9036,7 @@ impl Home {
     ) -> gpui::Stateful<Div> {
         self.popup_bounds
             .set(Some(placement.bounds(self.viewport.1)));
-        let panel = div()
+        let mut panel = div()
             .id(ElementId::Name(id.to_string().into()))
             .absolute()
             .left(px(placement.x))
@@ -7953,13 +9048,16 @@ impl Home {
             .bg(rgba(0x1c1c22f5))
             .border_1()
             .border_color(rgba(0xffffff2e))
-            .shadow_lg()
             .flex()
             .flex_col()
             .gap_1()
             .on_click(cx.listener(|_this, _ev, _win, cx| {
                 cx.stop_propagation();
             }));
+        // Low-end mode: no shadow rasterisation for popups.
+        if !self.shell_prefs.low_end {
+            panel = panel.shadow_lg();
+        }
         match (placement.top, placement.bottom) {
             (Some(top), _) => panel.top(px(top)),
             (None, Some(bottom)) => panel.bottom(px(bottom)),
@@ -8612,6 +9710,19 @@ impl Home {
             .index
             .query_all_with_frequency(&self.query, Some(&self.frequency), 0);
         let searching = !self.query.is_empty();
+        // Calculator / unit / keyword action rows above results.
+        // `search_actions` early-rejects ordinary app queries, so
+        // normal search pays only a few prefix checks per frame.
+        let actions = if searching {
+            search_actions(&self.query)
+        } else {
+            Vec::new()
+        };
+        let actions_h = if actions.is_empty() {
+            0.0
+        } else {
+            actions.len() as f32 * 60.0 + 8.0
+        };
         let search_label = if self.query.is_empty() {
             "Search apps\u{2026}".to_string()
         } else {
@@ -8713,7 +9824,8 @@ impl Home {
         // or spacer div here — spacers flex-shrank to zero and
         // GPUI's clamp ate the offset (see `ListKind`). Headers
         // only change the per-row heights fed to the same maths.
-        let view_h = (self.viewport.1 - self.insets.top.max(20.0) - HEADER_H - 120.0).max(200.0);
+        let view_h =
+            (self.viewport.1 - self.insets.top.max(20.0) - HEADER_H - 120.0 - actions_h).max(200.0);
         // Exact content height (headers + cell rows) for the
         // manual-scroll clamp.
         self.drawer_content_h.set(row_heights.iter().sum());
@@ -8828,7 +9940,7 @@ impl Home {
                 }
             }
         }
-        if hits.is_empty() {
+        if hits.is_empty() && actions.is_empty() {
             // Empty state: heading + next step + (while searching)
             // a clear action right here, not only in the search
             // row. An empty query with no apps is a different
@@ -9013,7 +10125,7 @@ impl Home {
             presentation.groups.len(),
             paused_note,
         );
-        div()
+        let mut root = div()
             .flex()
             .flex_col()
             .w_full()
@@ -9033,8 +10145,52 @@ impl Home {
                     .text_xs()
                     // Raised from #aaaaaa (3.1:1 on scrim) for AA (G14).
                     .text_color(rgb(0xd0d0d0)),
-            )
-            .child(grid)
+            );
+        if !actions.is_empty() {
+            let mut rows = div().flex().flex_col().gap_2().px_4().pb_2();
+            for (i, action) in actions.iter().enumerate() {
+                let command = action.command.clone();
+                rows = rows.child(
+                    div()
+                        .id(ElementId::Name(format!("search-action-{i}").into()))
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("{}. {}", action.label, action.detail))
+                        .w_full()
+                        .min_h(px(52.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(rgba(0xffffff26))
+                        .text_color(rgb(0xffffff))
+                        .child(self.settings_icon_chip(action.glyph, action.color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .child(div().truncate().child(action.label.clone()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0xd0d0d0))
+                                        .truncate()
+                                        .child(action.detail.clone()),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                            let command = command.clone();
+                            this.dispatch_bridge_command(&command);
+                            cx.notify();
+                        })),
+                );
+            }
+            root = root.child(rows);
+        }
+        root.child(grid)
     }
 
     /// Local-only diagnostics for the 0.5.0 device report
@@ -9221,29 +10377,8 @@ impl Home {
             DrawerSort::Alphabetical => "Alphabetical",
             DrawerSort::ProfileThenAlphabetical => "Work profile last",
         };
-        let diag = format!(
-            "{} apps · load {}ms · first frame {}ms · frame p95 {:.1}ms · PSS {}MiB · home role: {} · pages {} · font scale {:.2} · accessibility {} · aliases {} · frequency {}",
-            self.apps.len(),
-            self.load_ms,
-            self.first_frame_ms.unwrap_or(0),
-            self.frame_p95_ms,
-            platform::pss_kb() / 1024,
-            if self.home_held { "held" } else { "not held" },
-            self.layout.pages.len(),
-            self.font_scale,
-            if self.accessibility_enabled {
-                "on"
-            } else {
-                "off"
-            },
-            self.aliases.total_aliases(),
-            if self.frequency.is_enabled() {
-                "on"
-            } else {
-                "off"
-            },
-        );
-        let diag_lines = self.diagnostics_lines();
+        // No diagnostics work here: summary/lines live on
+        // the Diagnostics sub-screen (render_diagnostics).
         // Settings search: filter whole sections by normalized
         // keywords (same matching as Apps/widgets). Empty query
         // shows everything, as before.
@@ -9254,13 +10389,23 @@ impl Home {
         );
         let show_accessibility =
             filter_matches(q, &["accessibility reduce motion talkback options buttons"]);
-        let show_gestures = filter_matches(q, &["gestures swipe double tap long press"]);
+        let show_gestures = filter_matches(
+            q,
+            &["gestures swipe double tap long press quick menu torch camera calculator pins"],
+        );
+        let show_performance = filter_matches(
+            q,
+            &["performance low end slow old device battery animation shadow"],
+        );
         let show_diagnostics = filter_matches(
             q,
-            &["diagnostics touch wallpaper widget scroll back startup performance"],
+            &["diagnostics debug touch wallpaper widget scroll back startup"],
         );
         let show_widgets = filter_matches(q, &["widgets badges notifications icon pack icons"]);
-        let show_search = filter_matches(q, &["search frequency ranking aliases"]);
+        let show_search = filter_matches(
+            q,
+            &["apps search frequency ranking aliases calculator timer alarm"],
+        );
         let show_backup = filter_matches(
             q,
             &["backup export import restore undo wallpaper default home reset privacy system"],
@@ -9269,6 +10414,7 @@ impl Home {
         let show_profiles = filter_matches(q, &["profiles work private space pause"]);
         let any_section = show_home
             || show_accessibility
+            || show_performance
             || show_gestures
             || show_diagnostics
             || show_widgets
@@ -9473,12 +10619,67 @@ impl Home {
             )
             ;
         }
+        if show_performance {
+            col = col
+                .child(self.section_heading(
+                    "settings-performance",
+                    "◐",
+                    0x0e7490,
+                    "Performance",
+                    2,
+                ))
+                .child(self.switch_row_icon(
+                    "set-low-end",
+                    "◐",
+                    0x0e7490,
+                    "Low-end mode (older devices)",
+                    self.shell_prefs.low_end,
+                    cx,
+                    |this, _cx| {
+                        this.shell_prefs.low_end = !this.shell_prefs.low_end;
+                        this.page_offset = 0.0;
+                        this.save_shell_prefs();
+                        this.sync_wallpaper_offset();
+                        this.set_status(if this.shell_prefs.low_end {
+                            "Low-end mode on"
+                        } else {
+                            "Low-end mode off"
+                        });
+                    },
+                ))
+                .child(
+                    self.label_node(
+                        "settings-low-end-note",
+                        "Flat scrims instead of translucent layers, no popup shadows, no page-slide or wallpaper parallax, and smaller icons. Stored on this device only; not part of backup export.".into(),
+                    )
+                    .text_xs()
+                    .text_color(rgb(0xd0d0d0)),
+                );
+            if low_end_hint(self.frame_p95_ms, self.shell_prefs.low_end) {
+                col = col.child(self.menu_row_icon(
+                    "set-low-end-hint".into(),
+                    "◐",
+                    0x0e7490,
+                    format!(
+                        "Frames look slow here (p95 {:.0} ms) — tap to turn on low-end mode",
+                        self.frame_p95_ms
+                    ),
+                    cx,
+                    |this, _cx| {
+                        this.shell_prefs.low_end = true;
+                        this.page_offset = 0.0;
+                        this.save_shell_prefs();
+                        this.sync_wallpaper_offset();
+                    },
+                ));
+            }
+        }
         if show_gestures {
             col = col.child(self.section_heading(
                 "settings-gestures",
                 "↕",
                 0x7c3aed,
-                "Gestures",
+                "Gestures & quick menu",
                 2,
             ))
             .child(
@@ -9541,62 +10742,41 @@ impl Home {
             ))
             ;
         }
-        if show_diagnostics {
-            col = col.child(self.section_heading(
-                "settings-touch-diagnostics",
-                "≡",
-                0x475569,
-                "Touch, wallpaper & widget diagnostics",
-                2,
-            ));
-            for (i, line) in diag_lines.iter().enumerate() {
-                col = col.child(
-                    self.label_node(&format!("settings-diag-{i}"), line.clone())
-                        .text_xs()
-                        .text_color(rgb(0xd8d8d8)),
-                );
-            }
-            // One-tap copy/share of the full diagnostics text
-            // (device, panel windows, per-widget stage/provider).
-            // User-initiated only; local clipboard / system chooser,
-            // rustyhome itself sends nothing anywhere.
-            col = col.child(self.chip_aria(
-                "settings-diag-copy",
-                "Copy diagnostics".into(),
-                "Copy full diagnostics text to clipboard".into(),
-                cx,
-                |this, _cx| {
-                    let text = this.diagnostics_lines().join("\n");
-                    match platform::copy_diagnostics(&text) {
-                        Ok(()) => this.set_status("Diagnostics copied"),
-                        Err(e) => this.set_status(format!("Copy diagnostics failed: {e}")),
-                    }
-                },
-            ));
-            col = col.child(self.chip_aria(
-                "settings-diag-share",
-                "Share diagnostics…".into(),
-                "Share full diagnostics text via the system chooser".into(),
-                cx,
-                |this, _cx| {
-                    let text = this.diagnostics_lines().join("\n");
-                    match platform::share_diagnostics(&text) {
-                        Ok(()) => this.set_status("Choose where to send diagnostics"),
-                        Err(e) => this.set_status(format!("Share diagnostics failed: {e}")),
-                    }
-                },
-            ));
-            col = col.child(self.chip_aria(
-                "settings-diag-clear",
-                "Clear diagnostics".into(),
-                "Clear touch diagnostics".into(),
-                cx,
-                |this, _cx| {
-                    this.diag.clear();
-                    this.tap_downs = 0;
-                    this.momentum_ignored = 0;
-                },
-            ));
+        if show_gestures {
+            col = col
+                .child(self.menu_row_icon(
+                    "set-quick-gesture".into(),
+                    "⚡",
+                    0x7c3aed,
+                    format!(
+                        "Quick menu gesture: {} (tap to change)",
+                        self.shell_prefs.quick_gesture.label()
+                    ),
+                    cx,
+                    |this, _cx| {
+                        this.shell_prefs.quick_gesture =
+                            this.shell_prefs.quick_gesture.next();
+                        this.save_shell_prefs();
+                    },
+                ))
+                .child(
+                    self.label_node(
+                        "settings-quick-note",
+                        "The quick menu is a fast grid of pinned actions (calculator, torch, camera, Settings, search by default). While a gesture is chosen above it opens the quick menu instead of that gesture's action above. You can also open it from the Quick menu icon in Apps, and pin apps from their long-press menu in Apps; long-press a pin to remove it.".into(),
+                    )
+                    .text_xs()
+                    .text_color(rgb(0xd0d0d0)),
+                )
+                .child(self.menu_row_icon(
+                    "set-quick-open".into(),
+                    "⚡",
+                    0x7c3aed,
+                    "Open quick menu".into(),
+                    cx,
+                    |this, _cx| {
+                        this.open_quick_menu();
+                    },
+                ));
         }
         if show_widgets {
             col = col
@@ -9712,7 +10892,7 @@ impl Home {
         }
         if show_search {
             col = col
-                .child(self.section_heading("settings-search", "⌕", 0x0f766e, "Search", 2))
+                .child(self.section_heading("settings-search", "⌕", 0x0f766e, "Apps & search", 2))
                 .child(self.switch_row_icon(
                     "set-frequency",
                     "⌕",
@@ -9913,15 +11093,6 @@ impl Home {
             ))
             .child(
                 self.label_node(
-                    "settings-diagnostics",
-                    format!("Diagnostics (local only): {diag}"),
-                )
-                .pt_2()
-                .text_xs()
-                .text_color(rgb(0xd0d0d0)),
-            )
-            .child(
-                self.label_node(
                     "settings-privacy",
                     "Privacy: no tracking, no reporting, no ads, no internet permission, no log scraping. Badges and launch-frequency ranking are opt-in and on-device only; frequency counts are never exported. Private Space items are excluded from export unless you opt in above. Layout, aliases and icon cache stay on this device."
                         .into(),
@@ -10020,6 +11191,19 @@ impl Home {
                     },
                 ));
         }
+        if show_diagnostics {
+            col = col.child(self.menu_row_icon(
+                "set-diagnostics".into(),
+                "≡",
+                0x475569,
+                "Diagnostics".into(),
+                cx,
+                |this, _cx| {
+                    this.screen = Screen::Diagnostics;
+                    this.settings_scroll.set_offset(point(px(0.0), px(0.0)));
+                },
+            ));
+        }
         col = col
             .child(self.chip("settings-close", "Back".into(), cx, |this, _cx| {
                 this.screen = Screen::Home;
@@ -10027,6 +11211,123 @@ impl Home {
             }))
             .child(div().h(px(8.0)));
         self.scrollable(col, "Settings".into(), self.settings_scroll.clone(), cx)
+    }
+
+    /// Diagnostics sub-screen: everything debug-shaped that used
+    /// to clutter main Settings (summary line, touch/wallpaper/
+    /// widget diagnostics ring, copy/share/clear) lives here,
+    /// opened from the single "Diagnostics" row in Settings.
+    /// Back (button or gesture) returns to Settings. Local only:
+    /// copy/share are user-initiated, nothing is sent anywhere.
+    fn render_diagnostics(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let summary = format!(
+            "{} apps · load {}ms · first frame {}ms · frame p95 {:.1}ms · PSS {}MiB · home role: {} · pages {} · font scale {:.2} · accessibility {} · aliases {} · frequency {} · low-end {} · quick pins {} · quick gesture {}",
+            self.apps.len(),
+            self.load_ms,
+            self.first_frame_ms.unwrap_or(0),
+            self.frame_p95_ms,
+            platform::pss_kb() / 1024,
+            if self.home_held { "held" } else { "not held" },
+            self.layout.pages.len(),
+            self.font_scale,
+            if self.accessibility_enabled {
+                "on"
+            } else {
+                "off"
+            },
+            self.aliases.total_aliases(),
+            if self.frequency.is_enabled() {
+                "on"
+            } else {
+                "off"
+            },
+            if self.shell_prefs.low_end { "on" } else { "off" },
+            self.shell_prefs.quick_pins.len(),
+            self.shell_prefs.quick_gesture.label(),
+        );
+        let mut col = div()
+            .id("diagnostics-scroll")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .pb_4()
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(self.heading("diagnostics-title", "Diagnostics".into(), 1).text_lg())
+            .child(
+                self.label_node(
+                    "diagnostics-note",
+                    "Local only, for bug reports. Nothing here leaves the device unless you copy or share it.".into(),
+                )
+                .text_xs()
+                .text_color(rgb(0xd0d0d0)),
+            )
+            .child(
+                self.label_node("diagnostics-summary", summary)
+                    .text_xs()
+                    .text_color(rgb(0xd8d8d8)),
+            )
+            .child(self.section_heading(
+                "diagnostics-touch",
+                "≡",
+                0x475569,
+                "Touch, wallpaper & widget diagnostics",
+                2,
+            ));
+        for (i, line) in self.diagnostics_lines().iter().enumerate() {
+            col = col.child(
+                self.label_node(&format!("diagnostics-line-{i}"), line.clone())
+                    .text_xs()
+                    .text_color(rgb(0xd8d8d8)),
+            );
+        }
+        col = col
+            .child(self.chip_aria(
+                "diagnostics-copy",
+                "Copy diagnostics".into(),
+                "Copy full diagnostics text to clipboard".into(),
+                cx,
+                |this, _cx| {
+                    let text = this.diagnostics_lines().join("\n");
+                    match platform::copy_diagnostics(&text) {
+                        Ok(()) => this.set_status("Diagnostics copied"),
+                        Err(e) => this.set_status(format!("Copy diagnostics failed: {e}")),
+                    }
+                },
+            ))
+            .child(self.chip_aria(
+                "diagnostics-share",
+                "Share diagnostics…".into(),
+                "Share full diagnostics text via the system chooser".into(),
+                cx,
+                |this, _cx| {
+                    let text = this.diagnostics_lines().join("\n");
+                    match platform::share_diagnostics(&text) {
+                        Ok(()) => this.set_status("Choose where to send diagnostics"),
+                        Err(e) => this.set_status(format!("Share diagnostics failed: {e}")),
+                    }
+                },
+            ))
+            .child(self.chip_aria(
+                "diagnostics-clear",
+                "Clear diagnostics".into(),
+                "Clear touch diagnostics".into(),
+                cx,
+                |this, _cx| {
+                    this.diag.clear();
+                    this.tap_downs = 0;
+                    this.momentum_ignored = 0;
+                },
+            ))
+            .child(
+                self.chip("diagnostics-back", "Back".into(), cx, |this, _cx| {
+                    this.screen = Screen::Settings;
+                }),
+            )
+            .child(div().h(px(8.0)));
+        self.scrollable(col, "Diagnostics".into(), self.settings_scroll.clone(), cx)
     }
 
     /// Settings "Agent access": what the local agent interface is,
@@ -10303,8 +11604,11 @@ impl Home {
                 .rounded_lg()
                 .bg(rgba(0xffffff14))
                 .text_color(rgb(0xffffff));
-            if let Some(icon) = icon {
-                row = row.child(img(icon).size(px(40.0)));
+            match icon {
+                Some(icon) => row = row.child(img(icon).size(px(40.0))),
+                None => {
+                    row = row.child(self.fallback_tile_el(&provider.label, &provider.package, 40.0))
+                }
             }
             row = row.child(div().flex_1().truncate().child(label));
             col = col.child(row.on_click(cx.listener(move |this, _ev, _win, cx| {
@@ -11176,6 +12480,196 @@ impl Home {
     /// Long-press empty home space: screens, widgets, wallpaper,
     /// Apps, rustyhome Settings — no header buttons anywhere.
     /// Small popup anchored to the touch point.
+    /// Long-press claim canvas for one quick-menu pin: holding a
+    /// pin removes it. Deliberately separate from
+    /// `long_press_canvas` / `on_long_press` — the pin grid is
+    /// inside a modal (where app long-presses are unclaimed by
+    /// design) and must not enter the press/drag state machine.
+    /// Same claim shape: canvas, bubble phase, bounds at paint,
+    /// `prevent_default` on a claimed Started.
+    fn quick_pin_long_press_canvas(&self, pin: String, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let weak = cx.weak_entity();
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _cx| {
+                let weak = weak.clone();
+                let pin = pin.clone();
+                window.on_mouse_event(move |ev: &LongPressEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble
+                        || ev.phase != TouchPhase::Started
+                        || !bounds.contains(&ev.start_position)
+                    {
+                        return;
+                    }
+                    let removed = weak
+                        .update(cx, |this, cx| {
+                            if this.quick_open {
+                                this.remove_quick_pin(&pin);
+                                cx.notify();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if removed {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
+    }
+
+    /// Quick-access menu: one popup grid of pins, rendered from
+    /// shell prefs + the already-enumerated app map only — no
+    /// enumeration, icon loading or shortcut fetch on open, so
+    /// it is instant even on old devices. Tap a pin to run it,
+    /// long-press to remove it; pin apps from their Apps
+    /// long-press menu.
+    fn render_quick_menu(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let pins = &self.shell_prefs.quick_pins;
+        let rows = pins.len().div_ceil(4).max(1);
+        let placement = self.popup_placement_for(None, 120.0 + rows as f32 * 84.0);
+        let mut panel = self.popup_panel("quick-menu", placement, cx).child(
+            self.heading("quick-title", "Quick menu".into(), 1)
+                .text_lg(),
+        );
+        if pins.is_empty() {
+            panel = panel
+                .child(
+                    self.label_node(
+                        "quick-empty",
+                        "No pins yet. Long-press an app in Apps and choose “Pin to quick menu”, or restore the defaults.".into(),
+                    )
+                    .text_xs()
+                    .text_color(rgb(0xd0d0d0)),
+                )
+                .child(self.popup_row(
+                    "quick-restore".into(),
+                    "Restore default pins".into(),
+                    cx,
+                    |this, _cx| {
+                        this.shell_prefs.quick_pins = default_quick_pins();
+                        this.save_shell_prefs();
+                    },
+                ));
+        }
+        for chunk in pins.chunks(4) {
+            let mut row = div().flex().flex_row().gap_2().w_full();
+            for pin in chunk {
+                let (label, icon): (String, gpui::AnyElement) =
+                    if let Some((label, glyph, color)) = quick_command_pin_meta(pin) {
+                        (
+                            label.to_string(),
+                            div()
+                                .size(px(48.0))
+                                .rounded_xl()
+                                .bg(rgb(color))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(rgb(0xffffff))
+                                .child(glyph)
+                                .into_any_element(),
+                        )
+                    } else if let Some(app) = quick_pin_app_id(pin) {
+                        (self.label_of(&app), self.icon_el(&app, 48.0))
+                    } else {
+                        continue;
+                    };
+                let tap_pin = pin.clone();
+                let remove_pin = pin.clone();
+                let weak = cx.weak_entity();
+                let tile = div()
+                    .id(ElementId::Name(format!("quick-pin-{pin}").into()))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("{label}. Long-press to remove from quick menu"))
+                    .relative()
+                    .flex_1()
+                    .min_h(px(76.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .rounded_lg()
+                    .bg(rgba(0xffffff14))
+                    .text_color(rgb(0xffffff))
+                    .child(icon)
+                    .child(
+                        div()
+                            .w_full()
+                            .px_1()
+                            .text_xs()
+                            .text_center()
+                            .truncate()
+                            .child(label),
+                    )
+                    .child(self.quick_pin_long_press_canvas(pin.clone(), cx))
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        if let Some(at) = this.quick_pin_removed_at {
+                            if at.elapsed() < Duration::from_millis(600) {
+                                return;
+                            }
+                        }
+                        this.quick_open = false;
+                        if let Some(command) = tap_pin.strip_prefix("cmd:") {
+                            let command = command.to_string();
+                            this.dispatch_bridge_command(&command);
+                        } else if let Some(app) = quick_pin_app_id(&tap_pin) {
+                            this.launch(&app);
+                        }
+                        cx.notify();
+                    }))
+                    // TalkBack has no long-press: context-menu
+                    // action removes the pin (audit G2 pattern).
+                    .on_a11y_action(AccessibleAction::ShowContextMenu, move |_, _, cx| {
+                        let pin = remove_pin.clone();
+                        let _ = weak.update(cx, |this, cx| {
+                            this.remove_quick_pin(&pin);
+                            cx.notify();
+                        });
+                    });
+                row = row.child(tile);
+            }
+            // Keep short last rows aligned to the 4-column grid.
+            for _ in chunk.len()..4 {
+                row = row.child(div().flex_1());
+            }
+            panel = panel.child(row);
+        }
+        panel = panel
+            .child(
+                self.label_node(
+                    "quick-hint",
+                    "Long-press a pin to remove it. Pin apps from their long-press menu in Apps."
+                        .into(),
+                )
+                .text_xs()
+                .text_color(rgb(0xd0d0d0)),
+            )
+            .child(self.chip_aria(
+                "quick-close",
+                "Close".into(),
+                "Close quick menu".into(),
+                cx,
+                |this, _cx| {
+                    this.quick_open = false;
+                },
+            ));
+        self.scrollable_as(
+            panel,
+            "Quick menu".into(),
+            self.menu_scroll.clone(),
+            gpui::Role::Menu,
+            cx,
+        )
+    }
+
     fn render_home_options(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let page = self.page + 1;
         let pages = self.layout.pages.len();
@@ -11191,6 +12685,15 @@ impl Home {
                 )
                 .text_lg(),
             )
+            .child(self.popup_row(
+                "home-opt-quick".into(),
+                "Quick menu".into(),
+                cx,
+                |this, _cx| {
+                    this.home_options = false;
+                    this.open_quick_menu();
+                },
+            ))
             .child(
                 self.popup_row("home-opt-apps".into(), "Apps".into(), cx, |this, _cx| {
                     this.home_options = false;
@@ -11392,6 +12895,26 @@ impl Home {
                         this.alias_edit = Some(a.clone());
                         this.menu = None;
                         platform::show_keyboard();
+                    },
+                ));
+            }
+            {
+                let a = app.clone();
+                let pinned = self
+                    .shell_prefs
+                    .quick_pins
+                    .contains(&app_quick_pin_id(&app));
+                panel = panel.child(self.popup_row(
+                    "menu-quick-pin".into(),
+                    if pinned {
+                        "Remove from quick menu".into()
+                    } else {
+                        "Pin to quick menu".into()
+                    },
+                    cx,
+                    move |this, _cx| {
+                        this.toggle_quick_pin_app(&a);
+                        this.menu = None;
                     },
                 ));
             }
@@ -11823,6 +13346,7 @@ impl Render for Home {
                 Screen::Home => self.render_home(cx).into_any_element(),
                 Screen::Drawer => self.render_drawer(cx).into_any_element(),
                 Screen::Settings => self.render_settings(cx).into_any_element(),
+                Screen::Diagnostics => self.render_diagnostics(cx).into_any_element(),
                 Screen::Widgets => self.render_widgets(cx).into_any_element(),
                 Screen::OverridePicker => self.render_override_picker(cx).into_any_element(),
             }
@@ -11838,15 +13362,19 @@ impl Render for Home {
             // Apps/Settings keep a readable scrim. The GPUI surface
             // itself is transparent (vendored patch, 0.4.0) — before
             // that it was opaque and the wallpaper never showed.
-            .bg(
-                if (self.screen == Screen::Home && !overlay_open)
-                    || modal.map(is_popup_layer).unwrap_or(false)
-                {
-                    rgba(0x1010141a)
-                } else {
-                    rgba(0x101014d9)
-                },
-            )
+            .bg(if self.shell_prefs.low_end && overlay_open {
+                // Low-end: flat near-opaque scrim instead of
+                // compositing the wallpaper under every
+                // overlay (there is no blur to disable; the
+                // translucent layers are the cost).
+                rgba(0x101014f2)
+            } else if (self.screen == Screen::Home && !overlay_open)
+                || modal.map(is_popup_layer).unwrap_or(false)
+            {
+                rgba(0x1010141a)
+            } else {
+                rgba(0x101014d9)
+            })
             .text_color(rgb(0xffffff))
             .pt(px(top_pad))
             .pb(px(bottom_pad))
@@ -11878,7 +13406,8 @@ impl Render for Home {
                 this.gesture_consumed = false;
                 // Long-press on empty home space (only armed when
                 // configured, so default behaviour is untouched).
-                if this.gestures.long_press_empty != GestureAction::None
+                if (this.gestures.long_press_empty != GestureAction::None
+                    || this.shell_prefs.quick_gesture == QuickGesture::LongPress)
                     && this.is_empty_home_pos(pos)
                 {
                     cx.spawn(async move |weak, cx| {
@@ -11896,8 +13425,15 @@ impl Render for Home {
                                 && this.is_empty_home_pos(pos);
                             if still {
                                 this.gesture_consumed = true;
-                                let action = this.gestures.long_press_empty;
-                                this.run_gesture_action(action, Some(pos));
+                                let action = this.effective_gesture(
+                                    QuickGesture::LongPress,
+                                    this.gestures.long_press_empty,
+                                );
+                                this.run_gesture_action(
+                                    action,
+                                    Some(pos),
+                                    Some(QuickGesture::LongPress),
+                                );
                                 cx.notify();
                             }
                         });
@@ -11945,6 +13481,7 @@ impl Render for Home {
                     let fid = self.open_folder.expect("folder layer implies open folder");
                     self.render_folder_overlay(fid, cx).into_any_element()
                 }
+                ModalLayer::QuickMenu => self.render_quick_menu(cx).into_any_element(),
                 ModalLayer::HomeOptions => self.render_home_options(cx).into_any_element(),
                 ModalLayer::Menu => {
                     // Rebuild panel from a snapshot to avoid borrow issues.
@@ -11998,7 +13535,9 @@ impl Render for Home {
                 .inset_0()
                 .flex()
                 .flex_col()
-                .bg(if is_popup_layer(layer) {
+                .bg(if self.shell_prefs.low_end {
+                    rgba(0x000000b3)
+                } else if is_popup_layer(layer) {
                     rgba(0x00000033)
                 } else {
                     rgba(0x00000055)
@@ -12569,6 +14108,7 @@ mod tests {
         );
         assert!(is_synthetic(&settings_app()));
         assert!(is_synthetic(&apps_app()));
+        assert!(is_synthetic(&quick_app()));
     }
     #[test]
     fn font_scale_clamp_is_safe() {
@@ -12718,6 +14258,7 @@ mod tests {
         assert_eq!(topmost_modal(flags), Some(ModalLayer::Folder));
         let flags = ModalFlags {
             agent_prompt: false,
+            quick_menu: false,
             home_options: true,
             alias_editor: true,
             rebind_prompt: true,
@@ -12727,9 +14268,16 @@ mod tests {
             folder: true,
         };
         assert_eq!(topmost_modal(flags), Some(ModalLayer::HomeOptions));
+        // Quick menu outranks home options, under the agent prompt.
+        let flags = ModalFlags {
+            quick_menu: true,
+            ..flags
+        };
+        assert_eq!(topmost_modal(flags), Some(ModalLayer::QuickMenu));
         // The agent approval prompt outranks every other layer.
         let flags = ModalFlags {
             agent_prompt: true,
+            quick_menu: false,
             ..flags
         };
         assert_eq!(topmost_modal(flags), Some(ModalLayer::AgentPrompt));
@@ -12793,6 +14341,23 @@ mod tests {
                 ..Default::default()
             }),
             BackAction::GoSettings
+        );
+        // Diagnostics is a Settings sub-screen: Back returns there.
+        assert_eq!(
+            back_decision(BackState {
+                screen: Some(Screen::Diagnostics),
+                ..Default::default()
+            }),
+            BackAction::GoSettings
+        );
+        // Quick menu closes before the screen underneath moves.
+        assert_eq!(
+            back_decision(BackState {
+                quick_menu: true,
+                screen: Some(Screen::Drawer),
+                ..Default::default()
+            }),
+            BackAction::CloseQuickMenu
         );
         // Agent prompt denies first, over everything.
         assert_eq!(
@@ -13121,6 +14686,7 @@ mod tests {
             .into_iter()
             .collect(),
             apps_mode: AppsDisplayMode::Usage,
+            ..ShellPrefs::default()
         };
         assert_eq!(ShellPrefs::decode(&prefs.encode()), prefs);
         assert_eq!(
@@ -13165,6 +14731,135 @@ mod tests {
             ShellPrefs::decode(&text).collapsed_groups.len(),
             MAX_COLLAPSED_GROUPS
         );
+    }
+
+    #[test]
+    fn shell_prefs_low_end_quick_round_trip() {
+        let prefs = ShellPrefs {
+            low_end: true,
+            quick_pins: vec![
+                "cmd:quick_torch".into(),
+                "app:0:com.example.app/com.example.app.Main".into(),
+            ],
+            quick_gesture: QuickGesture::DoubleTap,
+            ..ShellPrefs::default()
+        };
+        assert_eq!(ShellPrefs::decode(&prefs.encode()), prefs);
+        // Old file: defaults (low-end off, default pins, no gesture).
+        let old = ShellPrefs::decode("reduce_motion=1\n");
+        assert!(!old.low_end);
+        assert_eq!(old.quick_pins, default_quick_pins());
+        assert_eq!(old.quick_gesture, QuickGesture::Off);
+        // User removed every pin: stays empty, defaults do not return.
+        assert!(ShellPrefs::decode("quick_pins_set=1\n")
+            .quick_pins
+            .is_empty());
+        // Hostile/corrupt pins drop; duplicates collapse; cap holds.
+        let decoded = ShellPrefs::decode(
+            "quick_pins_set=1\nquick_pin=cmd:quick_torch\nquick_pin=cmd:quick_torch\n\
+             quick_pin=cmd:rm_rf\nquick_pin=app:-1:com.x/com.x.Main\nquick_pin=garbage\n",
+        );
+        assert_eq!(decoded.quick_pins, vec!["cmd:quick_torch".to_string()]);
+        let mut text = String::from("quick_pins_set=1\n");
+        for i in 0..(MAX_QUICK_PINS + 5) {
+            text.push_str(&format!(
+                "quick_pin=app:0:com.example{i}/com.example{i}.Main\n"
+            ));
+        }
+        assert_eq!(ShellPrefs::decode(&text).quick_pins.len(), MAX_QUICK_PINS);
+        assert_eq!(
+            ShellPrefs::decode("quick_gesture=bogus\n").quick_gesture,
+            QuickGesture::Off
+        );
+    }
+
+    #[test]
+    fn quick_pin_ids_round_trip() {
+        let app = AppId::new("com.example.app", "com.example.app.Main", ProfileId(10)).unwrap();
+        assert_eq!(quick_pin_app_id(&app_quick_pin_id(&app)), Some(app));
+        assert!(valid_quick_pin("cmd:open_settings_page:main"));
+        assert!(!valid_quick_pin("cmd:open_settings_page:wifi"));
+        assert_eq!(quick_pin_app_id("cmd:quick_torch"), None);
+        assert_eq!(default_quick_pins().len(), 5);
+    }
+
+    #[test]
+    fn search_actions_calculation() {
+        let actions = search_actions("2+3*4");
+        assert_eq!(actions[0].label, "= 14");
+        assert_eq!(actions[0].command, "copy_text:14");
+        assert_eq!(actions[1].command, "quick_calculator");
+        assert_eq!(search_actions("(2+3)*4")[0].label, "= 20");
+        assert_eq!(search_actions("10/4")[0].label, "= 2.5");
+        assert_eq!(search_actions("2^10")[0].label, "= 1024");
+        assert_eq!(search_actions("50%")[0].label, "= 0.5");
+        assert_eq!(search_actions("1,5+1,5")[0].label, "= 3");
+        // Not calculations: bare number, division by zero, app names.
+        assert!(search_actions("42").is_empty());
+        assert!(search_actions("1/0").is_empty());
+        assert!(search_actions("calculator").is_empty());
+        assert!(search_actions("2+").is_empty());
+    }
+
+    #[test]
+    fn search_actions_units() {
+        assert_eq!(search_actions("5 km to mi")[0].label, "5 km = 3.106856 mi");
+        assert_eq!(
+            search_actions("100f to c")[0].label,
+            "100 °F = 37.777778 °C"
+        );
+        assert_eq!(search_actions("2 kg lb")[0].command, "copy_text:4.409245");
+        // Default counterpart.
+        assert!(search_actions("5 km")[0].label.ends_with(" mi"));
+        // Mismatched dimensions / unknown units are app searches.
+        assert!(search_actions("5 km to kg").is_empty());
+        assert!(search_actions("5 parsecs").is_empty());
+    }
+
+    #[test]
+    fn search_actions_keywords() {
+        assert_eq!(search_actions("timer 5m")[0].command, "set_timer:300");
+        assert_eq!(search_actions("timer 1h30m")[0].command, "set_timer:5400");
+        assert_eq!(search_actions("timer")[0].command, "set_timer");
+        assert_eq!(search_actions("alarm 7:30")[0].command, "set_alarm:07:30");
+        assert_eq!(search_actions("alarm 7pm")[0].command, "set_alarm:19:00");
+        assert_eq!(
+            search_actions("settings gestures")[0].command,
+            "open_settings_page:gestures"
+        );
+        assert_eq!(
+            search_actions("settings")[0].command,
+            "open_settings_page:main"
+        );
+        assert_eq!(
+            search_actions("search rustyhome")[0].command,
+            "web_search:rustyhome"
+        );
+        assert_eq!(search_actions("torch")[0].command, "quick_torch");
+        // Prefixes of keywords and ordinary names stay app searches.
+        assert!(search_actions("timers").is_empty());
+        assert!(search_actions("settingsapp").is_empty());
+        assert!(search_actions("firefox").is_empty());
+        assert!(search_actions("").is_empty());
+    }
+
+    #[test]
+    fn fallback_tile_initial_and_color_are_deterministic() {
+        assert_eq!(fallback_initial("Firefox"), "F");
+        assert_eq!(fallback_initial("  łódź"), "Ł");
+        assert_eq!(fallback_initial(""), "?");
+        assert_eq!(
+            fallback_tile_color("com.example/.Main"),
+            fallback_tile_color("com.example/.Main")
+        );
+    }
+
+    #[test]
+    fn low_end_hint_only_when_slow_and_off() {
+        assert!(low_end_hint(40.0, false));
+        assert!(!low_end_hint(40.0, true));
+        assert!(!low_end_hint(16.0, false));
+        assert!(!low_end_hint(0.0, false));
     }
 
     #[test]
