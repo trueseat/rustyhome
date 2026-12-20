@@ -6,6 +6,45 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
+## [0.10.0] — 2026-12-20 (versionCode 1000)
+
+Owner's 0.9.0 device report: "In apps can we add groups and
+remove close. Widgets are still not showing up."
+
+### Fixed
+
+- Widgets: root cause of every round found. NativeActivity's
+  `Window.takeSurface()` means the window view hierarchy no
+  longer draws into the surface GPUI/wgpu owns, so the
+  `addContentView` widget layer measured/laid out/touch-
+  dispatched but never drew a pixel (0.2.0–0.9.0). Each widget
+  now lives in its own `TYPE_APPLICATION_PANEL` sub-window over
+  GPUI (no new permission); editor chrome uses
+  `TYPE_APPLICATION_ATTACHED_DIALOG`. Verification requires
+  the panel added (`panel_not_added` stage); placeholder always
+  shows exact `stage=` + id + provider. See
+  [WIDGET-PANELS.md](WIDGET-PANELS.md). Not device-verified yet.
+- Diagnostics v2 in Settings with user-initiated Copy/Share
+  diagnostics (clipboard / ACTION_SEND only, local otherwise):
+  device/Android, panel counts/token/rect/error, per-widget
+  provider_info.
+
+### Added
+
+- Apps groups: browse is grouped — "On home screen",
+  alphabetical letter groups (diacritic-folded), one group per
+  non-personal profile; collapsible headers with counts,
+  collapsed state persisted in shell prefs (not backup).
+  Search stays flat relevance order across all groups,
+  ignoring collapsed state.
+
+### Changed
+
+- Apps Close button removed; Back, pull-down and Home close
+  Apps.
+
+No permission change (exactly three, no `INTERNET`).
+
 ## [0.9.0] — 2026-12-18 (versionCode 900)
 
 Owner's 0.8.0 device report: "Widget now disappear" (PV widget,

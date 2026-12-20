@@ -8855,7 +8855,7 @@ impl Home {
     /// Display only — never logged, persisted, or exported.
     fn diagnostics_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        lines.push("rustyhome 0.9.0 (versionCode 900)".to_string());
+        lines.push("rustyhome 0.10.0 (versionCode 1000)".to_string());
         lines.push(format!(
             "Gestures: swipe up = {}, swipe down = {}, double-tap empty = {}, long-press empty = {}",
             self.gestures.swipe_up.label(),
