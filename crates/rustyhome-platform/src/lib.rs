@@ -742,6 +742,34 @@ pub fn parse_auto_backup_status(raw: &str) -> AutoBackupStatus {
     }
 }
 
+/// One installed WINDOW_OVERLAY feed provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeedProvider {
+    pub package: String,
+    pub class: String,
+    pub label: String,
+    pub api_version: i32,
+}
+pub const DEFAULT_FEED_PACKAGE: &str = "dev.rustyhome.feed";
+pub fn parse_feed_providers(raw: &str) -> Vec<FeedProvider> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut p = line.split('\t');
+            let package = p.next()?.trim().to_string();
+            let class = p.next()?.trim().to_string();
+            if package.is_empty() || class.is_empty() {
+                return None;
+            }
+            Some(FeedProvider {
+                label: p.next().unwrap_or(&package).trim().to_string(),
+                api_version: p.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+                package,
+                class,
+            })
+        })
+        .collect()
+}
+
 static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 /// Milliseconds since `android_main` entry (process start proxy).
@@ -2088,6 +2116,53 @@ mod android_impl {
         ))
     }
 
+    pub fn feed_providers() -> Vec<FeedProvider> {
+        call_class_string_activity(
+            "dev.rustyhome.FeedOverlayBridge",
+            jni::jni_str!("listProviders"),
+        )
+        .map(|raw| parse_feed_providers(&raw))
+        .unwrap_or_default()
+    }
+    pub fn feed_bind(package: &str, class: &str) -> Result<(), String> {
+        status(call_class_string_activity_str_str(
+            "dev.rustyhome.FeedOverlayBridge",
+            jni::jni_str!("bind"),
+            package,
+            class,
+        ))
+    }
+    pub fn feed_scroll(phase: &str, progress: f32) -> Result<(), String> {
+        let arg = format!("{phase}\t{}", progress.clamp(0.0, 1.0));
+        status(call_class_string_activity_str(
+            "dev.rustyhome.FeedOverlayBridge",
+            jni::jni_str!("scroll"),
+            &arg,
+        ))
+    }
+    pub fn feed_open() -> Result<(), String> {
+        status(call_class_string_activity(
+            "dev.rustyhome.FeedOverlayBridge",
+            jni::jni_str!("open"),
+        ))
+    }
+    pub fn feed_close() -> Result<(), String> {
+        status(call_class_string_activity(
+            "dev.rustyhome.FeedOverlayBridge",
+            jni::jni_str!("close"),
+        ))
+    }
+    pub fn feed_unbind() -> Result<(), String> {
+        status(call_class_string_activity(
+            "dev.rustyhome.FeedOverlayBridge",
+            jni::jni_str!("unbind"),
+        ))
+    }
+    pub fn feed_status() -> String {
+        call_class_string_activity("dev.rustyhome.FeedOverlayBridge", jni::jni_str!("status"))
+            .unwrap_or_default()
+    }
+
     pub fn safe_area() -> Insets {
         if let Some(platform) = jni_helpers::platform() {
             if let Some(win) = platform.primary_window() {
@@ -2323,6 +2398,27 @@ mod stub {
         Err("unsupported: locking the screen requires device-admin \
                 or an accessibility service, neither of which rustyhome uses"
             .into())
+    }
+    pub fn feed_providers() -> Vec<FeedProvider> {
+        Vec::new()
+    }
+    pub fn feed_bind(_package: &str, _class: &str) -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn feed_scroll(_phase: &str, _progress: f32) -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn feed_open() -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn feed_close() -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn feed_unbind() -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn feed_status() -> String {
+        String::new()
     }
     pub fn encrypt_backup_payload(
         _plain: &[u8],

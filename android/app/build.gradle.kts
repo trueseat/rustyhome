@@ -17,8 +17,8 @@ android {
         // codes (M1 = 2, M2 = 3); the first signed release must jump to
         // its scheme value. Release workflow fails if tag != versionName.
         // See docs/RELEASE.md.
-        versionCode = 1100
-        versionName = "0.11.0"
+        versionCode = 1200
+        versionName = "0.12.0"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -53,6 +53,8 @@ android {
             isJniDebuggable = true
         }
     }
+
+    buildFeatures { aidl = true }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

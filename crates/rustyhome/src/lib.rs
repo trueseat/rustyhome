@@ -905,6 +905,10 @@ struct ShellPrefs {
     /// action; the configured core action for that slot is then
     /// shadowed, which Settings states next to the row).
     quick_gesture: QuickGesture,
+    /// Feed (-1 panel) provider package; None = Off (kill
+    /// switch). Default is the rustyfeed companion; it is only
+    /// bound when installed, and choosing Off unbinds.
+    feed_provider: Option<String>,
 }
 
 /// Cap on persisted collapsed groups: letters + profiles + home
@@ -922,6 +926,7 @@ impl Default for ShellPrefs {
             low_end: false,
             quick_pins: default_quick_pins(),
             quick_gesture: QuickGesture::Off,
+            feed_provider: Some(platform::DEFAULT_FEED_PACKAGE.to_string()),
         }
     }
 }
@@ -939,6 +944,10 @@ impl ShellPrefs {
         // One line per quick pin, in order. `quick_pins_set=1`
         // above distinguishes "user removed every pin" (no lines)
         // from an old prefs file (defaults apply).
+        text.push_str(&format!(
+            "feed_provider={}\n",
+            self.feed_provider.as_deref().unwrap_or("off")
+        ));
         for pin in &self.quick_pins {
             text.push_str(&format!("quick_pin={pin}\n"));
         }
@@ -995,6 +1004,19 @@ impl ShellPrefs {
                     if let Some(gesture) = QuickGesture::parse_id(value.trim()) {
                         prefs.quick_gesture = gesture;
                     }
+                }
+                "feed_provider" => {
+                    let v = value.trim();
+                    prefs.feed_provider = if v == "off" || v.is_empty() {
+                        None
+                    } else if v.len() <= 128
+                        && v.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+                    {
+                        Some(v.to_string())
+                    } else {
+                        prefs.feed_provider.clone()
+                    };
                 }
                 "quick_pins_set" => quick_pins_set = value.trim() == "1",
                 "quick_pin" => {
@@ -2851,6 +2873,10 @@ pub struct Home {
     alias_text: String,
     /// Encrypted-backup passphrase prompt (export/import/auto).
     /// Passphrase is never stored; cleared on confirm/cancel.
+    feed_providers: Vec<platform::FeedProvider>,
+    feed_open: bool,
+    feed_hint: bool,
+    feed_bound_package: String,
     backup_pass_mode: Option<BackupPassMode>,
     passphrase_text: String,
     profiles: Vec<platform::ProfileInfo>,
@@ -3329,6 +3355,10 @@ impl Home {
             usage_path,
             alias_edit: None,
             alias_text: String::new(),
+            feed_providers: Vec::new(),
+            feed_open: false,
+            feed_hint: false,
+            feed_bound_package: String::new(),
             backup_pass_mode: None,
             passphrase_text: String::new(),
             profiles: platform::list_profiles(),
@@ -4495,6 +4525,53 @@ impl Home {
     /// used to place the home-options popup next to it. `slot`
     /// names the gesture that fired, so a quick-menu-owned slot
     /// opens the quick menu instead of its core action.
+    fn refresh_feed_providers(&mut self) {
+        self.feed_providers = platform::feed_providers();
+    }
+
+    /// Bind the chosen provider if installed; returns true when
+    /// a bind was started/already bound. Missing companion ->
+    /// install hint panel, never a silent dead swipe.
+    fn ensure_feed_bound(&mut self) -> bool {
+        let Some(package) = self.shell_prefs.feed_provider.clone() else {
+            return false;
+        };
+        if self.feed_bound_package == package {
+            return true;
+        }
+        if self.feed_providers.is_empty() {
+            self.refresh_feed_providers();
+        }
+        let Some(provider) = self
+            .feed_providers
+            .iter()
+            .find(|p| p.package == package)
+            .cloned()
+        else {
+            self.feed_hint = true;
+            return false;
+        };
+        match platform::feed_bind(&provider.package, &provider.class) {
+            Ok(()) => {
+                self.feed_bound_package = package;
+                self.diag(format!("feed bind {}", provider.package));
+                true
+            }
+            Err(e) => {
+                self.set_status(format!("Feed provider unavailable: {e}"));
+                false
+            }
+        }
+    }
+
+    fn close_feed(&mut self) {
+        if self.feed_open {
+            let _ = platform::feed_close();
+            self.feed_open = false;
+        }
+        self.feed_hint = false;
+    }
+
     fn run_gesture_action(
         &mut self,
         action: GestureAction,
@@ -5861,9 +5938,26 @@ impl Home {
                     changed = true;
                 }
                 Some("home_intent") => {
+                    self.close_feed();
                     self.reset_to_home();
                     changed = true;
                 }
+                Some("feed_status") => {
+                    let status = parts.next().unwrap_or("0");
+                    self.feed_open = status == "1";
+                    changed = true;
+                }
+                Some("feed_died") | Some("feed_disconnected") | Some("feed_failed") => {
+                    self.feed_open = false;
+                    self.feed_bound_package.clear();
+                    self.diag("feed provider died/disconnected; home unaffected".into());
+                    changed = true;
+                }
+                Some("feed_connected") => {
+                    self.diag("feed provider connected".into());
+                    changed = true;
+                }
+                Some("feed_progress") => {}
                 Some("trim") => {
                     self.mem_cache.clear_unpinned();
                 }
@@ -6532,6 +6626,21 @@ impl Home {
                             pan.start.0, pan.start.1, pan.dx, pan.dy
                         ));
                     }
+                    if self.feed_bound_package.is_empty() == false
+                        && pan.fired
+                        && self.page == 0
+                        && pan.dx > 24.0
+                    {
+                        let progress = (pan.dx / self.viewport.0.max(1.0)).clamp(0.0, 1.0);
+                        let _ = platform::feed_scroll("end", progress);
+                        if progress > 0.35 {
+                            let _ = platform::feed_open();
+                            self.feed_open = true;
+                        } else {
+                            let _ = platform::feed_close();
+                            self.feed_open = false;
+                        }
+                    }
                     // Arm momentum for the list just scrolled,
                     // unless the pan fired (e.g. drawer closed:
                     // the list is gone).
@@ -6576,6 +6685,32 @@ impl Home {
             if kind != ListKind::Drawer {
                 return; // list pans never fire gestures
             }
+        }
+        // Feed (-1 panel): rightward pan on the first home page
+        // forwards progress to the overlay provider instead of
+        // a (nonexistent) previous page.
+        if self.screen == Screen::Home
+            && self.page == 0
+            && dx > 24.0
+            && dx > dy.abs() * 1.5
+            && self.shell_prefs.feed_provider.is_some()
+        {
+            if self.ensure_feed_bound() {
+                let progress = (dx / self.viewport.0.max(1.0)).clamp(0.0, 1.0);
+                if let Some(pan) = &mut self.pan {
+                    if !pan.fired {
+                        let _ = platform::feed_scroll("start", 0.0);
+                    }
+                    pan.fired = true;
+                }
+                let _ = platform::feed_scroll("move", progress);
+                self.page_offset = dx.min(self.viewport.0);
+                return;
+            }
+            if let Some(pan) = &mut self.pan {
+                pan.fired = true;
+            }
+            return;
         }
         // Edge swipes: horizontal pan starting at a screen edge
         // fires its configured action instead of changing page.
@@ -7283,6 +7418,10 @@ impl Home {
             }
         }
         self.last_back = Some((Instant::now(), source));
+        if self.feed_open || self.feed_hint {
+            self.close_feed();
+            return BackAction::Noop;
+        }
         let action = back_decision(BackState {
             agent_pending: self.agent_pending.is_some(),
             quick_menu: self.quick_open,
@@ -10660,6 +10799,10 @@ impl Home {
             &["backup export import restore undo wallpaper default home reset privacy system"],
         );
         let show_agent = filter_matches(q, &["agent access grants audit cards undo capability"]);
+        let show_feed = filter_matches(
+            q,
+            &["feed discovery minus one reddit wykop overlay provider panel"],
+        );
         let show_profiles = filter_matches(q, &["profiles work private space pause"]);
         let any_section = show_home
             || show_accessibility
@@ -10670,6 +10813,7 @@ impl Home {
             || show_search
             || show_backup
             || show_agent
+            || show_feed
             || show_profiles;
         let mut col = div()
             .id("settings-scroll")
@@ -11259,6 +11403,116 @@ impl Home {
                         this.set_status("Usage history cleared");
                     },
                 ));
+        }
+        if show_feed {
+            col = col
+                .child(self.section_heading("settings-feed", "▤", 0x0369a1, "Feed (-1 panel)", 2))
+                .child(
+                    self.label_node(
+                        "settings-feed-note",
+                        "Swipe right on the first screen. The provider app owns the panel and any network; rustyhome stays offline. Default: rustyfeed (Reddit + Wykop).".into(),
+                    )
+                    .text_xs()
+                    .text_color(rgb(0xd0d0d0)),
+                )
+                .child(self.menu_row_icon(
+                    "set-feed-off".into(),
+                    "✕",
+                    0x0369a1,
+                    if self.shell_prefs.feed_provider.is_none() {
+                        "Feed: Off (selected)".into()
+                    } else {
+                        "Feed: Off".into()
+                    },
+                    cx,
+                    |this, _cx| {
+                        this.shell_prefs.feed_provider = None;
+                        this.save_shell_prefs();
+                        this.close_feed();
+                        let _ = platform::feed_unbind();
+                        this.feed_bound_package.clear();
+                        this.set_status("Feed off");
+                    },
+                ))
+                .child(self.menu_row_icon(
+                    "set-feed-refresh".into(),
+                    "↻",
+                    0x0369a1,
+                    "Refresh provider list".into(),
+                    cx,
+                    |this, _cx| {
+                        this.refresh_feed_providers();
+                        this.set_status(format!(
+                            "{} feed provider(s) found",
+                            this.feed_providers.len()
+                        ));
+                    },
+                ));
+            // Default companion row even when not installed.
+            let companion_installed = self
+                .feed_providers
+                .iter()
+                .any(|p| p.package == platform::DEFAULT_FEED_PACKAGE);
+            col = col.child(self.menu_row_icon(
+                "set-feed-default".into(),
+                "▤",
+                0x0369a1,
+                format!(
+                    "rustyfeed (Reddit + Wykop){}{}",
+                    if companion_installed {
+                        ""
+                    } else {
+                        " — not installed"
+                    },
+                    if self.shell_prefs.feed_provider.as_deref()
+                        == Some(platform::DEFAULT_FEED_PACKAGE)
+                    {
+                        " (selected)"
+                    } else {
+                        ""
+                    }
+                ),
+                cx,
+                |this, _cx| {
+                    this.shell_prefs.feed_provider =
+                        Some(platform::DEFAULT_FEED_PACKAGE.to_string());
+                    this.save_shell_prefs();
+                    this.feed_bound_package.clear();
+                    this.refresh_feed_providers();
+                    if this.ensure_feed_bound() {
+                        this.set_status("Feed provider: rustyfeed");
+                    } else {
+                        this.set_status("Install rustyfeed from F-Droid to use the feed");
+                    }
+                },
+            ));
+            for provider in self.feed_providers.clone() {
+                if provider.package == platform::DEFAULT_FEED_PACKAGE {
+                    continue;
+                }
+                let package = provider.package.clone();
+                let selected = self.shell_prefs.feed_provider.as_deref() == Some(package.as_str());
+                col = col.child(self.menu_row_icon(
+                    format!("set-feed-{}", provider.package),
+                    "▤",
+                    0x0369a1,
+                    format!(
+                        "{} ({}){}",
+                        provider.label,
+                        provider.package,
+                        if selected { " (selected)" } else { "" }
+                    ),
+                    cx,
+                    move |this, _cx| {
+                        this.shell_prefs.feed_provider = Some(package.clone());
+                        this.save_shell_prefs();
+                        this.feed_bound_package.clear();
+                        if this.ensure_feed_bound() {
+                            this.set_status(format!("Feed provider: {package}"));
+                        }
+                    },
+                ));
+            }
         }
         if show_backup {
             if let Some(mode) = self.backup_pass_mode {
@@ -14260,6 +14514,53 @@ impl Render for Home {
         // purpose: it is transient feedback about the topmost
         // layer's own action (also announced via the bridge in
         // `set_status`), not underlying-body content.
+        if self.feed_hint {
+            root = root.child(
+                div()
+                    .id("feed-hint")
+                    .role(gpui::Role::Dialog)
+                    .aria_label("Feed provider not installed")
+                    .absolute()
+                    .top(px(96.0))
+                    .left(px(24.0))
+                    .right(px(24.0))
+                    .p_4()
+                    .rounded_3xl()
+                    .bg(rgba(0x1c1c22f5))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(self.heading("feed-hint-title", "Feed".into(), 1).text_lg())
+                    .child(
+                        self.label_node(
+                            "feed-hint-note",
+                            "rustyfeed (Reddit + Wykop) is not installed. Install it from your F-Droid repo, or pick another provider in Settings \u{2192} Feed. rustyhome itself stays offline.".into(),
+                        )
+                        .text_sm()
+                        .text_color(rgb(0xd0d0d0)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(self.chip("feed-hint-settings", "Feed settings".into(), cx, |this, _cx| {
+                                this.feed_hint = false;
+                                this.query = "feed".into();
+                                this.screen = Screen::Settings;
+                                this.refresh_feed_providers();
+                            }))
+                            .child(self.chip("feed-hint-off", "Turn feed off".into(), cx, |this, _cx| {
+                                this.shell_prefs.feed_provider = None;
+                                this.save_shell_prefs();
+                                this.feed_hint = false;
+                            }))
+                            .child(self.chip("feed-hint-close", "Close".into(), cx, |this, _cx| {
+                                this.feed_hint = false;
+                            })),
+                    ),
+            );
+        }
         if !self.status.is_empty() && self.status_at.elapsed() < Duration::from_secs(4) {
             root = root.child(
                 div()

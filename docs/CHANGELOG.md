@@ -6,6 +6,18 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
+## [0.12.0] — 2026-12-20 (versionCode 1200)
+
+Discovery feed layer: ILauncherOverlay (-1 panel) client.
+Settings → Feed: Off (kill switch) / provider picker;
+default provider rustyfeed (Reddit + Wykop companion,
+separate app, own INTERNET permission) when installed,
+install hint panel otherwise; other WINDOW_OVERLAY
+providers (e.g. Neo Feed) selectable. Swipe right on the
+first screen forwards progress; Back/Home closes; provider
+death is safe. rustyhome itself stays offline (same three
+permissions). Not device-verified yet.
+
 ## [0.11.0] — 2026-12-20 (versionCode 1100)
 
 Owner batch: search actions, gesture actions, quick access
