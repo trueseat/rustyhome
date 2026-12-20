@@ -6,7 +6,6 @@ import android.graphics.PixelFormat;
 import android.os.Build;
 import android.os.Bundle;
 import android.window.OnBackInvokedCallback;
-import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -15,8 +14,17 @@ import dev.gpui.mobile.GpuiInputActivity;
 
 /**
  * Home activity. Extends the vendored GPUI input activity (IME +
- * accessibility host); all UI is GPUI/Rust, except the widget overlay
- * layer owned by WidgetBridge.
+ * accessibility host); all UI is GPUI/Rust, except widgets, which
+ * WidgetBridge hosts in per-widget panel sub-windows.
+ *
+ * <p>NativeActivity calls Window.takeSurface(): GPUI/wgpu owns this
+ * window's surface and the view hierarchy in it NEVER DRAWS. There
+ * is no SurfaceView here to z-order (the content view is a plain
+ * View) — anything that must be seen and is not GPUI (widgets,
+ * editor chrome) must live in its own attached sub-window. That is
+ * why WidgetBridge uses TYPE_APPLICATION_PANEL windows instead of
+ * an addContentView overlay layer (the 0.2.0-0.9.0 invisible-widget
+ * bug).
  */
 public final class MainActivity extends GpuiInputActivity {
     // Held strongly for the activity's lifetime (API 33+ predictive
@@ -27,20 +35,19 @@ public final class MainActivity extends GpuiInputActivity {
     protected void onCreate(Bundle state) {
         // Wallpaper behind the home screen. FLAG_SHOW_WALLPAPER +
         // theme windowShowWallpaper put the wallpaper behind this
-        // window; the window and the GPUI SurfaceView must also carry
-        // an alpha channel or SurfaceFlinger composites an opaque
-        // (black) layer over it. NativeActivity creates its
-        // SurfaceView with the default opaque holder format, so set
-        // TRANSLUCENT here, before the surface is created (the view is
-        // not attached yet during onCreate).
+        // window; the window surface GPUI renders into must also
+        // carry an alpha channel or SurfaceFlinger composites an
+        // opaque (black) layer over it. NativeActivity sets
+        // PixelFormat.RGB_565 in its onCreate, so set TRANSLUCENT
+        // both before and after super.onCreate.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER);
         getWindow().setFormat(PixelFormat.TRANSLUCENT);
         super.onCreate(state);
-        makeSurfaceTranslucent(getWindow().getDecorView());
+        getWindow().setFormat(PixelFormat.TRANSLUCENT);
         // Start receiving LauncherApps package callbacks; Rust drains
         // the queue via poll_events.
         LauncherBridge.ensureCallbacks(this);
-        // Widget host + overlay layer above the GPUI surface.
+        // Widget host + per-widget panel windows above this window.
         WidgetBridge.attach(this);
         // Pin-widget / pin-shortcut confirmation intents.
         WidgetBridge.handleIntent(this, getIntent());
@@ -96,42 +103,14 @@ public final class MainActivity extends GpuiInputActivity {
 
     @Override
     protected void onDestroy() {
+        // Panel sub-windows must not outlive this window.
+        WidgetBridge.detach(this);
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
             getOnBackInvokedDispatcher()
                     .unregisterOnBackInvokedCallback(backCallback);
             backCallback = null;
         }
         super.onDestroy();
-    }
-
-    /**
-     * Set PixelFormat.TRANSLUCENT on the first SurfaceView under
-     * {@code view} — NativeActivity's GPUI surface. The widget
-     * overlay layer (tagged WidgetBridge.LAYER_TAG) and any
-     * AppWidgetHostView subtree are skipped entirely: onResume
-     * re-asserts this after widgets exist, and a widget's own
-     * SurfaceView (video/map widgets) must keep its own format.
-     * Idempotent.
-     */
-    private static boolean makeSurfaceTranslucent(View view) {
-        if (view == null) return false;
-        if (WidgetBridge.LAYER_TAG.equals(view.getTag())) return false;
-        String className = view.getClass().getName();
-        if (className.contains("AppWidgetHostView")
-                || className.endsWith("$HostView")) {
-            return false;
-        }
-        if (view instanceof SurfaceView) {
-            ((SurfaceView) view).getHolder().setFormat(PixelFormat.TRANSLUCENT);
-            return true;
-        }
-        if (view instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) view;
-            for (int i = 0; i < group.getChildCount(); i++) {
-                if (makeSurfaceTranslucent(group.getChildAt(i))) return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -165,10 +144,9 @@ public final class MainActivity extends GpuiInputActivity {
         super.onResume();
         // Re-assert wallpaper transparency: surface recreation
         // (return from picker/configure/another launcher) can reset
-        // the holder format to opaque, hiding the wallpaper again.
+        // the window format to opaque, hiding the wallpaper again.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER);
         getWindow().setFormat(PixelFormat.TRANSLUCENT);
-        makeSurfaceTranslucent(getWindow().getDecorView());
         WidgetBridge.onResume(this);
         hideInputProxyFromAccessibility();
         LauncherBridge.queueEvent("resume");
@@ -246,9 +224,10 @@ public final class MainActivity extends GpuiInputActivity {
             view.setContentDescription(null);
             return;
         }
-        // Never descend into the widget layer / a widget's
-        // RemoteViews subtree: the proxy is ours, and a widget view
-        // is not ours to hide.
+        // Never descend into a widget panel / RemoteViews subtree
+        // (defensive: panels are separate windows now, not in this
+        // hierarchy): the proxy is ours, a widget view is not ours
+        // to hide.
         if (WidgetBridge.LAYER_TAG.equals(view.getTag())
                 || className.contains("AppWidgetHostView")
                 || className.endsWith("$HostView")) {

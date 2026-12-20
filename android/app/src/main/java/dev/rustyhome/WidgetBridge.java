@@ -5,12 +5,15 @@ import android.appwidget.AppWidgetHost;
 import android.appwidget.AppWidgetHostView;
 import android.appwidget.AppWidgetManager;
 import android.appwidget.AppWidgetProviderInfo;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.LauncherApps;
 import android.content.pm.ShortcutInfo;
 import android.graphics.Bitmap;
+import android.graphics.PixelFormat;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -36,6 +39,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.ProgressBar;
@@ -65,13 +69,26 @@ import java.util.zip.ZipOutputStream;
  * nothing here touches the network. Backup export/import only ever
  * runs through the system document picker, user-initiated.
  *
- * <p>Widgets are Android Views, so they live in an overlay
- * {@link FrameLayout} above the GPUI surface (added in
- * {@link #attach(Activity)} from MainActivity.onCreate). The layer
- * itself is not clickable/focusable, so touches outside widget bounds
- * fall through to GPUI. Rust owns layout: it calls
- * {@link #syncWidgets(Activity, String)} with dp rects and this class
- * mirrors them into host views.
+ * <p>Widgets are Android Views, and each one lives in its OWN
+ * {@code TYPE_APPLICATION_PANEL} sub-window attached to the activity
+ * window (see {@link #ensurePanelGeometry}). This is load-bearing,
+ * not a style choice: MainActivity is a NativeActivity, and
+ * NativeActivity calls {@code Window.takeSurface()}, whose contract
+ * is that "the window's view hierarchy will no longer draw into the
+ * surface" — GPUI/wgpu owns the activity window's surface outright.
+ * There is no SurfaceView in the hierarchy to z-order against
+ * (NativeActivity's content view is a plain View), so a widget layer
+ * added with addContentView/bringToFront/elevation is measured,
+ * laid out and touch-dispatched but NEVER DRAWN. That was the
+ * 0.2.0-0.9.0 "widgets not showing" bug: every probe said
+ * verified-visible while the pixels never existed. A panel
+ * sub-window gets its own SurfaceFlinger layer above the activity
+ * window, so the widget composites over GPUI; being exactly the
+ * widget rect, touches inside go to the widget and touches outside
+ * fall through to the activity window (GPUI's native input queue).
+ * No permission is needed for an attached panel window. Rust owns
+ * layout: it calls {@link #syncWidgets(Activity, String)} with dp
+ * rects and this class mirrors them into host views + panel windows.
  *
  * <p>Wire formats (tab-separated, labels sanitized of tab/newline):
  * <ul>
@@ -101,7 +118,7 @@ import java.util.zip.ZipOutputStream;
  *       an error placeholder, and create_failed does NOT remove the
  *       placement: creation is retried),
  *       "widget_views &lt;id&gt; ..." (ONLY when the native view is
- *       verified visible with content: in the overlay layer,
+ *       verified visible with content: in its panel window,
  *       attached, VISIBLE, alpha &gt; 0, measured &gt; 0, childCount
  *       &gt; 0 and at least one visible content descendant),
  *       "widget_unloaded &lt;id&gt; &lt;stage&gt;" (the reverse: views
@@ -175,8 +192,28 @@ public final class WidgetBridge {
     private static final int MAX_ZIP_FILE_BYTES = 8 * 1024 * 1024;
 
     private static AppWidgetHost host;
-    private static FrameLayout layer;
-    private static WeakReference<Activity> layerActivity;
+
+    // ---- per-widget panel windows (see class doc) ----------------------
+    // UI thread only. PANELS holds one container FrameLayout per
+    // placed id; the container is the root view of a
+    // TYPE_APPLICATION_PANEL window while the widget is desired
+    // visible (PANEL_ADDED), and is detached from the WindowManager
+    // while hidden by the shell. The editor chrome gets the same
+    // treatment one sub-window type higher
+    // (TYPE_APPLICATION_ATTACHED_DIALOG) so it is always above the
+    // widget panel it edits.
+    private static final Map<Integer, FrameLayout> PANELS = new HashMap<>();
+    private static final Map<Integer, WindowManager.LayoutParams> PANEL_PARAMS =
+            new HashMap<>();
+    private static final Set<Integer> PANEL_ADDED = new HashSet<>();
+    private static WindowManager.LayoutParams editorPanelParams;
+    private static boolean editorPanelAdded;
+    /** WindowManager the panels were added through (for removal). */
+    private static WindowManager panelWindowManager;
+    /** Activity the panels are attached to; a change forces re-add. */
+    private static WeakReference<Activity> panelActivity;
+    /** Re-entrancy guard: ensurePanel -> detach/attach callbacks. */
+    private static boolean ensuringPanel;
 
     /** Host views by appWidgetId. UI thread only. */
     private static final Map<Integer, AppWidgetHostView> VIEWS = new HashMap<>();
@@ -187,13 +224,13 @@ public final class WidgetBridge {
     /** Last synced rect per id: {x, y, w, h, visible} in dp. UI thread only. */
     private static final Map<Integer, float[]> RECTS = new HashMap<>();
 
-    /** Tag on the overlay layer so MainActivity traversals skip it. */
+    /** Tag on panel containers so MainActivity traversals skip them. */
     public static final String LAYER_TAG = "rustyhome_widget_layer";
 
     // ---- diagnostics + blank-widget recovery state ----------------------
     // STATES and the diag scalars are guarded by WidgetBridge.class so
     // diagnostics() (called from the Rust/JNI thread) reads a coherent
-    // snapshot; view-derived fields (childCount/visibility/rect/layer)
+    // snapshot; view-derived fields (childCount/visibility/rect/panel)
     // are snapshotted into them on the UI thread at sync / update /
     // attach / resume time rather than read off-thread.
     private static final long RECOVERY_GRACE_MS = 3000;
@@ -233,6 +270,10 @@ public final class WidgetBridge {
         boolean verifiedVisible;
         boolean desiredVisible;
         int visibleContentCount;
+        // Panel-window + provider-info snapshot (diagnostics v2).
+        boolean panelAdded;
+        String panelRectPx = "";
+        String providerInfo = "";
         /** Last stage reported to the shell; transitions only. */
         String lastReportedStage = "";
         boolean exhaustedReported;
@@ -244,11 +285,11 @@ public final class WidgetBridge {
     private static long listeningSinceMs;
     private static String lastListenError = "";
     private static String pendingStage = "none";
-    private static boolean layerAttachedSnapshot;
-    private static int layerChildrenSnapshot;
-    private static int layerVisibilitySnapshot = View.GONE;
-    private static float layerAlphaSnapshot = 1f;
-    private static float layerElevationSnapshot;
+    private static int panelsSnapshot;
+    private static int panelsAddedSnapshot;
+    private static boolean panelTokenSnapshot;
+    private static String decorOffsetSnapshot = "";
+    private static String panelErrorSnapshot = "";
     private static boolean replayScheduled;
     private static WeakReference<Activity> lastActivity;
     private static long syncCount;
@@ -256,8 +297,7 @@ public final class WidgetBridge {
     private static String lastSpecIds = "";
     private static String lastSpec;
     private static String hostBoundIdsSnapshot = "";
-    private static int layerIndexInParentSnapshot = -1;
-    private static String layerParentSnapshot = "";
+    private static boolean editorPanelAddedSnapshot;
 
     private static long nowMs() {
         return SystemClock.elapsedRealtime();
@@ -294,21 +334,25 @@ public final class WidgetBridge {
         }
     }
 
-    private static void snapshotLayer() {
-        FrameLayout l = layer;
+    /** Snapshot panel-window state for diagnostics(). UI thread. */
+    private static void snapshotPanels() {
+        Activity a = panelActivity != null ? panelActivity.get() : null;
+        boolean token = false;
+        String offset = "";
+        if (a != null && a.getWindow() != null
+                && a.getWindow().getDecorView() != null) {
+            View decor = a.getWindow().getDecorView();
+            token = decor.getWindowToken() != null;
+            int[] loc = new int[2];
+            decor.getLocationOnScreen(loc);
+            offset = loc[0] + "," + loc[1];
+        }
         synchronized (WidgetBridge.class) {
-            layerAttachedSnapshot = l != null && l.getParent() != null;
-            layerParentSnapshot = l != null && l.getParent() != null
-                    ? l.getParent().getClass().getSimpleName() : "";
-            layerIndexInParentSnapshot = -1;
-            if (l != null && l.getParent() instanceof android.view.ViewGroup) {
-                layerIndexInParentSnapshot =
-                        ((android.view.ViewGroup) l.getParent()).indexOfChild(l);
-            }
-            layerChildrenSnapshot = l != null ? l.getChildCount() : 0;
-            layerVisibilitySnapshot = l != null ? l.getVisibility() : View.GONE;
-            layerAlphaSnapshot = l != null ? l.getAlpha() : 0f;
-            layerElevationSnapshot = l != null ? l.getElevation() : 0f;
+            panelsSnapshot = PANELS.size();
+            panelsAddedSnapshot = PANEL_ADDED.size();
+            panelTokenSnapshot = token;
+            decorOffsetSnapshot = offset;
+            editorPanelAddedSnapshot = editorPanelAdded;
         }
     }
 
@@ -316,17 +360,16 @@ public final class WidgetBridge {
     private static void snapshotView(int id, AppWidgetHostView view) {
         if (view == null) return;
         WidgetState st = stateFor(id);
-        android.view.ViewGroup.LayoutParams lp = view.getLayoutParams();
-        String px = "";
-        if (lp instanceof FrameLayout.LayoutParams) {
-            FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) lp;
-            px = flp.leftMargin + "," + flp.topMargin + ","
-                    + flp.width + "," + flp.height;
-        }
+        WindowManager.LayoutParams lp = PANEL_PARAMS.get(id);
+        String px = lp != null
+                ? lp.x + "," + lp.y + "," + lp.width + "," + lp.height : "";
         synchronized (WidgetBridge.class) {
             st.attached = view.isAttachedToWindow();
-            st.parentIsLayer = view.getParent() == layer;
-            st.layerIndex = layer != null ? layer.indexOfChild(view) : -1;
+            st.parentIsLayer = view.getParent() == PANELS.get(id);
+            st.panelAdded = PANEL_ADDED.contains(id);
+            st.panelRectPx = px;
+            st.layerIndex = PANELS.get(id) != null
+                    ? PANELS.get(id).indexOfChild(view) : -1;
             st.childCount = view.getChildCount();
             st.visibility = view.getVisibility();
             st.measured = view.getMeasuredWidth() + "x" + view.getMeasuredHeight();
@@ -724,13 +767,18 @@ public final class WidgetBridge {
                 st.measured = view.getMeasuredWidth() + "x"
                         + view.getMeasuredHeight();
                 st.attached = view.isAttachedToWindow();
-                st.parentIsLayer = view.getParent() == layer;
+                st.parentIsLayer = view.getParent() == PANELS.get(id);
+                st.panelAdded = PANEL_ADDED.contains(id);
                 st.windowVisibility = view.getWindowVisibility();
             }
         }
         if (!desiredVisible) return "hidden_by_shell";
         if (view == null || view.getChildCount() <= 0) return "views_empty";
-        if (view.getParent() != layer) return "view_not_in_layer";
+        if (view.getParent() != PANELS.get(id)) return "view_not_in_layer";
+        // The panel window IS the drawing surface now: without it
+        // the view hierarchy exists but no pixels can appear (the
+        // takeSurface bug). Never verify without it.
+        if (!PANEL_ADDED.contains(id)) return "panel_not_added";
         if (!view.isAttachedToWindow()) return "view_detached";
         if (view.getVisibility() != View.VISIBLE
                 || view.getWindowVisibility() != View.VISIBLE) {
@@ -770,8 +818,8 @@ public final class WidgetBridge {
      * Probe and report transitions. Verified reports immediately.
      * Failure reports immediately when {@code confirmFailure} (the
      * caller already waited a layout pass / recovery grace) or the
-     * stage is definitive (empty, detached, not in layer,
-     * invisible, transparent); a possibly-transient failure
+     * stage is definitive (empty, detached, not in its panel,
+     * panel window missing, invisible, transparent); a transient
      * (no-content/unmeasured right after an update, before the new
      * children measure) is re-probed shortly and only then
      * reported, so a healthy update does not flicker the
@@ -781,6 +829,15 @@ public final class WidgetBridge {
                                        boolean confirmFailure) {
         AppWidgetHostView view = VIEWS.get(id);
         boolean desired = desiredVisibleFor(id);
+        if (desired && view != null && !PANEL_ADDED.contains(id)
+                && !ensuringPanel) {
+            // Self-heal: a desired-visible widget whose panel window
+            // is missing (token was not ready, WM refused, activity
+            // recreated) gets its window (re)added before probing,
+            // instead of waiting for the next sync that may not come.
+            Activity a = lastActivity != null ? lastActivity.get() : null;
+            if (a != null) ensurePanel(a, id);
+        }
         String stage = probeStage(id, view, desired);
         WidgetState st = stateFor(id);
         if ("views_verified_visible".equals(stage)) {
@@ -825,6 +882,7 @@ public final class WidgetBridge {
         }
         boolean definitive = "views_empty".equals(stage)
                 || "view_not_in_layer".equals(stage)
+                || "panel_not_added".equals(stage)
                 || "view_detached".equals(stage)
                 || "view_invisible".equals(stage)
                 || "view_transparent".equals(stage);
@@ -960,110 +1018,322 @@ public final class WidgetBridge {
         }
     }
 
-    /** Layer above the GPUI surface, visible and opaque. UI thread. */
-    private static void bringLayerToFront() {
-        FrameLayout l = layer;
-        if (l == null) return;
-        l.setVisibility(View.VISIBLE);
-        l.setAlpha(1f);
-        if (l.getParent() != null) l.bringToFront();
-        if (editor != null) editor.bringToFront();
-        snapshotLayer();
+    // ---- panel windows ---------------------------------------------------
+    // Each widget (and the editor) is the root of an attached
+    // sub-window above the activity window. See the class doc for
+    // why nothing inside the activity window can ever draw.
+
+    /** Container for one widget's panel window, created on demand. UI thread. */
+    private static FrameLayout containerFor(Activity activity, int id) {
+        FrameLayout container = PANELS.get(id);
+        if (container == null) {
+            container = new FrameLayout(activity);
+            container.setTag(LAYER_TAG);
+            container.setClickable(false);
+            container.setFocusable(false);
+            container.setFocusableInTouchMode(false);
+            container.setClipChildren(false);
+            container.setClipToPadding(false);
+            PANELS.put(id, container);
+        }
+        return container;
     }
 
     /**
-     * Create the host and the overlay layer above the GPUI surface.
-     * Call from MainActivity.onCreate after super.onCreate. Safe to
-     * call again after activity recreation: existing host views are
-     * re-parented into the new layer. Listening starts here (not on
+     * Sub-window params for a panel at a dp rect. Coordinates are
+     * relative to the attached (activity) window for sub-windows;
+     * FLAG_LAYOUT_IN_SCREEN + NO_LIMITS plus the decor's on-screen
+     * offset make the dp rect land exactly where GPUI drew the
+     * placeholder, including under the status bar / cutout.
+     * NOT_FOCUSABLE keeps IME/back with the activity;
+     * NOT_TOUCH_MODAL lets touches outside the rect reach GPUI.
+     */
+    private static WindowManager.LayoutParams panelParams(
+            Activity activity, int type, float xDp, float yDp,
+            float wDp, float hDp) {
+        float density = activity.getResources().getDisplayMetrics().density;
+        int[] loc = new int[2];
+        View decor = activity.getWindow() != null
+                ? activity.getWindow().getDecorView() : null;
+        if (decor != null) decor.getLocationOnScreen(loc);
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                Math.max(1, Math.round(wDp * density)),
+                Math.max(1, Math.round(hDp * density)),
+                type,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                PixelFormat.TRANSLUCENT);
+        params.gravity = Gravity.TOP | Gravity.START;
+        params.x = loc[0] + Math.round(xDp * density);
+        params.y = loc[1] + Math.round(yDp * density);
+        params.token = decor != null ? decor.getWindowToken() : null;
+        params.setTitle("rustyhome widget panel");
+        if (Build.VERSION.SDK_INT >= 28) {
+            params.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams
+                            .LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        }
+        return params;
+    }
+
+    private static void recordPanelError(String what, Exception e) {
+        synchronized (WidgetBridge.class) {
+            panelErrorSnapshot = what + ": " + errorString(e);
+        }
+        recordError("panel", e);
+    }
+
+    /**
+     * Add or move one widget's panel window to a dp rect. Returns
+     * false (and records why) when the activity window token is not
+     * ready yet or the WindowManager refuses; the caller/probe then
+     * reports stage panel_not_added and a later sync/resume/verify
+     * retries. UI thread.
+     */
+    private static boolean ensurePanelGeometry(Activity activity, int id,
+                                               float xDp, float yDp,
+                                               float wDp, float hDp) {
+        AppWidgetHostView view = VIEWS.get(id);
+        if (view == null || ensuringPanel) return PANEL_ADDED.contains(id);
+        ensuringPanel = true;
+        try {
+            FrameLayout container = containerFor(activity, id);
+            if (view.getParent() != container) {
+                reparenting = true;
+                try {
+                    if (view.getParent() instanceof ViewGroup) {
+                        ((ViewGroup) view.getParent()).removeView(view);
+                    }
+                    view.setLayoutParams(new FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT));
+                    container.addView(view);
+                } finally {
+                    reparenting = false;
+                }
+            }
+            container.setVisibility(View.VISIBLE);
+            container.setAlpha(1f);
+            WindowManager.LayoutParams params = panelParams(activity,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                    xDp, yDp, wDp, hDp);
+            if (params.token == null) {
+                // Decor not attached yet (onCreate): retry once the
+                // activity window exists. Until then the placeholder
+                // (GPUI-drawn) stays up with stage panel_not_added.
+                recordDiag("panel", "panel deferred id=" + id
+                        + ": no window token yet");
+                final Activity a = activity;
+                View decor = activity.getWindow().getDecorView();
+                if (decor != null) {
+                    decor.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            ensurePanel(a, id);
+                            if (VIEWS.containsKey(id)) {
+                                verifyWidget(id, "panel token ready", false);
+                            }
+                        }
+                    });
+                }
+                snapshotPanels();
+                return false;
+            }
+            WindowManager wm = activity.getWindowManager();
+            panelWindowManager = wm;
+            try {
+                if (PANEL_ADDED.contains(id)) {
+                    wm.updateViewLayout(container, params);
+                } else {
+                    wm.addView(container, params);
+                    PANEL_ADDED.add(id);
+                    recordDiag("panel", "panel added id=" + id + " rect_px="
+                            + params.x + "," + params.y + ","
+                            + params.width + "," + params.height);
+                }
+            } catch (Exception e) {
+                // BadToken (activity finishing/recreating) or a stale
+                // added-state: drop the added mark so the next
+                // sync/resume/verify re-adds cleanly.
+                PANEL_ADDED.remove(id);
+                recordPanelError("panel add/update id=" + id, e);
+                snapshotPanels();
+                return false;
+            }
+            PANEL_PARAMS.put(id, params);
+            snapshotPanels();
+            return true;
+        } finally {
+            ensuringPanel = false;
+        }
+    }
+
+    /** Ensure one widget's panel matches its last synced rect. UI thread. */
+    private static boolean ensurePanel(Activity activity, int id) {
+        float[] rect = RECTS.get(id);
+        if (rect == null || rect[4] == 0f || !VIEWS.containsKey(id)) {
+            removePanel(id);
+            return false;
+        }
+        return ensurePanelGeometry(activity, id,
+                rect[0], rect[1], rect[2], rect[3]);
+    }
+
+    /** Remove one widget's panel window (view/container are kept). UI thread. */
+    private static void removePanel(int id) {
+        if (!PANEL_ADDED.remove(id)) return;
+        FrameLayout container = PANELS.get(id);
+        if (container != null && panelWindowManager != null) {
+            try {
+                panelWindowManager.removeViewImmediate(container);
+            } catch (Exception e) {
+                recordPanelError("panel remove id=" + id, e);
+            }
+        }
+        snapshotPanels();
+    }
+
+    /** Remove every panel window (activity change / destroy). UI thread. */
+    private static void removeAllPanels() {
+        for (Integer id : new ArrayList<>(PANEL_ADDED)) {
+            removePanel(id);
+        }
+        removeEditorPanel();
+        snapshotPanels();
+    }
+
+    /** Add/move every desired-visible widget panel + the editor. UI thread. */
+    private static void ensureAllPanels(Activity activity) {
+        for (Integer id : new ArrayList<>(VIEWS.keySet())) {
+            ensurePanel(activity, id);
+        }
+        if (editor != null) layoutEditor(activity);
+        snapshotPanels();
+    }
+
+    /** Editor chrome panel (one sub-window type above widget panels). */
+    private static boolean ensureEditorPanel(Activity activity,
+                                             float xDp, float yDp,
+                                             float wDp, float hDp) {
+        if (editor == null) return false;
+        WindowManager.LayoutParams params = panelParams(activity,
+                WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG,
+                xDp, yDp, wDp, hDp);
+        if (params.token == null) {
+            recordDiag("panel", "editor panel deferred: no window token");
+            return false;
+        }
+        WindowManager wm = activity.getWindowManager();
+        panelWindowManager = wm;
+        try {
+            if (editorPanelAdded) {
+                wm.updateViewLayout(editor, params);
+            } else {
+                wm.addView(editor, params);
+                editorPanelAdded = true;
+                recordDiag("panel", "editor panel added");
+            }
+        } catch (Exception e) {
+            editorPanelAdded = false;
+            recordPanelError("editor panel add/update", e);
+            snapshotPanels();
+            return false;
+        }
+        editorPanelParams = params;
+        snapshotPanels();
+        return true;
+    }
+
+    private static void removeEditorPanel() {
+        if (!editorPanelAdded) return;
+        editorPanelAdded = false;
+        if (editor != null && panelWindowManager != null) {
+            try {
+                panelWindowManager.removeViewImmediate(editor);
+            } catch (Exception e) {
+                recordPanelError("editor panel remove", e);
+            }
+        }
+        snapshotPanels();
+    }
+
+    /**
+     * MainActivity.onDestroy hook: panel windows must not outlive
+     * the activity window they are attached to (leaked-window
+     * crash). Host views/containers survive for a recreated
+     * activity, which re-adds the panels in attach().
+     */
+    public static void detach(Activity activity) {
+        removeAllPanels();
+        if (panelActivity != null && panelActivity.get() == activity) {
+            panelActivity = null;
+        }
+        recordDiag("panel", "detach: all panels removed");
+    }
+
+    /**
+     * Create the host and (re)attach widget panel windows to this
+     * activity. Call from MainActivity.onCreate/onResume. Safe after
+     * activity recreation: panels added through the old activity are
+     * removed first, host views are re-parented into their
+     * containers, and desired-visible widgets get fresh panel
+     * windows on the new token. Listening starts here (not on
      * resume) so the provider's first update is never missed.
      */
     public static void attach(Activity activity) {
         ensureHost(activity);
         ensureListening(activity);
         lastActivity = new WeakReference<>(activity);
-        if (layer != null && layerActivity != null
-                && layerActivity.get() == activity && layer.getParent() != null) {
-            // The layer survived, but a host view may have been
-            // removed from it (overlay removal): re-add any view
-            // whose parent is not the layer and re-verify, rather
-            // than trusting that sync will ever run again.
-            reparenting = true;
-            try {
-                for (AppWidgetHostView view : VIEWS.values()) {
-                    if (view.getParent() != layer) {
-                        if (view.getParent() instanceof ViewGroup) {
-                            ((ViewGroup) view.getParent()).removeView(view);
-                        }
-                        layer.addView(view);
-                        recordDiag("sync", "attach re-added view id="
-                                + view.getAppWidgetId());
-                    }
-                }
-            } finally {
-                reparenting = false;
+        Activity previous = panelActivity != null ? panelActivity.get() : null;
+        if (previous != activity) {
+            if (!PANEL_ADDED.isEmpty() || editorPanelAdded) {
+                recordDiag("panel", "attach: activity changed, removing "
+                        + PANEL_ADDED.size() + " panel(s)");
+                removeAllPanels();
             }
-            bringLayerToFront();
-            for (Integer id : new ArrayList<>(VIEWS.keySet())) {
-                verifyWidget(id, "attach", false);
-            }
-            return;
+            // Containers (and editor chrome) capture the old
+            // Activity as their Context; drop them so they are
+            // recreated against the new activity. Host views are
+            // re-parented below.
+            PANELS.clear();
+            PANEL_PARAMS.clear();
+            if (editor != null) hideEditorOnUi();
+            panelActivity = new WeakReference<>(activity);
         }
-        FrameLayout newLayer = new FrameLayout(activity);
-        newLayer.setTag(LAYER_TAG);
-        newLayer.setClickable(false);
-        newLayer.setFocusable(false);
-        newLayer.setFocusableInTouchMode(false);
-        // Editor handles may extend past the widget (and screen) edge.
-        newLayer.setClipChildren(false);
-        newLayer.setClipToPadding(false);
-        float density = activity.getResources().getDisplayMetrics().density;
-        // Above sibling content (the GPUI surface) in z-order; the
-        // layer has no background, so this casts no shadow itself.
-        newLayer.setElevation(4f * density);
-        // Re-parent surviving host views (activity recreation).
-        // Remove from ANY ViewGroup parent: addView on a view that
-        // still has a non-FrameLayout parent throws, which would
-        // abort attach before layer assignment and lose every
-        // widget. Alpha is restored; visibility follows the last
-        // sync rect (desiredVisible), not whatever a previous
-        // incarnation left behind.
+        // Re-parent surviving host views into their panel containers.
+        // Alpha is restored; visibility follows the last sync rect
+        // (desiredVisible), not whatever a previous incarnation left.
         reparenting = true;
         try {
             for (Map.Entry<Integer, AppWidgetHostView> e : VIEWS.entrySet()) {
                 AppWidgetHostView view = e.getValue();
-                if (view.getParent() instanceof ViewGroup) {
-                    ((ViewGroup) view.getParent()).removeView(view);
+                FrameLayout container = containerFor(activity, e.getKey());
+                if (view.getParent() != container) {
+                    if (view.getParent() instanceof ViewGroup) {
+                        ((ViewGroup) view.getParent()).removeView(view);
+                    }
+                    view.setLayoutParams(new FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT));
+                    container.addView(view);
                 }
                 view.setVisibility(desiredVisibleFor(e.getKey())
                         ? View.VISIBLE : View.GONE);
                 view.setAlpha(1f);
-                newLayer.addView(view);
-            }
-            // Editor frame stays above every host view.
-            if (editor != null) {
-                if (editor.getParent() instanceof ViewGroup) {
-                    ((ViewGroup) editor.getParent()).removeView(editor);
-                }
-                newLayer.addView(editor);
             }
         } finally {
             reparenting = false;
         }
-        layer = newLayer;
-        layerActivity = new WeakReference<>(activity);
-        activity.addContentView(newLayer, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
-        bringLayerToFront();
-        // Re-parented views are unverified until probed in the new
-        // layer: replay stored views and re-check any that are
-        // wanted on screen but not verified visible with content
-        // (not merely "never received" — a blank received view is
-        // exactly the disappearance this guards against).
+        ensureAllPanels(activity);
+        // Re-parented views are unverified until probed with their
+        // panel window in place: replay stored views and re-check
+        // any wanted on screen but not verified visible with content.
         boolean anyAwaiting = false;
         for (Integer id : new ArrayList<>(VIEWS.keySet())) {
-            String stage = verifyWidget(id, "attach new layer", false);
+            String stage = verifyWidget(id, "attach", false);
             if (!"views_verified_visible".equals(stage)
                     && !"hidden_by_shell".equals(stage)) {
                 anyAwaiting = true;
@@ -1075,12 +1345,15 @@ public final class WidgetBridge {
                 scheduleRecoveryCheck(id, RECOVERY_GRACE_MS);
             }
         }
-        recordDiag("sync", "attach layer_children=" + newLayer.getChildCount());
+        snapshotPanels();
+        recordDiag("panel", "attach panels=" + PANELS.size()
+                + " added=" + PANEL_ADDED.size()
+                + " awaiting=" + anyAwaiting);
     }
 
     /**
-     * MainActivity.onResume hook. Re-asserts the layer (surface
-     * recreation can restack siblings) and, for widgets still
+     * MainActivity.onResume hook. Re-asserts the panel windows
+     * (token/activity may have changed) and, for widgets still
      * awaiting RemoteViews, replays stored views + re-checks.
      * Listening is already running; it is never stopped on pause.
      */
@@ -1088,7 +1361,7 @@ public final class WidgetBridge {
         lastActivity = new WeakReference<>(activity);
         attach(activity);
         ensureListening(activity);
-        bringLayerToFront();
+        ensureAllPanels(activity);
         boolean anyAwaiting = false;
         for (Integer id : new ArrayList<>(VIEWS.keySet())) {
             String stage = verifyWidget(id, "resume", false);
@@ -1115,7 +1388,52 @@ public final class WidgetBridge {
      * for the process lifetime for the same reason).
      */
     public static void onPause(Activity activity) {
-        recordDiag("sync", "pause (listening kept)");
+        // Panels are attached sub-windows: WindowManager hides them
+        // with the activity window when another app comes forward,
+        // and they stay below bind-consent/configure activities.
+        // Removing them here would only add flicker + re-add races
+        // on resume. Listening likewise stays on (see above).
+        recordDiag("sync", "pause (listening + panels kept)");
+    }
+
+    // ---- diagnostics copy/share (user-initiated, local only) -------------
+
+    /**
+     * Copy diagnostics text to the clipboard. Only ever called from
+     * the Settings "Copy diagnostics" button; nothing is sent
+     * anywhere. Returns "ok" / "error:...".
+     */
+    public static String copyDiagnostics(Activity activity, String text) {
+        try {
+            ClipboardManager clipboard = (ClipboardManager)
+                    activity.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null) return "error: no clipboard service";
+            clipboard.setPrimaryClip(
+                    ClipData.newPlainText("rustyhome diagnostics", text));
+            return "ok";
+        } catch (Exception e) {
+            return errorString(e);
+        }
+    }
+
+    /**
+     * Share diagnostics text via the system chooser (ACTION_SEND).
+     * Only ever called from the Settings "Share diagnostics" button;
+     * the user picks the destination, rustyhome itself has no
+     * network. Returns "ok" / "error:...".
+     */
+    public static String shareDiagnostics(Activity activity, String text) {
+        try {
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("text/plain");
+            send.putExtra(Intent.EXTRA_SUBJECT, "rustyhome diagnostics");
+            send.putExtra(Intent.EXTRA_TEXT, text);
+            activity.startActivity(
+                    Intent.createChooser(send, "Share rustyhome diagnostics"));
+            return "ok";
+        } catch (Exception e) {
+            return errorString(e);
+        }
     }
 
     // ---- blank-widget recovery + diagnostics ------------------------------
@@ -1231,7 +1549,7 @@ public final class WidgetBridge {
     private static void recreateView(Activity activity, int id) {
         float[] rect = RECTS.get(id);
         AppWidgetHostView old = VIEWS.get(id);
-        if (rect == null || old == null || layer == null) return;
+        if (rect == null || old == null) return;
         AppWidgetManager manager = AppWidgetManager.getInstance(activity);
         AppWidgetProviderInfo info = null;
         try {
@@ -1272,10 +1590,6 @@ public final class WidgetBridge {
                 return true;
             }
         });
-        float density = activity.getResources().getDisplayMetrics().density;
-        // Position/visibility before addView so the first layout is
-        // already at the final rect.
-        positionView(view, rect[0], rect[1], rect[2], rect[3], density);
         view.setVisibility(rect[4] == 0f ? View.GONE : View.VISIBLE);
         view.setAlpha(1f);
         // The replacement is unverified until probed: unload first
@@ -1285,9 +1599,10 @@ public final class WidgetBridge {
             st.lastReportedStage = "";
         }
         reportUnloaded(id, "awaiting_views", "view recreated");
+        // Swap inside the same panel container/window: the panel
+        // stays added, only the host view changes.
         reparenting = true;
         try {
-            layer.addView(view);
             VIEWS.put(id, view);
             if (old.getParent() instanceof ViewGroup) {
                 ((ViewGroup) old.getParent()).removeView(old);
@@ -1295,6 +1610,8 @@ public final class WidgetBridge {
         } finally {
             reparenting = false;
         }
+        positionView(activity, id, view, rect[0], rect[1], rect[2],
+                rect[3], rect[4] != 0f);
         LAST_SIZES.remove(id);
         synchronized (WidgetBridge.class) {
             st.recreated++;
@@ -1311,7 +1628,7 @@ public final class WidgetBridge {
         }
         recordDiag("create", "recreated id=" + id + " attempt=" + st.recreated);
         snapshotView(id, view);
-        bringLayerToFront();
+        ensurePanel(activity, id);
         reportSize(id, view, Math.round(rect[2]), Math.round(rect[3]));
         rewriteOptions(activity, id);
         scheduleReplay(activity, "recreate id=" + id);
@@ -1391,17 +1708,18 @@ public final class WidgetBridge {
      * surface. Snapshot-based (see STATES note), safe from any
      * thread. Format:
      * <pre>
-     * widget_diagnostics v1
+     * widget_diagnostics v2
+     * device=.. sdk=.. release=..
      * listening=1 listening_age_ms=.. last_listen_error=..
-     * host_id=1024 layer_attached=1 layer_children=.. layer_visibility=..
-     *   layer_alpha=.. layer_elevation=.. layer_parent=..
-     *   layer_index_in_parent=..
+     * host_id=1024 panels=.. panels_added=.. panel_token=0/1
+     *   decor_offset=x,y editor_panel_added=0/1 panel_error=..
      * sync_count=.. last_sync_age_ms=.. last_spec_ids=1,2,3
      * pending_bind_id=.. pending_stage=.. pending_provider=..
      * widgets=N
      * widget id=.. stage=.. provider=.. spec_received=0/1
      *   last_spec_age_ms=.. received=0/1 child_count=..
-     *   visibility=.. attached=0/1 parent_is_layer=0/1 layer_index=..
+     *   visibility=.. attached=0/1 parent_is_panel=0/1 panel_added=0/1
+     *   panel_rect_px=x,y,w,h provider_info=min=.. max=.. ..
      *   rect=x,y,w,h,visible rect_px=x,y,w,h recreated=.. age_ms=..
      *   views_age_ms=.. last_error=..
      * errors:
@@ -1409,7 +1727,8 @@ public final class WidgetBridge {
      * </pre>
      * Stages: info_missing / awaiting_views /
      * views_verified_visible / views_empty / views_no_content /
-     * view_not_in_layer / view_detached / view_invisible /
+     * view_not_in_layer / panel_not_added / view_detached /
+     * view_invisible /
      * view_transparent / view_unmeasured / view_missing /
      * hidden_by_shell / awaiting_views_exhausted per widget;
      * picker/bind/consent/configure/ready/cancelled for the pending
@@ -1419,21 +1738,26 @@ public final class WidgetBridge {
         long now = nowMs();
         StringBuilder sb = new StringBuilder();
         synchronized (WidgetBridge.class) {
-            sb.append("widget_diagnostics v1\n");
+            sb.append("widget_diagnostics v2\n");
+            sb.append("device=").append(sanitize(Build.MANUFACTURER))
+                    .append(' ').append(sanitize(Build.MODEL))
+                    .append(" sdk=").append(Build.VERSION.SDK_INT)
+                    .append(" release=")
+                    .append(sanitize(Build.VERSION.RELEASE))
+                    .append('\n');
             sb.append("listening=").append(listening ? 1 : 0)
                     .append(" listening_age_ms=")
                     .append(listening ? now - listeningSinceMs : -1)
                     .append(" last_listen_error=").append(lastListenError)
                     .append('\n');
             sb.append("host_id=").append(HOST_ID)
-                    .append(" layer_attached=").append(layerAttachedSnapshot ? 1 : 0)
-                    .append(" layer_children=").append(layerChildrenSnapshot)
-                    .append(" layer_visibility=").append(layerVisibilitySnapshot)
-                    .append(" layer_alpha=").append(layerAlphaSnapshot)
-                    .append(" layer_elevation=").append(layerElevationSnapshot)
-                    .append(" layer_parent=").append(layerParentSnapshot)
-                    .append(" layer_index_in_parent=")
-                    .append(layerIndexInParentSnapshot)
+                    .append(" panels=").append(panelsSnapshot)
+                    .append(" panels_added=").append(panelsAddedSnapshot)
+                    .append(" panel_token=").append(panelTokenSnapshot ? 1 : 0)
+                    .append(" decor_offset=").append(decorOffsetSnapshot)
+                    .append(" editor_panel_added=")
+                    .append(editorPanelAddedSnapshot ? 1 : 0)
+                    .append(" panel_error=").append(panelErrorSnapshot)
                     .append('\n');
             sb.append("sync_count=").append(syncCount)
                     .append(" last_sync_age_ms=")
@@ -1467,9 +1791,11 @@ public final class WidgetBridge {
                         .append(" child_count=").append(st.childCount)
                         .append(" visibility=").append(st.visibility)
                         .append(" attached=").append(st.attached ? 1 : 0)
-                        .append(" parent_is_layer=")
+                        .append(" parent_is_panel=")
                         .append(st.parentIsLayer ? 1 : 0)
-                        .append(" layer_index=").append(st.layerIndex)
+                        .append(" panel_added=").append(st.panelAdded ? 1 : 0)
+                        .append(" panel_rect_px=").append(st.panelRectPx)
+                        .append(" provider_info=").append(st.providerInfo)
                         .append(" rect=").append(st.rect)
                         .append(" rect_px=").append(st.rectPx)
                         .append(" bound=").append(st.bound)
@@ -2094,6 +2420,15 @@ public final class WidgetBridge {
             st.bound = bound ? "1" : "0";
             st.expectedProvider = expected != null ? expected : "";
             st.provider = actual;
+            // Provider requirements for diagnostics: what size /
+            // configure / resize contract this provider declares.
+            st.providerInfo = "min=" + info.minWidth + "x" + info.minHeight
+                    + " max=" + maxWidthDp(info) + "x" + maxHeightDp(info)
+                    + " target_cells=" + targetCellWidth(info) + "x"
+                    + targetCellHeight(info)
+                    + " resize=" + info.resizeMode
+                    + " configure=" + configureString(info.configure)
+                    + " category=" + info.widgetCategory;
         }
         if (expected != null && !expected.isEmpty()
                 && !expected.equals(actual)) {
@@ -2109,7 +2444,6 @@ public final class WidgetBridge {
         ensureListening(activity);
         AppWidgetHost h = ensureHost(activity);
         AppWidgetManager manager = AppWidgetManager.getInstance(activity);
-        float density = activity.getResources().getDisplayMetrics().density;
         try {
             int[] hostIds = h.getAppWidgetIds();
             StringBuilder hb = new StringBuilder();
@@ -2164,11 +2498,14 @@ public final class WidgetBridge {
             // instead of the widget vanishing with its view.
             reportUnloaded(id, "view_removed_from_spec", "sync");
             AppWidgetHostView view = VIEWS.remove(id);
+            RECTS.remove(id);
+            removePanel(id);
+            PANELS.remove(id);
+            PANEL_PARAMS.remove(id);
             if (view != null && view.getParent() instanceof ViewGroup) {
                 ((ViewGroup) view.getParent()).removeView(view);
             }
             LAST_SIZES.remove(id);
-            RECTS.remove(id);
             synchronized (WidgetBridge.class) {
                 STATES.remove(id);
             }
@@ -2225,6 +2562,7 @@ public final class WidgetBridge {
                 if (invalid != null) {
                     if (view != null) {
                         VIEWS.remove(id);
+                        removePanel(id);
                         if (view.getParent() instanceof ViewGroup) {
                             ((ViewGroup) view.getParent()).removeView(view);
                         }
@@ -2282,15 +2620,15 @@ public final class WidgetBridge {
                         return true;
                     }
                 });
-                // Layout params + visibility + alpha BEFORE addView,
-                // so the first layout pass is already final (a view
-                // added at 0x0 can make providers render empty).
-                positionView(view, rect[0], rect[1], rect[2], rect[3], density);
                 view.setVisibility(rect[4] == 0f ? View.GONE : View.VISIBLE);
                 view.setAlpha(1f);
                 VIEWS.put(id, view);
-                if (layer != null) layer.addView(view);
-                if (editor != null) editor.bringToFront();
+                // Panel window at the final rect before the first
+                // layout pass (a view laid out at 0x0 can make
+                // providers render empty); hidden widgets get no
+                // panel window at all.
+                positionView(activity, id, view, rect[0], rect[1],
+                        rect[2], rect[3], rect[4] != 0f);
                 LAST_SIZES.remove(id); // force a size report below
                 WidgetState st = stateFor(id);
                 synchronized (WidgetBridge.class) {
@@ -2339,26 +2677,14 @@ public final class WidgetBridge {
                 verifyWidget(id, "sync during editor drag", false);
                 continue;
             }
-            // Overlay-removal repair: an existing view that is no
-            // longer in the layer (removed by activity/surface
-            // churn) is re-added here. Previously sync only
-            // repositioned it, so it stayed detached forever while
-            // the shell believed it loaded.
-            if (layer != null && view.getParent() != layer) {
-                reparenting = true;
-                try {
-                    if (view.getParent() instanceof ViewGroup) {
-                        ((ViewGroup) view.getParent()).removeView(view);
-                    }
-                    layer.addView(view);
-                } finally {
-                    reparenting = false;
-                }
-                recordDiag("sync", "sync re-added view id=" + id
-                        + " to overlay layer");
-                if (editor != null) editor.bringToFront();
-            }
-            positionView(view, rect[0], rect[1], rect[2], rect[3], density);
+            // Panel repair + positioning on every sync: positionView
+            // re-parents the view into its container if needed,
+            // adds/moves the panel window when desired visible, and
+            // removes the panel window when hidden by the shell
+            // (menus/drawer/Settings/other page) so GPUI surfaces are
+            // never covered by a widget panel.
+            positionView(activity, id, view, rect[0], rect[1],
+                    rect[2], rect[3], rect[4] != 0f);
             view.setVisibility(rect[4] == 0f ? View.GONE : View.VISIBLE);
             view.setAlpha(1f);
             snapshotView(id, view);
@@ -2379,7 +2705,7 @@ public final class WidgetBridge {
                 checkWidgetViews(id);
             }
         }
-        bringLayerToFront();
+        snapshotPanels();
     }
 
     private static String rectString(float[] rect) {
@@ -2388,16 +2714,38 @@ public final class WidgetBridge {
                 + (rect[4] == 0f ? 0 : 1);
     }
 
-    /** Place a host view at a dp rect in the overlay layer. UI thread. */
-    private static void positionView(View view, float xDp, float yDp,
-                                     float wDp, float hDp, float density) {
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
-                Math.max(1, Math.round(wDp * density)),
-                Math.max(1, Math.round(hDp * density)));
-        params.gravity = Gravity.TOP | Gravity.START;
-        params.leftMargin = Math.round(xDp * density);
-        params.topMargin = Math.round(yDp * density);
-        view.setLayoutParams(params);
+    /**
+     * Place a host view at a dp rect: the view fills its panel
+     * container, and the container's panel window is added/moved to
+     * the rect (visible) or removed (hidden by the shell). UI thread.
+     */
+    private static void positionView(Activity activity, int id,
+                                     AppWidgetHostView view,
+                                     float xDp, float yDp,
+                                     float wDp, float hDp,
+                                     boolean visible) {
+        if (!visible) {
+            removePanel(id);
+            // Still keep the view parented to its container so a
+            // later show is a pure panel-window add.
+            FrameLayout container = containerFor(activity, id);
+            if (view.getParent() != container) {
+                reparenting = true;
+                try {
+                    if (view.getParent() instanceof ViewGroup) {
+                        ((ViewGroup) view.getParent()).removeView(view);
+                    }
+                    view.setLayoutParams(new FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT));
+                    container.addView(view);
+                } finally {
+                    reparenting = false;
+                }
+            }
+            return;
+        }
+        ensurePanelGeometry(activity, id, xDp, yDp, wDp, hDp);
     }
 
     /**
@@ -2454,6 +2802,10 @@ public final class WidgetBridge {
             public void run() {
                 reportUnloaded(appWidgetId, "view_deleted", "deleteWidget");
                 AppWidgetHostView view = VIEWS.remove(appWidgetId);
+                RECTS.remove(appWidgetId);
+                removePanel(appWidgetId);
+                PANELS.remove(appWidgetId);
+                PANEL_PARAMS.remove(appWidgetId);
                 if (view != null && view.getParent() instanceof ViewGroup) {
                     ((ViewGroup) view.getParent()).removeView(view);
                 }
@@ -2537,8 +2889,7 @@ public final class WidgetBridge {
                                        int maxWidthDp, int maxHeightDp) {
         attach(activity);
         float[] rect = RECTS.get(appWidgetId);
-        if (rect == null || rect[4] == 0f || !VIEWS.containsKey(appWidgetId)
-                || layer == null) {
+        if (rect == null || rect[4] == 0f || !VIEWS.containsKey(appWidgetId)) {
             LauncherBridge.queueEvent("widget_editor_failed " + appWidgetId);
             return;
         }
@@ -2591,7 +2942,10 @@ public final class WidgetBridge {
             addHandle(activity, container, DIR_SE, "Resize widget, bottom right corner");
         }
         editor = container;
-        layer.addView(container);
+        container.setTag(LAYER_TAG);
+        // Editor chrome is its own attached-dialog sub-window above
+        // the widget panel (inside the activity window it would
+        // never draw — takeSurface, see class doc).
         layoutEditor(activity);
     }
 
@@ -2634,7 +2988,7 @@ public final class WidgetBridge {
     }
 
     private static void hideEditorOnUi() {
-        if (editor != null && layer != null) layer.removeView(editor);
+        removeEditorPanel();
         editor = null;
         editorFrame = null;
         editorHandles.clear();
@@ -2654,13 +3008,8 @@ public final class WidgetBridge {
         float w = editorRect[2];
         float h = editorRect[3];
 
-        FrameLayout.LayoutParams containerParams = new FrameLayout.LayoutParams(
-                Math.max(1, Math.round((w + 2f * EDITOR_PAD_DP) * density)),
-                Math.max(1, Math.round((h + 2f * EDITOR_PAD_DP) * density)));
-        containerParams.gravity = Gravity.TOP | Gravity.START;
-        containerParams.leftMargin = Math.round((x - EDITOR_PAD_DP) * density);
-        containerParams.topMargin = Math.round((y - EDITOR_PAD_DP) * density);
-        editor.setLayoutParams(containerParams);
+        ensureEditorPanel(activity, x - EDITOR_PAD_DP, y - EDITOR_PAD_DP,
+                w + 2f * EDITOR_PAD_DP, h + 2f * EDITOR_PAD_DP);
 
         if (editorFrame != null) {
             FrameLayout.LayoutParams frameParams = new FrameLayout.LayoutParams(
@@ -2697,7 +3046,7 @@ public final class WidgetBridge {
 
     /**
      * Rect for a drag delta (dp) from dragStartRect in direction dir,
-     * clamped to editor min/max and to the layer bounds when known.
+     * clamped to editor min/max and to the display bounds.
      */
     private static float[] draggedRect(Activity activity, int dir, float dxDp, float dyDp) {
         float x = dragStartRect[0];
@@ -2706,13 +3055,11 @@ public final class WidgetBridge {
         float h = dragStartRect[3];
         float right = x + w;
         float bottom = y + h;
-        float layerWDp = 0f;
-        float layerHDp = 0f;
-        if (layer != null && layer.getWidth() > 0) {
-            float density = activity.getResources().getDisplayMetrics().density;
-            layerWDp = layer.getWidth() / density;
-            layerHDp = layer.getHeight() / density;
-        }
+        float density = activity.getResources().getDisplayMetrics().density;
+        float layerWDp = activity.getResources().getDisplayMetrics()
+                .widthPixels / density;
+        float layerHDp = activity.getResources().getDisplayMetrics()
+                .heightPixels / density;
         if (dir == DIR_MOVE) {
             x = Math.max(0f, x + dxDp);
             y = Math.max(0f, y + dyDp);
@@ -2763,9 +3110,8 @@ public final class WidgetBridge {
         layoutEditor(activity);
         AppWidgetHostView view = VIEWS.get(editorId);
         if (view != null && editorRect != null) {
-            float density = activity.getResources().getDisplayMetrics().density;
-            positionView(view, editorRect[0], editorRect[1],
-                    editorRect[2], editorRect[3], density);
+            positionView(activity, editorId, view, editorRect[0],
+                    editorRect[1], editorRect[2], editorRect[3], true);
         }
     }
 

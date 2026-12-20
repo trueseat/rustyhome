@@ -9150,6 +9150,36 @@ impl Home {
                         .text_color(rgb(0xd8d8d8)),
                 );
             }
+            // One-tap copy/share of the full diagnostics text
+            // (device, panel windows, per-widget stage/provider).
+            // User-initiated only; local clipboard / system chooser,
+            // rustyhome itself sends nothing anywhere.
+            col = col.child(self.chip_aria(
+                "settings-diag-copy",
+                "Copy diagnostics".into(),
+                "Copy full diagnostics text to clipboard".into(),
+                cx,
+                |this, _cx| {
+                    let text = this.diagnostics_lines().join("\n");
+                    match platform::copy_diagnostics(&text) {
+                        Ok(()) => this.set_status("Diagnostics copied"),
+                        Err(e) => this.set_status(format!("Copy diagnostics failed: {e}")),
+                    }
+                },
+            ));
+            col = col.child(self.chip_aria(
+                "settings-diag-share",
+                "Share diagnostics…".into(),
+                "Share full diagnostics text via the system chooser".into(),
+                cx,
+                |this, _cx| {
+                    let text = this.diagnostics_lines().join("\n");
+                    match platform::share_diagnostics(&text) {
+                        Ok(()) => this.set_status("Choose where to send diagnostics"),
+                        Err(e) => this.set_status(format!("Share diagnostics failed: {e}")),
+                    }
+                },
+            ));
             col = col.child(self.chip_aria(
                 "settings-diag-clear",
                 "Clear diagnostics".into(),
@@ -11570,15 +11600,28 @@ impl Render for Home {
                         .justify_center()
                         .text_xs()
                         .text_color(rgb(0xd0d0d0))
-                        .child(match self.widget_errors.get(&widget_id) {
-                            Some(err) => format!(
-                                "Widget not visible ({err}) — tap or long-press, then Refresh / Repair\n{}",
+                        .child({
+                            // Unmissable exact stage: the tracker
+                            // stage (or the fuller error string),
+                            // never a bare "Loading…" with no state.
+                            // awaiting_first_report means the bridge
+                            // has not reported for this id yet.
+                            let stage = self
+                                .widget_errors
+                                .get(&widget_id)
+                                .cloned()
+                                .or_else(|| {
+                                    self.widget_visibility
+                                        .stage(widget_id)
+                                        .map(str::to_string)
+                                })
+                                .unwrap_or_else(|| {
+                                    "awaiting_first_report".to_string()
+                                });
+                            format!(
+                                "Widget not visible — stage={stage} id={widget_id}\n{}\nTap or long-press: Refresh / Repair / diagnostics",
                                 w.provider_package
-                            ),
-                            None => format!(
-                                "Loading widget… (tap or long-press for options if stuck)\n{}",
-                                w.provider_package
-                            ),
+                            )
                         })
                         // Menu target either way: when the native
                         // view is absent/hidden this click lands;
