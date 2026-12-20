@@ -886,12 +886,16 @@ const METHODS: &[MethodSpec] = &[
     MethodSpec {
         name: "gestures.set",
         capability: Some(Capability::Rearrange),
-        description: "Update a subset of gesture bindings. Values: none, drawer, notifications, settings, home-options, widgets, next-page, previous-page.",
+        description: "Update a subset of gesture bindings. Values: none, drawer, notifications, settings, home-options, widgets, next-page, previous-page, quick-access, search, torch, camera, calculator, sleep.",
         properties: &[
             ("swipe_up", "string", "Gesture action for swipe up."),
             ("swipe_down", "string", "Gesture action for swipe down."),
             ("double_tap_empty", "string", "Gesture action for double-tap on empty space."),
             ("long_press_empty", "string", "Gesture action for long-press on empty space."),
+            ("two_finger_swipe_up", "string", "Gesture action for two-finger swipe up."),
+            ("two_finger_swipe_down", "string", "Gesture action for two-finger swipe down."),
+            ("edge_swipe_left", "string", "Gesture action for swipe from the left edge."),
+            ("edge_swipe_right", "string", "Gesture action for swipe from the right edge."),
         ],
         required: &[],
     },
@@ -2508,6 +2512,19 @@ fn gestures_json(gestures: &GestureConfig) -> JsonValue {
             "long_press_empty",
             gestures.long_press_empty.as_str().into(),
         ),
+        (
+            "two_finger_swipe_up",
+            gestures.two_finger_swipe_up.as_str().into(),
+        ),
+        (
+            "two_finger_swipe_down",
+            gestures.two_finger_swipe_down.as_str().into(),
+        ),
+        ("edge_swipe_left", gestures.edge_swipe_left.as_str().into()),
+        (
+            "edge_swipe_right",
+            gestures.edge_swipe_right.as_str().into(),
+        ),
     ])
 }
 
@@ -3190,6 +3207,10 @@ fn apply_inner(
                     "swipe_down",
                     "double_tap_empty",
                     "long_press_empty",
+                    "two_finger_swipe_up",
+                    "two_finger_swipe_down",
+                    "edge_swipe_left",
+                    "edge_swipe_right",
                 ],
                 "params",
             )?;
@@ -3199,6 +3220,10 @@ fn apply_inner(
                 ("swipe_down", &mut gestures.swipe_down),
                 ("double_tap_empty", &mut gestures.double_tap_empty),
                 ("long_press_empty", &mut gestures.long_press_empty),
+                ("two_finger_swipe_up", &mut gestures.two_finger_swipe_up),
+                ("two_finger_swipe_down", &mut gestures.two_finger_swipe_down),
+                ("edge_swipe_left", &mut gestures.edge_swipe_left),
+                ("edge_swipe_right", &mut gestures.edge_swipe_right),
             ] {
                 if let Some(value) = params.get(key) {
                     let name = value
@@ -3206,7 +3231,7 @@ fn apply_inner(
                         .ok_or_else(|| invalid(&format!("{key} must be a string")))?;
                     *slot = GestureAction::parse(name).ok_or_else(|| {
                         invalid(&format!(
-                            "{key} must be one of none, drawer, notifications, settings, home-options, widgets, next-page, previous-page"
+                            "{key} must be one of none, drawer, notifications, settings, home-options, widgets, next-page, previous-page, quick-access, search, torch, camera, calculator, sleep"
                         ))
                     })?;
                     changed_any = true;
