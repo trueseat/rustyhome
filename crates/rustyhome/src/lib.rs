@@ -2022,8 +2022,9 @@ pub struct Home {
     pending_widget: Option<(i32, platform::WidgetProvider)>,
     pending_pin_widget: bool,
     widget_menu: Option<i32>,
-    /// Last native widget error per id (widget_error events):
-    /// shown on the placeholder instead of a bare package name.
+    /// Last native widget error per id (widget_error events).
+    /// Diagnostics only — never drawn over the widget (owner
+    /// 2026-12-20); Settings diagnostics carries the stage.
     widget_errors: HashMap<i32, String>,
     /// Verified-visible widget state (fix09 never-disappear
     /// rule): an id counts as loaded only between the bridge's
@@ -4863,11 +4864,10 @@ impl Home {
                         self.diag(format!(
                             "widget_unloaded id={id} stage={stage} was_verified={was_verified}"
                         ));
-                        if was_verified && self.layout.widget(id).is_some() {
-                            self.set_status(
-                                "Widget not visible — placeholder kept; tap or long-press it for options",
-                            );
-                        }
+                        // No status toast (owner 2026-12-20: the
+                        // "widget not visible" message is not
+                        // needed now widgets work); the stage is
+                        // in diagnostics above.
                         changed = true;
                     }
                 }
@@ -4922,9 +4922,9 @@ impl Home {
                 }
                 Some("widget_error") => {
                     // Native host failure (create/recreate/size/
-                    // awaiting-views): placement is kept, the
-                    // placeholder shows the stage, diagnostics
-                    // carry the detail. Never removes the widget.
+                    // awaiting-views): placement is kept,
+                    // diagnostics carry the stage/detail (never
+                    // drawn over the widget). Never removes it.
                     if let Some(id) = parts.next().and_then(|v| v.parse::<i32>().ok()) {
                         let stage = parts.next().unwrap_or("error").to_string();
                         let detail: Vec<&str> = parts.collect();
@@ -12053,35 +12053,17 @@ impl Render for Home {
                         .w(px(w.span_cols as f32 * cw - 8.0))
                         .h(px(w.span_rows as f32 * ch - 8.0))
                         .rounded_2xl()
+                        // No text (owner 2026-12-20: "Widget not
+                        // visible message is not needed. Now the
+                        // widgets works fine."): the panel window
+                        // draws real content over this rect, and
+                        // any placeholder text showed through
+                        // transparent areas of working widgets.
+                        // The subtle rect + tap/long-press target
+                        // remain for a widget with truly no
+                        // content; its stage lives in Settings
+                        // diagnostics only.
                         .bg(rgba(0xffffff14))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .text_color(rgb(0xd0d0d0))
-                        .child({
-                            // Unmissable exact stage: the tracker
-                            // stage (or the fuller error string),
-                            // never a bare "Loading…" with no state.
-                            // awaiting_first_report means the bridge
-                            // has not reported for this id yet.
-                            let stage = self
-                                .widget_errors
-                                .get(&widget_id)
-                                .cloned()
-                                .or_else(|| {
-                                    self.widget_visibility
-                                        .stage(widget_id)
-                                        .map(str::to_string)
-                                })
-                                .unwrap_or_else(|| {
-                                    "awaiting_first_report".to_string()
-                                });
-                            format!(
-                                "Widget not visible — stage={stage} id={widget_id}\n{}\nTap or long-press: Refresh / Repair / diagnostics",
-                                w.provider_package
-                            )
-                        })
                         // Menu target either way: when the native
                         // view is absent/hidden this click lands;
                         // when a blank native view covers the

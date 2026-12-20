@@ -1,5 +1,17 @@
 # rustyhome — device test: gestures / widgets / wallpaper first
 
+## Update (2026-12-20): widgets confirmed working
+
+Owner report on 0.10.x: "Widget not visible message is not
+needed. Now the widgets works fine." Widget content renders
+on the owner's device (panel windows, 0.10.0+). 0.10.3
+removes the placeholder "Widget not visible" text and toast;
+the stage detail remains in Settings diagnostics only. The
+widget diagnostic parts below (1c–1e) are kept for the
+record; their "placeholder with stage text" expectations no
+longer apply — a no-content widget now shows only the subtle
+placeholder rect with a tap/long-press menu.
+
 ## Honest status (2026-12-18)
 
 The owner reports that **gestures, widgets and wallpaper still do

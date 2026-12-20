@@ -6,6 +6,23 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
+## [0.10.3] — 2026-12-20 (versionCode 1003)
+
+Owner device report on 0.10.x: "Widget not visible message
+is not needed. Now the widgets works fine." Widgets are
+confirmed working on the owner's device (panel windows,
+0.10.0+).
+
+### Changed
+
+- Removed the "Widget not visible — stage=… " placeholder
+  text and the matching status toast. The placeholder rect
+  (subtle background, tap/long-press menu target) remains
+  under a widget with truly no content, but carries no
+  text, so nothing shows through transparent areas of a
+  working widget. Widget stage/error detail stays in
+  Settings diagnostics only.
+
 ## [0.10.2] — 2026-12-20 (versionCode 1002)
 
 Owner feedback: creating a screen by moving right should still
