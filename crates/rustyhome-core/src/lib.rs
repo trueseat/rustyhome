@@ -46,6 +46,16 @@
 //! widget-rebind queue persists as a local file
 //! ([`persist::WidgetRebindQueue`]) so a restart no longer drops
 //! widgets awaiting restore.
+//!
+//! Search actions ([`search_actions`]) detect calculator, unit
+//! conversion, timer/alarm, settings-page, explicit web-search
+//! and explicit call/message descriptors from the search query —
+//! pure data the shell executes, with no contacts access and no
+//! network in core. Quick-access pins ([`quick_access`]) are the
+//! configurable app/built-in shortcut list behind the
+//! `QuickAccess` gesture. Icon fallback (initial-letter
+//! placeholder, pack/theme-versioned cache keys) lives in
+//! [`icon_cache`].
 
 pub mod agent;
 pub mod apps_groups;
@@ -55,7 +65,9 @@ pub mod icon_cache;
 pub mod icon_pack;
 pub mod model;
 pub mod persist;
+pub mod quick_access;
 pub mod search;
+pub mod search_actions;
 pub mod widget_visibility;
 
 pub use agent::{
@@ -75,7 +87,9 @@ pub use apps_groups::{
 pub use badges::BadgeCounts;
 pub use gestures::{GestureAction, GestureConfig};
 pub use icon_cache::{
-    DiskIconCache, IconKey, IconRequest, InvalidationEvent, MemoryIconCache, RequestPriority,
+    classify_icon_bytes, icon_fallback, placeholder_for, DiskIconCache, IconAvailability,
+    IconFallback, IconKey, IconRequest, IconVersions, InvalidationEvent, MemoryIconCache,
+    PlaceholderIcon, RequestPriority, VersionedIconKey, PLACEHOLDER_PALETTE_SIZE,
 };
 pub use icon_pack::{parse_appfilter, AppFilter};
 pub use model::{
@@ -92,9 +106,17 @@ pub use persist::{
     ImportUndoSnapshot, PreparedImport, WidgetRebindQueue, EXPORT_FORMAT_VERSION, FORMAT_VERSION,
     MAX_EXPORT_BYTES, MAX_IMPORT_BYTES, MAX_REBIND_SPECS, REBIND_FORMAT, REBIND_FORMAT_VERSION,
 };
+pub use quick_access::{
+    BuiltinAction, QuickAccessConfig, QuickAccessError, QuickAccessPin, MAX_QUICK_ACCESS_PINS,
+};
 pub use search::{
     clean_alias, normalize, AliasError, AliasStore, FolderSearchEntry, FrequencyStore, SearchHit,
     SearchIndex, SearchSession, SearchTarget, ShortcutSearchEntry, UnifiedSearchHit,
+};
+pub use search_actions::{
+    convert_unit, detect_search_actions, evaluate_expression, format_number, CalcError,
+    ContactTarget, SearchAction, SettingsPage, UnitCategory, UnitConversion, MAX_EXPRESSION_DEPTH,
+    MAX_EXPRESSION_LEN, MAX_QUERY_LEN, MAX_SEARCH_ACTIONS, MAX_TIMER_SECS,
 };
 
 pub use widget_visibility::{

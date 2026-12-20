@@ -1332,6 +1332,22 @@ fn gestures_json(gestures: &GestureConfig) -> Json {
             "long_press_empty".into(),
             Json::Str(gestures.long_press_empty.as_str().into()),
         ),
+        (
+            "two_finger_swipe_up".into(),
+            Json::Str(gestures.two_finger_swipe_up.as_str().into()),
+        ),
+        (
+            "two_finger_swipe_down".into(),
+            Json::Str(gestures.two_finger_swipe_down.as_str().into()),
+        ),
+        (
+            "edge_swipe_left".into(),
+            Json::Str(gestures.edge_swipe_left.as_str().into()),
+        ),
+        (
+            "edge_swipe_right".into(),
+            Json::Str(gestures.edge_swipe_right.as_str().into()),
+        ),
     ])
 }
 
@@ -1372,11 +1388,18 @@ fn gestures_from_json(json: &Json) -> Result<GestureConfig> {
             }
         }
     };
+    // Missing two-finger/edge fields (pre-quick-access backups)
+    // keep their defaults via `field`, like every other field;
+    // older builds ignore these keys on import.
     Ok(GestureConfig {
         swipe_up: field("swipe_up", defaults.swipe_up)?,
         swipe_down: field("swipe_down", defaults.swipe_down)?,
         double_tap_empty: field("double_tap_empty", defaults.double_tap_empty)?,
         long_press_empty: field("long_press_empty", defaults.long_press_empty)?,
+        two_finger_swipe_up: field("two_finger_swipe_up", defaults.two_finger_swipe_up)?,
+        two_finger_swipe_down: field("two_finger_swipe_down", defaults.two_finger_swipe_down)?,
+        edge_swipe_left: field("edge_swipe_left", defaults.edge_swipe_left)?,
+        edge_swipe_right: field("edge_swipe_right", defaults.edge_swipe_right)?,
     })
 }
 

@@ -53,6 +53,10 @@ fn custom_gestures() -> GestureConfig {
         swipe_down: GestureAction::OpenDrawer,
         double_tap_empty: GestureAction::AddWidget,
         long_press_empty: GestureAction::PreviousPage,
+        two_finger_swipe_up: GestureAction::Torch,
+        two_finger_swipe_down: GestureAction::Camera,
+        edge_swipe_left: GestureAction::Calculator,
+        edge_swipe_right: GestureAction::Sleep,
     }
 }
 
@@ -99,7 +103,9 @@ fn gestures_round_trip_through_export() {
     assert!(
         text.contains(
             "\"gestures\":{\"swipe_up\":\"notifications\",\"swipe_down\":\"drawer\",\
-             \"double_tap_empty\":\"widgets\",\"long_press_empty\":\"previous-page\"}"
+             \"double_tap_empty\":\"widgets\",\"long_press_empty\":\"previous-page\",\
+             \"two_finger_swipe_up\":\"torch\",\"two_finger_swipe_down\":\"camera\",\
+             \"edge_swipe_left\":\"calculator\",\"edge_swipe_right\":\"sleep\"}"
         ),
         "{text}"
     );
@@ -212,8 +218,12 @@ fn hostile_gesture_values_clamp_per_gesture() {
     let gestures = decode_export_bundle(&text).unwrap().gestures.unwrap();
     assert_eq!(gestures.swipe_up, GestureAction::OpenDrawer); // default
     assert_eq!(gestures.swipe_down, GestureAction::OpenSettings);
-    assert_eq!(gestures.double_tap_empty, GestureAction::None); // default
+    // Missing fields (incl. the newer two-finger/edge ones, as in
+    // a pre-quick-access backup) keep their defaults.
+    assert_eq!(gestures.double_tap_empty, GestureAction::QuickAccess);
     assert_eq!(gestures.long_press_empty, GestureAction::HomeOptions);
+    assert_eq!(gestures.two_finger_swipe_down, GestureAction::QuickAccess);
+    assert_eq!(gestures.edge_swipe_right, GestureAction::QuickAccess);
 
     // Empty object = all defaults, still Some (the export did
     // carry a gestures object).
@@ -223,7 +233,8 @@ fn hostile_gesture_values_clamp_per_gesture() {
         Some(GestureConfig::default())
     );
 
-    // Legacy "search" maps to the Apps surface, as in gestures.txt.
+    // "search" is the Search action (Apps surface, search focused),
+    // as in gestures.txt.
     let text = envelope_with_gestures(",\"gestures\":{\"swipe_up\":\"search\"}");
     assert_eq!(
         decode_export_bundle(&text)
@@ -231,7 +242,7 @@ fn hostile_gesture_values_clamp_per_gesture() {
             .gestures
             .unwrap()
             .swipe_up,
-        GestureAction::OpenDrawer
+        GestureAction::Search
     );
 
     // An action string that tries to name an app is just unknown.
@@ -244,7 +255,7 @@ fn hostile_gesture_values_clamp_per_gesture() {
             .gestures
             .unwrap()
             .double_tap_empty,
-        GestureAction::None
+        GestureAction::QuickAccess // clamped to the default, never a launch
     );
 }
 

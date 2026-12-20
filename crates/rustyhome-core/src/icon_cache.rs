@@ -12,6 +12,13 @@
 //! Budgets (RESEARCH.md §6): memory 16–32 MB LRU with home/dock icons
 //! pinned, disk 32–64 MB of processed images in `cacheDir/icons`
 //! (not backed up, atomic writes). Defaults sit mid-range.
+//!
+//! Missing/invalid icons fall back to an initial-letter placeholder
+//! descriptor ([`placeholder_for`]/[`icon_fallback`]) instead of a
+//! blank cell, and [`VersionedIconKey`] layers icon-pack/theme
+//! version numbers onto [`IconKey`] so a pack or theme update
+//! changes cache keys (old entries simply age out) without
+//! breaking the existing [`IconKey`] shape.
 
 use crate::model::{AppId, IconShape, ProfileId};
 use crate::persist::atomic_write;
@@ -70,6 +77,187 @@ impl IconKey {
             self.size_px
         )
     }
+
+    /// This key plus icon-pack/theme versions. Prefer
+    /// [`VersionedIconKey`] for new cache code so a pack/theme
+    /// update cannot serve stale pixels.
+    pub fn with_versions(self, versions: IconVersions) -> VersionedIconKey {
+        VersionedIconKey {
+            key: self,
+            versions,
+        }
+    }
+}
+
+/// Version stamps for the two inputs [`IconKey`] cannot see: the
+/// icon pack's own version (a pack update can redraw every icon
+/// under the same pack package) and the launcher theme version
+/// (placeholder palette, themed-icon treatment, …). The shell
+/// bumps/supplies these (pack `versionCode`, a theme revision
+/// constant); `0` means "unknown/unversioned", which keeps keys
+/// stable for shells that do not supply them yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct IconVersions {
+    pub pack_version: u64,
+    pub theme_version: u64,
+}
+
+impl IconVersions {
+    pub const UNVERSIONED: IconVersions = IconVersions {
+        pack_version: 0,
+        theme_version: 0,
+    };
+
+    pub fn new(pack_version: u64, theme_version: u64) -> IconVersions {
+        IconVersions {
+            pack_version,
+            theme_version,
+        }
+    }
+}
+
+/// [`IconKey`] plus [`IconVersions`]: the full invalidation key.
+/// A pack/theme version bump changes `canonical()`/`file_name()`,
+/// so stale entries miss and age out through normal eviction —
+/// no explicit purge needed. Wraps rather than extends
+/// [`IconKey`] so existing shell construction of `IconKey` keeps
+/// compiling unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VersionedIconKey {
+    pub key: IconKey,
+    pub versions: IconVersions,
+}
+
+impl VersionedIconKey {
+    pub fn new(key: IconKey, versions: IconVersions) -> VersionedIconKey {
+        VersionedIconKey { key, versions }
+    }
+
+    pub fn canonical(&self) -> String {
+        format!(
+            "{}|pv{}|tv{}",
+            self.key.canonical(),
+            self.versions.pack_version,
+            self.versions.theme_version
+        )
+    }
+
+    pub fn file_name(&self) -> String {
+        format!(
+            "icon-{:016x}-{}.webp",
+            fnv1a64(self.canonical().as_bytes()),
+            self.key.size_px
+        )
+    }
+
+    /// Does `event` kill this entry? Version events kill only
+    /// entries stamped with a different version; everything else
+    /// delegates to [`InvalidationEvent::affects`].
+    pub fn is_invalidated_by(&self, event: &InvalidationEvent) -> bool {
+        match event {
+            InvalidationEvent::IconPackVersionChanged { new_version } => {
+                self.versions.pack_version != *new_version
+            }
+            InvalidationEvent::ThemeVersionChanged { new_version } => {
+                self.versions.theme_version != *new_version
+            }
+            other => other.affects(&self.key),
+        }
+    }
+}
+
+// ---------- placeholder fallback ----------
+
+/// Number of placeholder background colours. The shell maps the
+/// index to its (theme-aware) palette; core only picks a stable
+/// index per app so the same app always gets the same colour.
+pub const PLACEHOLDER_PALETTE_SIZE: u8 = 12;
+
+/// Initial-letter placeholder for a missing/invalid icon. The
+/// shell draws `initial` centred on palette colour
+/// `palette_index`, inside the current icon shape — no raster,
+/// no cache entry, nothing to invalidate beyond the theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PlaceholderIcon {
+    /// Uppercase initial (first alphanumeric char of the label,
+    /// else of the package's last segment, else `'?'`).
+    pub initial: char,
+    /// Stable per-package palette index, `< PLACEHOLDER_PALETTE_SIZE`.
+    pub palette_index: u8,
+}
+
+/// Placeholder descriptor for an app. Deterministic in `package`
+/// (colour) and `label` (initial), so it is identical across
+/// restarts and devices for the same app.
+pub fn placeholder_for(label: &str, package: &str) -> PlaceholderIcon {
+    let initial = label
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .or_else(|| {
+            package
+                .rsplit('.')
+                .next()
+                .and_then(|segment| segment.chars().find(|c| c.is_alphanumeric()))
+        })
+        .and_then(|c| c.to_uppercase().next())
+        .unwrap_or('?');
+    PlaceholderIcon {
+        initial,
+        palette_index: (fnv1a64(package.as_bytes()) % PLACEHOLDER_PALETTE_SIZE as u64) as u8,
+    }
+}
+
+/// Whether the platform layer produced a usable icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconAvailability {
+    Available,
+    /// No icon resource (or the pack has no entry and the system
+    /// icon could not be loaded).
+    Missing,
+    /// Bytes exist but are not a recognisable image / failed to
+    /// decode.
+    Invalid,
+}
+
+/// Classify *encoded* icon bytes (PNG/JPEG/WebP/GIF) by magic
+/// number. `None`/empty is [`IconAvailability::Missing`];
+/// unrecognised or truncated data is
+/// [`IconAvailability::Invalid`]. Not for raw pixel buffers —
+/// those are the decoder's to judge; pass its verdict to
+/// [`icon_fallback`] directly.
+pub fn classify_icon_bytes(bytes: Option<&[u8]>) -> IconAvailability {
+    let Some(bytes) = bytes.filter(|b| !b.is_empty()) else {
+        return IconAvailability::Missing;
+    };
+    let recognised = bytes.starts_with(&[0x89, b'P', b'N', b'G'])
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"GIF8")
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP");
+    if recognised {
+        IconAvailability::Available
+    } else {
+        IconAvailability::Invalid
+    }
+}
+
+/// What to draw for an app icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconFallback {
+    /// Draw the real (cached/rasterized) icon.
+    UseRealIcon,
+    /// Draw this placeholder instead of a blank/broken cell.
+    Placeholder(PlaceholderIcon),
+}
+
+/// The fallback policy: real icon when available, initial-letter
+/// placeholder when missing or invalid. Never blank.
+pub fn icon_fallback(availability: IconAvailability, label: &str, package: &str) -> IconFallback {
+    match availability {
+        IconAvailability::Available => IconFallback::UseRealIcon,
+        IconAvailability::Missing | IconAvailability::Invalid => {
+            IconFallback::Placeholder(placeholder_for(label, package))
+        }
+    }
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -99,6 +287,18 @@ pub enum InvalidationEvent {
     IconPackChanged,
     ShapeChanged,
     ThemeChanged,
+    /// The icon pack updated to `new_version`. Against a plain
+    /// [`IconKey`] (which carries no version) this conservatively
+    /// affects everything; [`VersionedIconKey::is_invalidated_by`]
+    /// narrows it to entries stamped with another version.
+    IconPackVersionChanged {
+        new_version: u64,
+    },
+    /// The launcher theme moved to `new_version`; same rule as
+    /// [`InvalidationEvent::IconPackVersionChanged`].
+    ThemeVersionChanged {
+        new_version: u64,
+    },
     /// Density/grid-size change: old sizes become dead weight.
     SizeChanged {
         new_size_px: u16,
@@ -118,7 +318,9 @@ impl InvalidationEvent {
             InvalidationEvent::ProfileRemoved { profile } => key.app.profile == *profile,
             InvalidationEvent::IconPackChanged
             | InvalidationEvent::ShapeChanged
-            | InvalidationEvent::ThemeChanged => true,
+            | InvalidationEvent::ThemeChanged
+            | InvalidationEvent::IconPackVersionChanged { .. }
+            | InvalidationEvent::ThemeVersionChanged { .. } => true,
             InvalidationEvent::SizeChanged { new_size_px } => key.size_px != *new_size_px,
             InvalidationEvent::LocaleChanged => false,
         }
@@ -551,5 +753,84 @@ mod tests {
         cache.remove(&key("a.a"));
         assert!(cache.get(&key("a.a")).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn placeholder_initial_and_stable_colour() {
+        let p = placeholder_for("Mail", "com.example.mail");
+        assert_eq!(p.initial, 'M');
+        assert!(p.palette_index < PLACEHOLDER_PALETTE_SIZE);
+        // Stable for the same package regardless of label.
+        assert_eq!(
+            placeholder_for("Poczta", "com.example.mail").palette_index,
+            p.palette_index
+        );
+        // Diacritics and leading symbols.
+        assert_eq!(placeholder_for("Źródło", "a.b").initial, 'Ź');
+        assert_eq!(placeholder_for("  2048", "a.b").initial, '2');
+        assert_eq!(placeholder_for("!Chat", "a.b").initial, 'C');
+        // Empty label falls back to the package's last segment.
+        assert_eq!(placeholder_for("", "com.example.mail").initial, 'M');
+        assert_eq!(placeholder_for("", "").initial, '?');
+        assert_eq!(placeholder_for("🎉", "").initial, '?');
+    }
+
+    #[test]
+    fn fallback_policy_never_blank() {
+        assert_eq!(
+            icon_fallback(IconAvailability::Available, "Mail", "a.b"),
+            IconFallback::UseRealIcon
+        );
+        for availability in [IconAvailability::Missing, IconAvailability::Invalid] {
+            assert_eq!(
+                icon_fallback(availability, "Mail", "a.b"),
+                IconFallback::Placeholder(placeholder_for("Mail", "a.b"))
+            );
+        }
+        assert_eq!(classify_icon_bytes(None), IconAvailability::Missing);
+        assert_eq!(classify_icon_bytes(Some(&[])), IconAvailability::Missing);
+        assert_eq!(
+            classify_icon_bytes(Some(&[0x89, b'P', b'N', b'G', 1, 2])),
+            IconAvailability::Available
+        );
+        assert_eq!(
+            classify_icon_bytes(Some(b"RIFF....WEBP")),
+            IconAvailability::Available
+        );
+        assert_eq!(
+            classify_icon_bytes(Some(b"not an image")),
+            IconAvailability::Invalid
+        );
+        assert_eq!(
+            classify_icon_bytes(Some(&[0x89, b'P'])),
+            IconAvailability::Invalid
+        );
+    }
+
+    #[test]
+    fn versioned_key_changes_with_pack_and_theme_version() {
+        let base = key("a.a").with_versions(IconVersions::new(1, 1));
+        let pack_bumped = key("a.a").with_versions(IconVersions::new(2, 1));
+        let theme_bumped = key("a.a").with_versions(IconVersions::new(1, 2));
+        assert_ne!(base.file_name(), pack_bumped.file_name());
+        assert_ne!(base.file_name(), theme_bumped.file_name());
+        assert_eq!(
+            base.file_name(),
+            key("a.a")
+                .with_versions(IconVersions::new(1, 1))
+                .file_name()
+        );
+        // Version events kill only differently-stamped entries.
+        let event = InvalidationEvent::IconPackVersionChanged { new_version: 2 };
+        assert!(base.is_invalidated_by(&event));
+        assert!(!pack_bumped.is_invalidated_by(&event));
+        let event = InvalidationEvent::ThemeVersionChanged { new_version: 1 };
+        assert!(!base.is_invalidated_by(&event));
+        assert!(theme_bumped.is_invalidated_by(&event));
+        // Other events delegate to the plain key.
+        assert!(base.is_invalidated_by(&InvalidationEvent::ShapeChanged));
+        assert!(!base.is_invalidated_by(&InvalidationEvent::LocaleChanged));
+        // Plain keys are conservatively affected by version events.
+        assert!(InvalidationEvent::IconPackVersionChanged { new_version: 2 }.affects(&key("a.a")));
     }
 }

@@ -1025,7 +1025,8 @@ fn badge_counts_random_ops_match_map_model() {
 
 #[test]
 fn gesture_configs_exhaustive_text_round_trip_and_fuzz_decode() {
-    // All 8^4 configs survive gestures.txt encode/decode, and the
+    // All ALL^4 configs of the original four gestures (newer
+    // fields at defaults) survive gestures.txt encode/decode, and the
     // encoding is canonical (decode then re-encode is identity).
     for a in GestureAction::ALL {
         for b in GestureAction::ALL {
@@ -1036,6 +1037,7 @@ fn gesture_configs_exhaustive_text_round_trip_and_fuzz_decode() {
                         swipe_down: b,
                         double_tap_empty: c,
                         long_press_empty: d,
+                        ..GestureConfig::default()
                     };
                     let text = config.encode_text();
                     assert_eq!(GestureConfig::decode_text(&text), config);

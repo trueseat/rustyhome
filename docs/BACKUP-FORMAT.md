@@ -55,8 +55,12 @@ insignificant whitespace, trailing newline):
                            "search_data","widget_host_ids"]},
  "layout":{ "...": "layout object, see below" },
  "gestures":{"swipe_up":"drawer","swipe_down":"notifications",
-             "double_tap_empty":"none",
-             "long_press_empty":"home-options"},
+             "double_tap_empty":"quick-access",
+             "long_press_empty":"home-options",
+             "two_finger_swipe_up":"search",
+             "two_finger_swipe_down":"quick-access",
+             "edge_swipe_left":"quick-access",
+             "edge_swipe_right":"quick-access"},
  "aliases":[{"app":{ "...": "app reference" },
              "aliases":["mail","inbox"]}]}
 ```
@@ -74,12 +78,16 @@ insignificant whitespace, trailing newline):
   export with it ignores the unknown field and imports the rest.
   Its presence in a pre-v3 envelope is refused. Values are a
   closed set (`none`, `drawer`, `notifications`, `settings`,
-  `home-options`, `widgets`, `next-page`, `previous-page`; legacy
-  `search` means `drawer`): an unknown action string (e.g. from a
+  `home-options`, `widgets`, `next-page`, `previous-page`,
+  `quick-access`, `search`, `torch`, `camera`, `calculator`,
+  `sleep`): an unknown action string (e.g. from a
   newer build) or a missing field falls back to that gesture's
   default, while structural hostility — non-object, non-string
   value, overlong/control-char string, forbidden key inside —
-  refuses the whole import. No gesture can name an app.
+  refuses the whole import. No gesture can name an app. The
+  two-finger/edge fields postdate 0.10.3: older exports lack
+  them (defaults apply on import) and older builds ignore them
+  as unknown keys — no version bump in either direction.
 - Forbidden keys (`frequency`, badge counts, logs, diagnostics,
   …) anywhere in the envelope/manifest/layout/settings/`gestures`
   refuse the import: history data has no representation in a
@@ -230,3 +238,7 @@ transfer; uninstalling removes them. Export is the backup.
 - `gestures.txt` — live gesture configuration; also carried in
   the export envelope's optional `gestures` object (same wire
   strings).
+- `quick-access.txt` — live quick-access pins
+  (`builtin:<action>` / `app:<profile>:<package>/<class>` per
+  line; see docs/CORE-ACTIONS.md). Local only for now: not
+  carried in the export envelope.
