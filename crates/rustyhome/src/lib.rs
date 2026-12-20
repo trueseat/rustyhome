@@ -53,6 +53,9 @@ use gpui::{
     ScrollHandle, ScrollSource, Toggled, TouchPhase, Window, WindowBackgroundAppearance,
     WindowOptions,
 };
+use rustyhome_core::apps_groups::{
+    apps_window, build_apps_presentation, AppsGroupEntry, AppsGroupKey, AppsRow,
+};
 use rustyhome_core::badges::BadgeCounts;
 use rustyhome_core::icon_cache::{
     DiskIconCache, IconKey, InvalidationEvent, MemoryIconCache, DEFAULT_MEMORY_BUDGET,
@@ -596,8 +599,12 @@ const DOCK_H: f32 = 96.0;
 /// together instead of the cards covering the first grid row.
 const AGENT_CARDS_H: f32 = 184.0;
 const LONG_PRESS_MS: u128 = 450;
-/// Drawer cell height; also the virtualization row height.
+/// Drawer cell height; also the virtualization cell-row height.
 const DRAWER_ROW_H: f32 = 92.0;
+/// Apps group header height (48dp touch target, audit G7).
+/// Headers and cell rows differ in height, so the row model
+/// carries per-row heights into core `apps_window`.
+const DRAWER_HEADER_H: f32 = 48.0;
 /// Rows rendered above/below the visible drawer window.
 const DRAWER_OVERSCAN_ROWS: usize = 2;
 /// Dragging within this distance of a screen edge and releasing
@@ -847,35 +854,56 @@ enum PressKind {
 /// page-swipe offset and wallpaper parallax between pages. Direct
 /// manipulation (drag ghost, scrolling) is never gated. Any future
 /// animation/transition must check this flag before animating.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 struct ShellPrefs {
     reduce_motion: bool,
     /// Icon chips on Settings section headers/rows, on by
     /// default (device feedback: friendlier navigation).
     /// Shell-local like `reduce_motion`: not in backup export.
     settings_icons: bool,
+    /// Collapsed Apps groups (browse mode only; search ignores
+    /// this). Shell-local like the flags above: device UI state,
+    /// not layout, so it stays out of backup export — a restore
+    /// starts expanded rather than importing another device's
+    /// profile ids as group keys.
+    collapsed_groups: BTreeSet<AppsGroupKey>,
 }
+
+/// Cap on persisted collapsed groups: letters + profiles + home
+/// is far below this for any real device; the cap only stops a
+/// corrupt/hostile prefs file from growing the set unboundedly.
+const MAX_COLLAPSED_GROUPS: usize = 128;
 
 impl Default for ShellPrefs {
     fn default() -> Self {
         ShellPrefs {
             reduce_motion: false,
             settings_icons: true,
+            collapsed_groups: BTreeSet::new(),
         }
     }
 }
 
 impl ShellPrefs {
     fn encode(&self) -> String {
-        format!(
+        let mut text = format!(
             "reduce_motion={}\nsettings_icons={}\n",
             if self.reduce_motion { "1" } else { "0" },
             if self.settings_icons { "1" } else { "0" }
-        )
+        );
+        // One line per collapsed group, in key order. Older
+        // builds ignore the unknown key, so downgrading loses
+        // only the collapse state.
+        for key in &self.collapsed_groups {
+            text.push_str(&format!("collapsed_group={}\n", key.id()));
+        }
+        text
     }
 
     /// Unknown keys/values are ignored (defaults kept), like
-    /// `GestureConfig::decode_text`.
+    /// `GestureConfig::decode_text`. Malformed group ids are
+    /// dropped by `AppsGroupKey::parse_id`, duplicates collapse
+    /// in the set, and the set is capped.
     fn decode(text: &str) -> ShellPrefs {
         let mut prefs = ShellPrefs::default();
         for line in text.lines() {
@@ -893,6 +921,13 @@ impl ShellPrefs {
                     "0" | "false" => prefs.settings_icons = false,
                     _ => {}
                 },
+                "collapsed_group" => {
+                    let group = AppsGroupKey::parse_id(value.trim())
+                        .filter(|_| prefs.collapsed_groups.len() < MAX_COLLAPSED_GROUPS);
+                    if let Some(group) = group {
+                        prefs.collapsed_groups.insert(group);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1054,10 +1089,22 @@ fn drawer_section_summary(
     apps: usize,
     shortcuts: usize,
     folders: usize,
+    groups: usize,
     paused_note: &str,
 ) -> String {
     let total = apps + shortcuts + folders;
     if !searching {
+        // Browse is grouped (on-home / letters / profiles);
+        // name the group count and the collapse affordance,
+        // since headers are the only new chrome. Kept to one
+        // line: the drawer's view-height estimate assumes the
+        // summary does not wrap. Search below stays flat, so it
+        // never mentions groups.
+        if groups > 1 {
+            return format!(
+                "{total} apps in {groups} groups · tap a group to collapse{paused_note}"
+            );
+        }
         return format!("{total} apps · long-press for options{paused_note}");
     }
     if total == 0 {
@@ -1377,65 +1424,69 @@ fn drag_edge(x: f32, viewport_w: f32, page: usize, pages: usize) -> Option<DragE
     }
 }
 
-/// Which drawer items to render for a scroll position: the visible
-/// rows plus overscan, with spacer heights that keep the total
-/// scrollable height identical to rendering every row. Pure so the
-/// windowing maths is unit-tested without a device.
-#[derive(Clone, Copy, PartialEq, Debug)]
-struct DrawerWindow {
-    start: usize,
-    end: usize,
-    top_spacer: f32,
-    bottom_spacer: f32,
-    /// Manual paint shift for the first rendered row: the window
-    /// starts `overscan` rows above the scroll position, so the
-    /// row block is translated up by the distance from the
-    /// window's first row to the exact scroll top. Always <= 0.
-    /// This replaces GPUI scroll translation for Apps (see
-    /// `ListKind`): no spacer participates in layout, so nothing
-    /// can flex-shrink the scrollable height away.
-    shift_y: f32,
+/// Apps that count as "on home screen" for the first Apps
+/// group: direct placements on a home page or the dock, plus
+/// items of folders that are themselves placed. Shortcut
+/// placements do not count (the shortcut is on home, its owning
+/// app is not), and neither do items of an unplaced folder.
+/// Pure so the membership rule is unit-tested.
+fn home_app_ids(layout: &Layout) -> HashSet<AppId> {
+    let mut apps = HashSet::new();
+    let mut placed_folders: Vec<FolderId> = Vec::new();
+    let collect =
+        |placement: &Placement, apps: &mut HashSet<AppId>, placed_folders: &mut Vec<FolderId>| {
+            match placement {
+                Placement::App(app) => {
+                    apps.insert(app.clone());
+                }
+                Placement::Folder(id) => placed_folders.push(*id),
+                Placement::Shortcut(_) => {}
+            }
+        };
+    for page in &layout.pages {
+        for placement in page.cells.values() {
+            collect(placement, &mut apps, &mut placed_folders);
+        }
+    }
+    for placement in layout.dock.iter().flatten() {
+        collect(placement, &mut apps, &mut placed_folders);
+    }
+    for id in placed_folders {
+        if let Some(folder) = layout.folders.get(&id) {
+            apps.extend(folder.items.iter().cloned());
+        }
+    }
+    apps
 }
 
-fn drawer_window(
-    total: usize,
-    cols: usize,
-    scroll_top: f32,
-    view_h: f32,
-    row_h: f32,
-    overscan_rows: usize,
-) -> DrawerWindow {
-    let cols = cols.max(1);
-    let total_rows = total.div_ceil(cols);
-    if total_rows == 0 || row_h <= 0.0 {
-        return DrawerWindow {
-            start: 0,
-            end: 0,
-            top_spacer: 0.0,
-            bottom_spacer: 0.0,
-            shift_y: 0.0,
-        };
+/// Group title for one app's profile: `None` for the primary
+/// (personal) profile, which groups by letter; `Some(title)`
+/// for every other profile, which gets its own group. The
+/// profile list decides which profile is primary when it is
+/// available; without it, `ProfileId::PERSONAL` is personal and
+/// the enumeration's managed/private flags name the rest.
+/// `fallback_label` is `Home::profile_label` for the profile.
+fn apps_profile_title(
+    profile: ProfileId,
+    is_primary: Option<bool>,
+    managed: bool,
+    private: bool,
+    fallback_label: String,
+) -> Option<String> {
+    let personal = match is_primary {
+        Some(primary) => primary,
+        None => profile == ProfileId::PERSONAL,
+    };
+    if personal {
+        return None;
     }
-    // Effective scroll top, clamped to the real scrollable range
-    // so a stale offset (query narrowed / rotation while scrolled
-    // deep) paints the last window flush with the bottom instead
-    // of shifting it off-screen.
-    let max_scroll_top = (total_rows as f32 * row_h - view_h.max(0.0)).max(0.0);
-    let scroll_top = scroll_top.clamp(0.0, max_scroll_top);
-    let visible_rows = ((view_h.max(row_h) / row_h).ceil() as usize).max(1);
-    let first_visible = (scroll_top / row_h).floor() as usize;
-    // Clamp so a stale offset (query narrowed while scrolled deep)
-    // still shows the last full window instead of blank space.
-    let first_visible = first_visible.min(total_rows.saturating_sub(1));
-    let start_row = first_visible.saturating_sub(overscan_rows);
-    let end_row = (first_visible + visible_rows + 1 + overscan_rows).min(total_rows);
-    DrawerWindow {
-        start: (start_row * cols).min(total),
-        end: (end_row * cols).min(total),
-        top_spacer: start_row as f32 * row_h,
-        bottom_spacer: (total_rows - end_row) as f32 * row_h,
-        shift_y: -(scroll_top - start_row as f32 * row_h),
+    if private {
+        return Some("Private Space".to_string());
     }
+    if managed {
+        return Some("Work profile".to_string());
+    }
+    Some(fallback_label)
 }
 
 /// Clamp the system font scale before applying it as GPUI rem size.
@@ -1998,7 +2049,9 @@ pub struct Home {
     drawer_offset: std::cell::Cell<f32>,
     /// Drawer content/view heights from the last render, for the
     /// manual-scroll clamp (`render_drawer` takes `&self`, hence
-    /// cells). Content height is exact: rows x `DRAWER_ROW_H`.
+    /// cells). Content height is exact: the grouped row model
+    /// summed (headers `DRAWER_HEADER_H`, cell rows
+    /// `DRAWER_ROW_H`).
     drawer_content_h: std::cell::Cell<f32>,
     drawer_view_h: std::cell::Cell<f32>,
     /// Apps pan diagnostics counters (Settings display only):
@@ -8334,6 +8387,74 @@ impl Home {
         div().flex().flex_col().child(panel)
     }
 
+    /// One collapsible Apps group header: a 48dp button row
+    /// with chevron, title and count. Toggling persists the
+    /// collapsed set in shell prefs immediately; the render
+    /// clamp keeps the shell-owned offset inside the shrunken
+    /// or grown content. Search never shows headers, so a
+    /// collapsed group can never hide a search match.
+    fn apps_group_header(
+        &self,
+        key: AppsGroupKey,
+        title: String,
+        count: usize,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let aria = format!(
+            "{title} group, {count} {}",
+            if count == 1 { "app" } else { "apps" }
+        );
+        div()
+            .id(ElementId::Name(format!("apps-group-{}", key.id()).into()))
+            .role(gpui::Role::Button)
+            .aria_label(aria)
+            .aria_expanded(!collapsed)
+            .w_full()
+            .h(px(DRAWER_HEADER_H))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .rounded_lg()
+            .bg(rgba(0xffffff14))
+            .text_color(rgb(0xffffff))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0xd0d0d0))
+                    .child(if collapsed { "\u{25b8}" } else { "\u{25be}" }),
+            )
+            .child(div().flex_1().text_base().child(title.clone()))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xd0d0d0))
+                    .child(count.to_string()),
+            )
+            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                let now_collapsed = if this.shell_prefs.collapsed_groups.contains(&key) {
+                    this.shell_prefs.collapsed_groups.remove(&key);
+                    false
+                } else {
+                    this.shell_prefs.collapsed_groups.insert(key);
+                    true
+                };
+                this.save_shell_prefs();
+                let _ = platform::announce(&format!(
+                    "{title} group {}",
+                    if now_collapsed {
+                        "collapsed"
+                    } else {
+                        "expanded"
+                    }
+                ));
+                cx.notify();
+            }))
+    }
+
     fn render_drawer(&self, cx: &mut Context<Self>) -> Div {
         let cols = self.layout.grid.cols.max(4) as usize;
         let cw = (self.viewport.0 - 16.0) / cols as f32;
@@ -8343,37 +8464,101 @@ impl Home {
         let hits = self
             .index
             .query_all_with_frequency(&self.query, Some(&self.frequency), 0);
+        let searching = !self.query.is_empty();
         let search_label = if self.query.is_empty() {
-            "Search apps…".to_string()
+            "Search apps\u{2026}".to_string()
         } else {
             self.query.clone()
         };
+        // Grouped presentation (core `apps_groups`): browse is
+        // partitioned into on-home / alphabetical / per-profile
+        // groups with collapsible headers; search stays flat in
+        // relevance order and ignores the collapsed set, so a
+        // match in a collapsed group still shows.
+        let home_ids = if searching {
+            HashSet::new()
+        } else {
+            home_app_ids(&self.layout)
+        };
+        let entries: Vec<AppsGroupEntry> = hits
+            .iter()
+            .map(|hit| {
+                let (label, profile, managed, private) = match &hit.target {
+                    SearchTarget::App(app) => {
+                        let info = self.apps.get(app);
+                        (
+                            info.map(|i| i.label.clone())
+                                .unwrap_or_else(|| app.package.clone()),
+                            app.profile,
+                            info.map(|i| i.managed).unwrap_or(false),
+                            info.map(|i| i.private).unwrap_or(false),
+                        )
+                    }
+                    SearchTarget::Shortcut { app, label, .. } => {
+                        let info = self.apps.get(app);
+                        (
+                            label.clone(),
+                            app.profile,
+                            info.map(|i| i.managed).unwrap_or(false),
+                            info.map(|i| i.private).unwrap_or(false),
+                        )
+                    }
+                    SearchTarget::Folder { name, .. } => {
+                        (name.clone(), ProfileId::PERSONAL, false, false)
+                    }
+                };
+                let is_primary = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.profile_id == profile.0)
+                    .map(|p| p.is_primary);
+                AppsGroupEntry {
+                    target: hit.target.clone(),
+                    label,
+                    on_home: hit
+                        .target
+                        .app()
+                        .map(|app| home_ids.contains(app))
+                        .unwrap_or(false),
+                    profile,
+                    profile_title: apps_profile_title(
+                        profile,
+                        is_primary,
+                        managed,
+                        private,
+                        self.profile_label(profile),
+                    ),
+                }
+            })
+            .collect();
+        let presentation =
+            build_apps_presentation(entries, searching, &self.shell_prefs.collapsed_groups, cols);
+        let row_heights: Vec<f32> = presentation
+            .rows
+            .iter()
+            .map(|row| row.height(DRAWER_HEADER_H, DRAWER_ROW_H))
+            .collect();
         // True windowing: only the visible rows plus overscan
         // exist as elements — and therefore in the accessibility
         // tree. The offset is shell-owned and the row block is
-        // shifted manually (`DrawerWindow::shift_y`); there is
+        // shifted manually (`AppsWindow::shift_y`); there is
         // deliberately no GPUI overflow container, scroll handle,
         // or spacer div here — spacers flex-shrank to zero and
-        // GPUI's clamp ate the offset (see `ListKind`).
+        // GPUI's clamp ate the offset (see `ListKind`). Headers
+        // only change the per-row heights fed to the same maths.
         let view_h = (self.viewport.1 - self.insets.top.max(20.0) - HEADER_H - 120.0).max(200.0);
-        // Exact content height for the manual-scroll clamp.
-        self.drawer_content_h
-            .set(hits.len().div_ceil(cols) as f32 * DRAWER_ROW_H);
+        // Exact content height (headers + cell rows) for the
+        // manual-scroll clamp.
+        self.drawer_content_h.set(row_heights.iter().sum());
         self.drawer_view_h.set(view_h);
         // Clamp the owned offset to current geometry every frame
-        // (query narrowed / rotation while scrolled deep), then
-        // window from it. Nothing else can move this offset.
+        // (query narrowed / group collapsed / rotation while
+        // scrolled deep), then window from it. Nothing else can
+        // move this offset.
         let min_offset = self.list_min_offset(ListKind::Drawer);
         let offset = self.drawer_offset.get().clamp(min_offset, 0.0);
         self.drawer_offset.set(offset);
-        let window = drawer_window(
-            hits.len(),
-            cols,
-            -offset,
-            view_h,
-            DRAWER_ROW_H,
-            DRAWER_OVERSCAN_ROWS,
-        );
+        let window = apps_window(&row_heights, -offset, view_h, DRAWER_OVERSCAN_ROWS);
         let mut grid = div()
             .id("drawer-grid")
             .flex()
@@ -8383,70 +8568,98 @@ impl Home {
             .overflow_hidden()
             .flex_1()
             .min_h(px(0.0));
-        let mut index = window.start;
-        let mut first_row = true;
-        while index < window.end {
-            // flex_shrink_0: rows must never compress to fit the
-            // grid (the spacer-shrink bug class); overflow is
-            // clipped and the shift positions the block.
-            let mut row_el = div()
-                .flex()
-                .flex_row()
-                .w_full()
-                .h(px(DRAWER_ROW_H))
-                .flex_shrink_0();
-            if first_row && window.shift_y != 0.0 {
-                row_el = row_el.mt(px(window.shift_y));
-            }
-            first_row = false;
-            for _ in 0..cols {
-                if index >= window.end {
-                    break;
+        // Accessibility position counts visible cells only
+        // (collapsed groups contribute none), across the whole
+        // list, not just the rendered window.
+        let mut visible_index: usize = presentation.rows[..window.start_row]
+            .iter()
+            .map(|row| match row {
+                AppsRow::Header { .. } => 0,
+                AppsRow::Cells { targets } => targets.len(),
+            })
+            .sum();
+        for (row_index, row) in presentation
+            .rows
+            .iter()
+            .enumerate()
+            .skip(window.start_row)
+            .take(window.end_row - window.start_row)
+        {
+            let first = row_index == window.start_row;
+            match row {
+                AppsRow::Header {
+                    key,
+                    title,
+                    count,
+                    collapsed,
+                } => {
+                    let mut header =
+                        self.apps_group_header(*key, title.clone(), *count, *collapsed, cx);
+                    if first && window.shift_y != 0.0 {
+                        header = header.mt(px(window.shift_y));
+                    }
+                    grid = grid.child(header);
                 }
-                let hit = &hits[index];
-                let cell = match &hit.target {
-                    SearchTarget::App(app) => self.app_cell(
-                        app,
-                        Source::Drawer,
-                        cw,
-                        DRAWER_ROW_H,
-                        self.settings.show_drawer_labels,
-                        cx,
-                    ),
-                    SearchTarget::Shortcut {
-                        app,
-                        shortcut_id,
-                        label,
-                    } => self.shortcut_cell(
-                        &ShortcutPlacement {
-                            app: app.clone(),
-                            shortcut_id: shortcut_id.clone(),
-                            label: label.clone(),
-                        },
-                        Source::Drawer,
-                        cw,
-                        DRAWER_ROW_H,
-                        self.settings.show_drawer_labels,
-                        cx,
-                    ),
-                    SearchTarget::Folder { id, .. } => self.folder_cell(
-                        *id,
-                        Source::Drawer,
-                        cw,
-                        DRAWER_ROW_H,
-                        self.settings.show_drawer_labels,
-                        cx,
-                    ),
-                };
-                row_el = row_el.child(
-                    cell.aria_position_in_set(index + 1)
-                        .aria_size_of_set(hits.len())
-                        .aria_row_index(index / cols)
-                        .aria_column_index(index % cols),
-                );
-                index += 1;
+                AppsRow::Cells { targets } => {
+                    // flex_shrink_0: rows must never compress to
+                    // fit the grid (the spacer-shrink bug class);
+                    // overflow is clipped and the shift positions
+                    // the block.
+                    let mut row_el = div()
+                        .flex()
+                        .flex_row()
+                        .w_full()
+                        .h(px(DRAWER_ROW_H))
+                        .flex_shrink_0();
+                    if first && window.shift_y != 0.0 {
+                        row_el = row_el.mt(px(window.shift_y));
+                    }
+                    for (col, target) in targets.iter().enumerate() {
+                        let cell = match target {
+                            SearchTarget::App(app) => self.app_cell(
+                                app,
+                                Source::Drawer,
+                                cw,
+                                DRAWER_ROW_H,
+                                self.settings.show_drawer_labels,
+                                cx,
+                            ),
+                            SearchTarget::Shortcut {
+                                app,
+                                shortcut_id,
+                                label,
+                            } => self.shortcut_cell(
+                                &ShortcutPlacement {
+                                    app: app.clone(),
+                                    shortcut_id: shortcut_id.clone(),
+                                    label: label.clone(),
+                                },
+                                Source::Drawer,
+                                cw,
+                                DRAWER_ROW_H,
+                                self.settings.show_drawer_labels,
+                                cx,
+                            ),
+                            SearchTarget::Folder { id, .. } => self.folder_cell(
+                                *id,
+                                Source::Drawer,
+                                cw,
+                                DRAWER_ROW_H,
+                                self.settings.show_drawer_labels,
+                                cx,
+                            ),
+                        };
+                        visible_index += 1;
+                        row_el = row_el.child(
+                            cell.aria_position_in_set(visible_index)
+                                .aria_size_of_set(presentation.visible_items)
+                                .aria_row_index(row_index)
+                                .aria_column_index(col),
+                        );
+                    }
+                    grid = grid.child(row_el);
+                }
             }
-            grid = grid.child(row_el);
         }
         if hits.is_empty() {
             // Empty state: heading + next step + (while searching)
@@ -8508,10 +8721,16 @@ impl Home {
         let weak_up = cx.weak_entity();
         let grid = grid
             .role(gpui::Role::ScrollView)
-            .aria_label(if self.query.is_empty() {
-                format!("All apps, {} apps", hits.len())
-            } else {
+            .aria_label(if searching {
                 format!("Search results, {} results", hits.len())
+            } else if presentation.groups.len() > 1 {
+                format!(
+                    "All apps, {} apps in {} groups",
+                    hits.len(),
+                    presentation.groups.len()
+                )
+            } else {
+                format!("All apps, {} apps", hits.len())
             })
             .on_a11y_action(AccessibleAction::ScrollDown, move |_, _, cx| {
                 let _ = weak_down.update(cx, |this, cx| {
@@ -8527,6 +8746,10 @@ impl Home {
                     cx.notify();
                 });
             });
+        // No Close chrome (owner feedback 2026-12-20): Back,
+        // pull-down past the top, and Home all close Apps, so
+        // the search row is just the field plus Clear while
+        // searching.
         let mut search_row = div()
             .flex()
             .flex_row()
@@ -8575,27 +8798,16 @@ impl Home {
                 },
             ));
         }
-        search_row = search_row.child(self.chip_aria(
-            "drawer-close",
-            "Close".into(),
-            "Close apps".into(),
-            cx,
-            |this, _cx| {
-                this.screen = Screen::Home;
-                this.query.clear();
-                this.search_focused = false;
-                platform::hide_keyboard();
-            },
-        ));
         let paused_note = if self.managed_profiles().iter().any(|(_, paused, _)| *paused) {
-            " · a profile is paused"
+            " \u{b7} a profile is paused"
         } else {
             ""
         };
-        // Section summary as a level-2 heading (G9): while
-        // searching it breaks the mixed ranked list down by
-        // section (apps / shortcuts / folders) without reordering
-        // hits out of relevance order.
+        // Section summary as a level-2 heading (G9): browse
+        // names the group count; while searching it breaks the
+        // mixed ranked list down by section (apps / shortcuts /
+        // folders) without reordering hits out of relevance
+        // order.
         let (mut n_apps, mut n_shortcuts, mut n_folders) = (0usize, 0usize, 0usize);
         for hit in &hits {
             match hit.target {
@@ -8605,10 +8817,11 @@ impl Home {
             }
         }
         let count_label = drawer_section_summary(
-            !self.query.is_empty(),
+            searching,
             n_apps,
             n_shortcuts,
             n_folders,
+            presentation.groups.len(),
             paused_note,
         );
         div()
@@ -8760,7 +8973,7 @@ impl Home {
             self.startup_stage.min(3),
         ));
         lines.push(format!(
-            "Apps scroll: offset {:.0} (shell-owned), content {:.0}, view {:.0}, min_offset {:.0}, momentum {}",
+            "Apps scroll: offset {:.0} (shell-owned), content {:.0}, view {:.0}, min_offset {:.0}, momentum {}, {} group(s) collapsed",
             self.drawer_offset.get(),
             self.drawer_content_h.get(),
             self.drawer_view_h.get(),
@@ -8768,6 +8981,7 @@ impl Home {
             self.momentum_list
                 .map(|kind| kind.label())
                 .unwrap_or("none"),
+            self.shell_prefs.collapsed_groups.len(),
         ));
         lines.push(format!(
             "Apps pan: {} event(s), {} pan start(s), {} blocked (last: {}), last offset {:.0}->{:.0}",
@@ -11870,90 +12084,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drawer_window_at_top_renders_visible_plus_overscan() {
-        // 400 apps, 4 cols = 100 rows; 736px viewport = 8 rows.
-        let w = drawer_window(400, 4, 0.0, 736.0, DRAWER_ROW_H, 2);
-        assert_eq!(w.start, 0);
-        assert_eq!(w.top_spacer, 0.0);
-        // 8 visible + 1 partial + 2 overscan = 11 rows = 44 items.
-        assert_eq!(w.end, 44);
-        assert_eq!(w.bottom_spacer, 89.0 * DRAWER_ROW_H);
-    }
-
-    #[test]
-    fn drawer_window_mid_scroll_is_bounded_and_spacers_sum() {
-        let total = 400;
-        let w = drawer_window(total, 4, 50.0 * DRAWER_ROW_H, 736.0, DRAWER_ROW_H, 2);
-        assert_eq!(w.start, 48 * 4);
-        assert!(w.end - w.start <= 13 * 4, "window stays bounded");
-        let rendered_rows = (w.end - w.start).div_ceil(4) as f32;
-        let total_h = w.top_spacer + rendered_rows * DRAWER_ROW_H + w.bottom_spacer;
-        assert_eq!(total_h, 100.0 * DRAWER_ROW_H);
-    }
-
-    #[test]
-    fn drawer_window_clamps_stale_offset_and_empty() {
-        // Query narrowed to 8 apps while scrolled deep: last window,
-        // not blank space past the end.
-        let w = drawer_window(8, 4, 90.0 * DRAWER_ROW_H, 736.0, DRAWER_ROW_H, 2);
-        assert_eq!(w.end, 8);
-        assert_eq!(w.bottom_spacer, 0.0);
-        assert!(w.start < 8);
-        let empty = drawer_window(0, 4, 0.0, 736.0, DRAWER_ROW_H, 2);
-        assert_eq!((empty.start, empty.end), (0, 0));
-        // Partial last row.
-        let w = drawer_window(401, 4, 100.0 * DRAWER_ROW_H, 736.0, DRAWER_ROW_H, 2);
-        assert_eq!(w.end, 401);
-    }
-
-    #[test]
-    fn drawer_window_shift_tracks_exact_scroll_top() {
-        // Manual paint shift (no GPUI scroll translation, no
-        // spacers): window first row is overscan above the
-        // scroll top, shift moves the block up by the gap.
-        let w = drawer_window(400, 4, 0.0, 736.0, DRAWER_ROW_H, 2);
-        assert_eq!(w.shift_y, 0.0);
-        // Within the first rows: no overscan above, shift is
-        // exactly the scroll top.
-        let w = drawer_window(400, 4, 50.0, 736.0, DRAWER_ROW_H, 2);
-        assert_eq!(w.start, 0);
-        assert_eq!(w.shift_y, -50.0);
-        // Mid-list: first visible row 5, window starts row 3,
-        // shift = -(500 - 3*92) with row_h 92 -> use exact rows.
-        let scroll_top = 5.0 * DRAWER_ROW_H + 30.0;
-        let w = drawer_window(400, 4, scroll_top, 736.0, DRAWER_ROW_H, 2);
-        assert_eq!(w.start, 3 * 4);
-        assert_eq!(w.shift_y, -(scroll_top - 3.0 * DRAWER_ROW_H));
-        // Shift is bounded by overscan + one row, never positive.
-        assert!(w.shift_y <= 0.0 && w.shift_y >= -3.0 * DRAWER_ROW_H);
-        // Bottom: scroll top clamps to content - view, last row
-        // flush with the viewport bottom.
-        let content = 100.0 * DRAWER_ROW_H;
-        let w = drawer_window(400, 4, content, 736.0, DRAWER_ROW_H, 2);
-        assert_eq!(w.end, 400);
-        let rendered_rows = (w.end - w.start).div_ceil(4) as f32;
-        let block_bottom = w.shift_y + rendered_rows * DRAWER_ROW_H;
-        assert_eq!(block_bottom, 736.0);
-        // Content shorter than the view: no shift at all.
-        let w = drawer_window(8, 4, 500.0, 736.0, DRAWER_ROW_H, 2);
-        assert_eq!((w.start, w.end, w.shift_y), (0, 8, 0.0));
-    }
-
-    #[test]
-    fn apps_pan_sequence_drives_offset_and_window() {
-        // Simulate the root pan handler's arithmetic end to end:
-        // absolute offset from pan start, clamp from stored
-        // geometry, window follows. This is the sequence that
-        // GPUI's clamp used to reset to ~0 every frame when the
-        // spacers flex-shrank (scroll_max collapsed to ~212px).
-        let (content_h, view_h) = (100.0 * DRAWER_ROW_H, 736.0);
+    fn apps_pan_sequence_drives_offset_and_grouped_window() {
+        // Simulate the root pan handler's arithmetic end to end
+        // over grouped rows (headers + cell rows): absolute
+        // offset from pan start, clamp from stored geometry,
+        // window follows. This is the sequence that GPUI's clamp
+        // used to reset to ~0 every frame when the spacers
+        // flex-shrank (scroll_max collapsed to ~212px); grouping
+        // must not change it. Window maths itself is unit-tested
+        // in core `apps_groups`.
+        // 10 groups of header + 10 cell rows each.
+        let mut row_heights = Vec::new();
+        for _ in 0..10 {
+            row_heights.push(DRAWER_HEADER_H);
+            row_heights.extend([DRAWER_ROW_H; 10]);
+        }
+        let content_h: f32 = row_heights.iter().sum();
+        let view_h = 736.0;
         let min_offset = scroll_min_offset(content_h, view_h, 0.0);
         assert_eq!(min_offset, -(content_h - view_h));
         // Finger up 600px from the top.
         let offset = list_scroll_offset(0.0, -600.0, min_offset);
         assert_eq!(offset, -600.0);
-        let w = drawer_window(400, 4, -offset, view_h, DRAWER_ROW_H, 2);
-        assert!(w.start > 0, "window advanced past the first rows");
+        let w = apps_window(&row_heights, -offset, view_h, DRAWER_OVERSCAN_ROWS);
+        assert!(w.start_row > 0, "window advanced past the first rows");
+        assert_eq!(w.content_h, content_h);
+        assert!(w.shift_y <= 0.0);
         // Momentum continues from the released offset, including
         // a final Ended delta.
         let offset = list_scroll_offset(offset, -300.0, min_offset);
@@ -11966,8 +12122,99 @@ mod tests {
         // Bottom clamp: last window, not blank.
         let offset = list_scroll_offset(0.0, -99999.0, min_offset);
         assert_eq!(offset, min_offset);
-        let w = drawer_window(400, 4, -offset, view_h, DRAWER_ROW_H, 2);
-        assert_eq!(w.end, 400);
+        let w = apps_window(&row_heights, -offset, view_h, DRAWER_OVERSCAN_ROWS);
+        assert_eq!(w.end_row, row_heights.len());
+    }
+
+    #[test]
+    fn home_app_ids_counts_direct_and_placed_folder_items_only() {
+        let mut layout = Layout::new(GridSpec::default()).unwrap();
+        let direct = AppId::new("a.direct", "a.direct.Main", ProfileId::PERSONAL).unwrap();
+        let in_folder = AppId::new("b.foldered", "b.foldered.Main", ProfileId::PERSONAL).unwrap();
+        let orphan_item = AppId::new("c.orphan", "c.orphan.Main", ProfileId::PERSONAL).unwrap();
+        let shortcut_owner =
+            AppId::new("d.shortcut", "d.shortcut.Main", ProfileId::PERSONAL).unwrap();
+        let docked = AppId::new("e.docked", "e.docked.Main", ProfileId(10)).unwrap();
+        layout.pages[0]
+            .cells
+            .insert((0, 0), Placement::App(direct.clone()));
+        layout.pages[0]
+            .cells
+            .insert((1, 0), Placement::Folder(FolderId(1)));
+        layout.pages[0].cells.insert(
+            (2, 0),
+            Placement::Shortcut(ShortcutPlacement {
+                app: shortcut_owner.clone(),
+                shortcut_id: "new".to_string(),
+                label: "New".to_string(),
+            }),
+        );
+        layout.dock[0] = Some(Placement::App(docked.clone()));
+        layout.folders.insert(
+            FolderId(1),
+            rustyhome_core::model::Folder {
+                id: FolderId(1),
+                name: "Placed".to_string(),
+                items: vec![in_folder.clone()],
+            },
+        );
+        // Unplaced folder: its items are not on home.
+        layout.folders.insert(
+            FolderId(2),
+            rustyhome_core::model::Folder {
+                id: FolderId(2),
+                name: "Orphan".to_string(),
+                items: vec![orphan_item.clone()],
+            },
+        );
+        let home = home_app_ids(&layout);
+        assert!(home.contains(&direct));
+        assert!(home.contains(&in_folder));
+        assert!(home.contains(&docked));
+        assert!(!home.contains(&orphan_item));
+        assert!(!home.contains(&shortcut_owner));
+        assert_eq!(home.len(), 3);
+    }
+
+    #[test]
+    fn apps_profile_title_personal_letters_others_own_group() {
+        // Primary profile groups by letter, whatever its id.
+        assert_eq!(
+            apps_profile_title(ProfileId(0), Some(true), false, false, "Profile 0".into()),
+            None
+        );
+        assert_eq!(
+            apps_profile_title(ProfileId(7), Some(true), false, false, "Profile 7".into()),
+            None
+        );
+        // Non-primary: private/managed names win, else fallback.
+        assert_eq!(
+            apps_profile_title(ProfileId(12), Some(false), false, true, "Profile 12".into()),
+            Some("Private Space".to_string())
+        );
+        assert_eq!(
+            apps_profile_title(ProfileId(10), Some(false), true, false, "Profile 10".into()),
+            Some("Work profile".to_string())
+        );
+        assert_eq!(
+            apps_profile_title(
+                ProfileId(11),
+                Some(false),
+                false,
+                false,
+                "Profile 11".into()
+            ),
+            Some("Profile 11".to_string())
+        );
+        // No profile list: PERSONAL is personal, flags name rest.
+        assert_eq!(
+            apps_profile_title(ProfileId::PERSONAL, None, false, false, "Profile 0".into()),
+            None
+        );
+        assert_eq!(
+            apps_profile_title(ProfileId(10), None, true, false, "Profile 10".into()),
+            Some("Work profile".to_string())
+        );
     }
 
     #[test]
@@ -12567,17 +12814,28 @@ mod tests {
     #[test]
     fn shell_prefs_round_trip_and_defaults() {
         // Default is motion as before (G15 setting, opt-in);
-        // Settings icons are on by default.
+        // Settings icons are on by default; no group collapsed.
         assert!(!ShellPrefs::default().reduce_motion);
         assert!(ShellPrefs::default().settings_icons);
+        assert!(ShellPrefs::default().collapsed_groups.is_empty());
         let prefs = ShellPrefs {
             reduce_motion: true,
             settings_icons: false,
+            collapsed_groups: [
+                AppsGroupKey::Home,
+                AppsGroupKey::Letter('a'),
+                AppsGroupKey::Letter('#'),
+                AppsGroupKey::Profile(ProfileId(10)),
+            ]
+            .into_iter()
+            .collect(),
         };
         assert_eq!(ShellPrefs::decode(&prefs.encode()), prefs);
         assert!(ShellPrefs::decode("reduce_motion=true\n").reduce_motion);
-        // Old files without the key keep icons on.
-        assert!(ShellPrefs::decode("reduce_motion=1\n").settings_icons);
+        // Old files without the keys keep icons on, all expanded.
+        let old = ShellPrefs::decode("reduce_motion=1\n");
+        assert!(old.settings_icons);
+        assert!(old.collapsed_groups.is_empty());
         assert!(!ShellPrefs::decode("settings_icons=0\n").settings_icons);
         // Unknown keys/values keep defaults, never guess.
         assert!(!ShellPrefs::decode("future=1\nreduce_motion=bogus\n").reduce_motion);
@@ -12585,21 +12843,54 @@ mod tests {
     }
 
     #[test]
-    fn drawer_section_summary_breaks_down_sections() {
-        assert_eq!(
-            drawer_section_summary(false, 42, 0, 0, ""),
-            "42 apps · long-press for options"
+    fn shell_prefs_collapsed_groups_decode_defensively() {
+        // Duplicates collapse; malformed/foreign ids drop.
+        let prefs = ShellPrefs::decode(
+            "collapsed_group=home\ncollapsed_group=home\n\
+             collapsed_group=letter-62\ncollapsed_group=bogus\n\
+             collapsed_group=profile--1\ncollapsed_group=search-apps\n",
         );
         assert_eq!(
-            drawer_section_summary(true, 5, 2, 1, ""),
+            prefs.collapsed_groups,
+            [AppsGroupKey::Home, AppsGroupKey::Letter('b')]
+                .into_iter()
+                .collect()
+        );
+        // A hostile file cannot grow the set past the cap.
+        let mut text = String::new();
+        for profile in 0..(MAX_COLLAPSED_GROUPS + 50) {
+            text.push_str(&format!("collapsed_group=profile-{profile}\n"));
+        }
+        assert_eq!(
+            ShellPrefs::decode(&text).collapsed_groups.len(),
+            MAX_COLLAPSED_GROUPS
+        );
+    }
+
+    #[test]
+    fn drawer_section_summary_breaks_down_sections() {
+        // Browse names the group count and collapse affordance.
+        assert_eq!(
+            drawer_section_summary(false, 42, 0, 0, 9, ""),
+            "42 apps in 9 groups · tap a group to collapse"
+        );
+        // A single group needs no group chrome in the summary.
+        assert_eq!(
+            drawer_section_summary(false, 3, 0, 0, 1, ""),
+            "3 apps · long-press for options"
+        );
+        // Search is flat: groups never mentioned, breakdown by
+        // kind instead.
+        assert_eq!(
+            drawer_section_summary(true, 5, 2, 1, 0, ""),
             "8 results · 5 apps, 2 shortcuts, 1 folder"
         );
         // Zero sections omitted; singulars handled.
         assert_eq!(
-            drawer_section_summary(true, 1, 0, 0, " · a profile is paused"),
+            drawer_section_summary(true, 1, 0, 0, 0, " · a profile is paused"),
             "1 result · 1 app · a profile is paused"
         );
-        assert_eq!(drawer_section_summary(true, 0, 0, 0, ""), "No results");
+        assert_eq!(drawer_section_summary(true, 0, 0, 0, 0, ""), "No results");
     }
 
     #[test]
