@@ -1168,6 +1168,38 @@ mod android_impl {
         }
     }
 
+    /// Copy diagnostics text to the clipboard via
+    /// `WidgetBridge.copyDiagnostics`. User-initiated only (the
+    /// Settings button); nothing leaves the device.
+    pub fn copy_diagnostics(text: &str) -> Result<(), String> {
+        let raw = call_class_string_activity_str(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("copyDiagnostics"),
+            text,
+        )?;
+        if raw == "ok" {
+            Ok(())
+        } else {
+            Err(raw)
+        }
+    }
+
+    /// Share diagnostics text via the system chooser
+    /// (`WidgetBridge.shareDiagnostics`, ACTION_SEND). The user
+    /// picks the destination; rustyhome has no network.
+    pub fn share_diagnostics(text: &str) -> Result<(), String> {
+        let raw = call_class_string_activity_str(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("shareDiagnostics"),
+            text,
+        )?;
+        if raw == "ok" {
+            Ok(())
+        } else {
+            Err(raw)
+        }
+    }
+
     /// Answer a pending agent request (see the `agent_request`
     /// platform event) with response JSON, via
     /// `AgentBridge.respond`. Returns false when the reqId is
@@ -1561,6 +1593,12 @@ mod stub {
     pub fn delete_widget(_id: i32) {}
     pub fn widget_diagnostics() -> String {
         "widget_diagnostics unavailable: not Android\n".to_string()
+    }
+    pub fn copy_diagnostics(_text: &str) -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn share_diagnostics(_text: &str) -> Result<(), String> {
+        Err("not Android".into())
     }
     pub fn agent_respond(_req_id: &str, _json: &str) -> bool {
         false

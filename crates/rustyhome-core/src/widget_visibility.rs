@@ -26,6 +26,15 @@
 //! Loaded state is therefore reversible in both directions and
 //! never survives an error, a refresh, a repair, a removal, or a
 //! layout replacement.
+//!
+//! Panel-window round (post-0.9.0): verification was necessary but
+//! not sufficient — the bridge probed a view hierarchy inside the
+//! NativeActivity window, whose surface GPUI owns via
+//! `Window.takeSurface()`, so that hierarchy never drew at all and
+//! "verified visible" widgets were invisible. Widgets now live in
+//! per-widget `TYPE_APPLICATION_PANEL` sub-windows, and the probe
+//! additionally requires that panel window to be added
+//! ([`WidgetStage::PanelNotAdded`]) before anything may verify.
 
 use std::collections::{HashMap, HashSet};
 
@@ -37,8 +46,12 @@ pub struct NativeWidgetProbe {
     /// (home screen, current page, profile unlocked, no modal).
     /// `false` is intentional hiding, not a failure.
     pub desired_visible: bool,
-    /// Host view's parent is the overlay layer.
+    /// Host view's parent is its panel-window container.
     pub parent_is_layer: bool,
+    /// The widget's panel sub-window is added to the
+    /// WindowManager. Without it the view tree exists but has no
+    /// drawing surface of its own (the takeSurface bug).
+    pub panel_window_added: bool,
     /// `View.isAttachedToWindow()`.
     pub attached: bool,
     /// Host view visibility is `VISIBLE`.
@@ -73,10 +86,14 @@ pub enum WidgetStage {
     /// Children exist but none visibly shows content (empty or
     /// transparent provider layout).
     ViewsNoContent,
-    /// Host view is not in the overlay layer (overlay removal /
-    /// failed re-parenting).
+    /// Host view is not in its panel container (removal / failed
+    /// re-parenting).
     ViewNotInLayer,
-    /// In the layer but not attached to the window.
+    /// In its container, but the panel sub-window is not added
+    /// (no window token yet, WindowManager refused, activity
+    /// recreating): no surface, no pixels.
+    PanelNotAdded,
+    /// Panel added but the view is not attached to the window.
     ViewDetached,
     /// Host or window visibility is not `VISIBLE` while the shell
     /// wants the widget shown.
@@ -98,6 +115,7 @@ impl WidgetStage {
             WidgetStage::ViewsEmpty => "views_empty",
             WidgetStage::ViewsNoContent => "views_no_content",
             WidgetStage::ViewNotInLayer => "view_not_in_layer",
+            WidgetStage::PanelNotAdded => "panel_not_added",
             WidgetStage::ViewDetached => "view_detached",
             WidgetStage::ViewInvisible => "view_invisible",
             WidgetStage::ViewTransparent => "view_transparent",
@@ -132,6 +150,9 @@ pub fn assess_probe(probe: &NativeWidgetProbe) -> WidgetStage {
     }
     if !probe.parent_is_layer {
         return WidgetStage::ViewNotInLayer;
+    }
+    if !probe.panel_window_added {
+        return WidgetStage::PanelNotAdded;
     }
     if !probe.attached {
         return WidgetStage::ViewDetached;
@@ -235,6 +256,7 @@ mod tests {
         NativeWidgetProbe {
             desired_visible: true,
             parent_is_layer: true,
+            panel_window_added: true,
             attached: true,
             host_visible: true,
             window_visible: true,
@@ -273,6 +295,13 @@ mod tests {
                     ..good_probe()
                 },
                 WidgetStage::ViewNotInLayer,
+            ),
+            (
+                NativeWidgetProbe {
+                    panel_window_added: false,
+                    ..good_probe()
+                },
+                WidgetStage::PanelNotAdded,
             ),
             (
                 NativeWidgetProbe {
@@ -335,6 +364,28 @@ mod tests {
             ..good_probe()
         };
         assert_ne!(assess_probe(&probe), WidgetStage::VerifiedVisible);
+    }
+
+    #[test]
+    fn perfect_view_tree_without_panel_window_never_verifies() {
+        // Regression for the takeSurface bug (0.2.0-0.9.0): a host
+        // view inside the NativeActivity window could be attached,
+        // measured, visible and full of content — every probe fact
+        // green — and still draw nothing, because GPUI owns that
+        // window's surface. Only the panel sub-window gives the
+        // widget a surface; without it, placeholder stays.
+        let probe = NativeWidgetProbe {
+            panel_window_added: false,
+            ..good_probe()
+        };
+        let stage = assess_probe(&probe);
+        assert_eq!(stage, WidgetStage::PanelNotAdded);
+        assert_eq!(stage.token(), "panel_not_added");
+        assert!(stage.is_failure());
+        let mut tracker = WidgetVisibilityTracker::new();
+        tracker.on_unloaded(7, stage.token());
+        assert!(tracker.placeholder_visible(7));
+        assert_eq!(tracker.stage(7), Some("panel_not_added"));
     }
 
     #[test]

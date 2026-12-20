@@ -166,6 +166,24 @@ space.
 | N5 | Add **rustyhome test widget**, then open/close Apps, switch pages away and back, lock/unlock | Test widget content returns each time (or placeholder with stage, never blank) |
 | N6 | If any step shows blank space: Settings → diagnostics, copy the `widget id=… stage=… verified=… content_count=… child_count=… attached=… parent_is_layer=… measured=… last_reported=…` line | — (evidence, not pass/fail) |
 
+## Part 1e — widget panel windows (post-0.9.0, takeSurface fix)
+
+Root cause found: NativeActivity takes the window surface for
+GPUI, so views inside the activity window never drew — widgets
+were measured/laid out but had no pixels. Widgets now live in
+per-widget panel sub-windows (docs/WIDGET-PANELS.md). This is the
+first build where widget content can physically appear.
+
+| # | Exact steps | PASS looks like |
+|---|---|---|
+| P1 | Look at the home screen (existing PV widget, no re-add) | Real PV content in its rect, or placeholder with exact `stage=… id=…` — never blank |
+| P2 | Add **rustyhome test widget** | "rustyhome test widget, id=…, time" visible; tap it (time updates / provider tap), long-press it (widget menu) |
+| P3 | Swipe pages left/right past the widget; open Apps, Settings, a menu; close them | Widget moves with its page / hides under surfaces, returns after; never floats over Apps/Settings/menus |
+| P4 | Long-press widget → Move/resize (editor) | Editor frame + handles visible over the widget; drag moves/resizes; Done applies |
+| P5 | Tap empty home space, swipe up/down/left/right starting outside the widget; then starting on the widget | Outside: shell gestures work. On widget: widget gets the touch (no page swipe) |
+| P6 | Lock/unlock, HOME from another app, force-stop + reopen | Widget content returns each time |
+| P7 | If anything fails: Settings → diagnostics → **Copy diagnostics** (or Share…) and send the text + placeholder exact text + device/Android version | — (evidence; includes `panels_added=`, `panel_added=`, `stage=`, `provider_info=`) |
+
 ## Part 2 — Widgets (W)
 
 Use a simple, known-good widget first (e.g. a clock), then the one
