@@ -599,6 +599,16 @@ const DOCK_H: f32 = 96.0;
 /// together instead of the cards covering the first grid row.
 const AGENT_CARDS_H: f32 = 184.0;
 const LONG_PRESS_MS: u128 = 450;
+/// Second-swipe confirm window for screen creation; equals
+/// the status toast lifetime so the hint is visible for
+/// exactly as long as it can be confirmed.
+const CREATE_SCREEN_HINT_WINDOW: Duration = Duration::from_secs(4);
+
+/// True when a swipe past the last screen confirms creation:
+/// a hint was shown and has not yet expired.
+fn create_screen_confirm(hint_until: Option<Instant>, now: Instant) -> bool {
+    matches!(hint_until, Some(until) if now < until)
+}
 /// Drawer cell height; also the virtualization cell-row height.
 const DRAWER_ROW_H: f32 = 92.0;
 /// Apps group header height (48dp touch target, audit G7).
@@ -1956,6 +1966,11 @@ pub struct Home {
     page_offset: f32,
     status: String,
     status_at: Instant,
+    /// Two-swipe screen creation (owner feedback 2026-12-20):
+    /// first swipe past the last screen shows the hint and arms
+    /// this deadline; a second swipe before it expires creates
+    /// the screen. Matches the 4 s status toast lifetime.
+    create_screen_hint_until: Option<Instant>,
     home_held: bool,
     onboarding_dismissed: bool,
     insets: platform::Insets,
@@ -1984,6 +1999,14 @@ pub struct Home {
     badge_access: bool,
     widget_providers: Vec<platform::WidgetProvider>,
     provider_icons: HashMap<String, Arc<RenderImage>>,
+    /// Picker perf (0.10.1): provider list + decoded icons are
+    /// cached across opens; opening shows the page instantly
+    /// (skeleton when stale) and the load runs on the next poll
+    /// tick, after first paint. Enumeration + per-provider
+    /// icon rendering used to block the open for ages.
+    widget_providers_at: Option<Instant>,
+    widget_providers_loading: bool,
+    widget_picker_load_ms: Option<u128>,
     pending_widget: Option<(i32, platform::WidgetProvider)>,
     pending_pin_widget: bool,
     widget_menu: Option<i32>,
@@ -2413,6 +2436,7 @@ impl Home {
             page_offset: 0.0,
             status: String::new(),
             status_at: Instant::now(),
+            create_screen_hint_until: None,
             home_held: platform::is_home_role_held(),
             onboarding_dismissed,
             insets: platform::safe_area(),
@@ -2433,6 +2457,9 @@ impl Home {
             badges: BadgeCounts::new(),
             badge_access: platform::notification_access_enabled(),
             widget_providers: Vec::new(),
+            widget_providers_at: None,
+            widget_providers_loading: false,
+            widget_picker_load_ms: None,
             provider_icons: HashMap::new(),
             pending_widget: None,
             pending_pin_widget: false,
@@ -4284,6 +4311,9 @@ impl Home {
     }
 
     fn set_page(&mut self, page: usize) {
+        // Leaving the last screen disarms a pending
+        // create-screen confirm.
+        self.create_screen_hint_until = None;
         if page < self.layout.pages.len() && page != self.page {
             self.close_widget_editor();
             self.page = page;
@@ -4295,26 +4325,37 @@ impl Home {
     }
 
     /// Swipe/gesture to the next screen. Past the last screen
-    /// NO screen is created automatically (owner feedback
-    /// 2026-12-18): a transient hint says how to create one,
-    /// and creation stays explicit (+ button / home options).
+    /// creation is a two-swipe confirm (owner feedback
+    /// 2026-12-18, refined 2026-12-20): the first swipe shows
+    /// "Swipe right again to create a new screen" and arms a
+    /// 4 s window; moving right one more time inside the
+    /// window creates the screen, navigates to it, and shows
+    /// "Screen created". An expired hint re-arms instead of
+    /// creating. + button / home options still create directly.
     fn next_page_or_hint(&mut self) {
         if self.page + 1 < self.layout.pages.len() {
+            self.create_screen_hint_until = None;
             let next = self.page + 1;
             self.set_page(next);
+        } else if create_screen_confirm(self.create_screen_hint_until, Instant::now()) {
+            self.create_screen_hint_until = None;
+            self.diag("next-page at last screen: second swipe, screen created".into());
+            self.add_page();
         } else {
-            self.diag("next-page at last screen: hint shown, no screen created".into());
-            self.set_status("Last screen — swipe right / tap + to create a new screen");
+            self.create_screen_hint_until = Some(Instant::now() + CREATE_SCREEN_HINT_WINDOW);
+            self.diag("next-page at last screen: hint shown, awaiting second swipe".into());
+            self.set_status("Swipe right again to create a new screen");
         }
     }
 
     fn add_page(&mut self) {
+        self.create_screen_hint_until = None;
         let page = self.layout.add_page();
         self.page = page;
         self.save();
         self.sync_wallpaper_offset();
         self.set_status(format!(
-            "Screen {} of {}",
+            "Screen created — screen {} of {}",
             page + 1,
             self.layout.pages.len()
         ));
@@ -4478,6 +4519,13 @@ impl Home {
     }
 
     fn poll_platform(&mut self) -> bool {
+        // Deferred widget-picker load: the page (skeleton or
+        // cached list) painted first; enumeration runs here.
+        if self.widget_providers_loading {
+            self.widget_providers_loading = false;
+            self.load_widget_providers();
+            return true;
+        }
         // Periodic force-resync (10s): if the Activity/surface
         // was recreated or the wallpaper picker reset system
         // state while this entity survived, deduped specs would
@@ -6055,23 +6103,48 @@ impl Home {
         }
     }
 
-    /// Open the widget picker with a fresh filter.
+    /// Open the widget picker with a fresh filter. Instant:
+    /// a fresh cached list renders immediately; a stale/empty
+    /// cache shows the skeleton and loads on the next poll
+    /// tick (after first paint), never blocking the open.
     fn open_widgets(&mut self) {
-        self.load_widget_providers();
         self.query.clear();
         self.search_focused = false;
         self.widgets_scroll.set_offset(point(px(0.0), px(0.0)));
         self.screen = Screen::Widgets;
+        let fresh = self
+            .widget_providers_at
+            .map(|at| at.elapsed() < Duration::from_secs(300))
+            .unwrap_or(false);
+        if !fresh {
+            self.widget_providers_loading = true;
+        }
     }
 
     fn load_widget_providers(&mut self) {
+        let started = Instant::now();
         self.widget_providers = platform::list_widget_providers();
-        self.provider_icons.clear();
+        // Keep already-decoded icons; decode only new keys.
+        let keys: std::collections::HashSet<&str> = self
+            .widget_providers
+            .iter()
+            .map(|p| p.key.as_str())
+            .collect();
+        self.provider_icons.retain(|k, _| keys.contains(k.as_str()));
         for provider in &self.widget_providers {
-            if let Some(icon) = decode_icon(&provider.icon_png) {
-                self.provider_icons.insert(provider.key.clone(), icon);
+            if !self.provider_icons.contains_key(&provider.key) {
+                if let Some(icon) = decode_icon(&provider.icon_png) {
+                    self.provider_icons.insert(provider.key.clone(), icon);
+                }
             }
         }
+        self.widget_providers_at = Some(Instant::now());
+        self.widget_picker_load_ms = Some(started.elapsed().as_millis());
+        self.diag(format!(
+            "widget picker loaded {} provider(s) in {}ms",
+            self.widget_providers.len(),
+            started.elapsed().as_millis()
+        ));
     }
 
     fn widget_span(provider: &platform::WidgetProvider, grid: GridSpec) -> (u8, u8) {
@@ -8855,7 +8928,7 @@ impl Home {
     /// Display only — never logged, persisted, or exported.
     fn diagnostics_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        lines.push("rustyhome 0.10.0 (versionCode 1000)".to_string());
+        lines.push("rustyhome 0.10.1 (versionCode 1001)".to_string());
         lines.push(format!(
             "Gestures: swipe up = {}, swipe down = {}, double-tap empty = {}, long-press empty = {}",
             self.gestures.swipe_up.label(),
@@ -8910,10 +8983,13 @@ impl Home {
             .filter(|w| w.page == self.page && !self.profile_is_locked(w.profile))
             .count();
         lines.push(format!(
-            "Widgets: {} placed, {} on this page, {} provider(s) loaded, pending bind {}, menu {}, editor {}, {} overlay sync(s), last sync {}",
+            "Widgets: {} placed, {} on this page, {} provider(s) loaded (picker load {}), pending bind {}, menu {}, editor {}, {} overlay sync(s), last sync {}",
             self.layout.widgets.len(),
             visible_widgets,
             self.widget_providers.len(),
+            self.widget_picker_load_ms
+                .map(|ms| format!("{ms}ms"))
+                .unwrap_or_else(|| "never".into()),
             self.pending_widget
                 .as_ref()
                 .map(|(id, _)| id.to_string())
@@ -10019,7 +10095,14 @@ impl Home {
                 .text_xs()
                 .text_color(rgb(0xd0d0d0)),
             );
-        if self.widget_providers.is_empty() {
+        if self.widget_providers_loading && self.widget_providers.is_empty() {
+            col = col.child(
+                self.label_node("widgets-loading", "Loading widgets…".into())
+                    .py_8()
+                    .text_center()
+                    .text_color(rgb(0xd8d8d8)),
+            );
+        } else if self.widget_providers.is_empty() {
             col = col.child(
                 self.label_node("widgets-empty", "No widget providers found".into())
                     .py_8()
@@ -10046,7 +10129,10 @@ impl Home {
                     },
                 ));
         }
-        for provider in providers {
+        // Render cap: painting hundreds of rows (each with an
+        // image) is what made the page crawl; search narrows.
+        let total_providers = providers.len();
+        for provider in providers.into_iter().take(60) {
             let (span_cols, span_rows) = Self::widget_span(provider, self.layout.grid);
             let label = format!(
                 "{} · {}×{} · {}",
@@ -10087,6 +10173,17 @@ impl Home {
                 }
                 cx.notify();
             })));
+        }
+        let mut col = col;
+        if total_providers > 60 {
+            col = col.child(
+                self.label_node(
+                    "widgets-more",
+                    format!("Showing first 60 of {total_providers} — search to narrow"),
+                )
+                .text_xs()
+                .text_color(rgb(0xd0d0d0)),
+            );
         }
         let col = col.child(self.chip("widgets-close", "Back".into(), cx, |this, _cx| {
             this.query.clear();
@@ -12125,6 +12222,27 @@ fn android_main(app: android_activity::AndroidApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_screen_two_swipe_confirm_window() {
+        let t0 = Instant::now();
+        // First swipe past the last screen: no hint armed yet,
+        // so it shows the hint instead of creating.
+        assert!(!create_screen_confirm(None, t0));
+        // Second swipe inside the window confirms creation.
+        let until = t0 + CREATE_SCREEN_HINT_WINDOW;
+        assert!(create_screen_confirm(Some(until), t0));
+        assert!(create_screen_confirm(
+            Some(until),
+            t0 + CREATE_SCREEN_HINT_WINDOW - Duration::from_millis(1)
+        ));
+        // At/after expiry the hint re-arms; no creation.
+        assert!(!create_screen_confirm(Some(until), until));
+        assert!(!create_screen_confirm(
+            Some(until),
+            until + Duration::from_secs(1)
+        ));
+    }
 
     #[test]
     fn apps_pan_sequence_drives_offset_and_grouped_window() {

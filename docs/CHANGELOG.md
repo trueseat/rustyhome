@@ -6,6 +6,35 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
+## [0.10.1] — 2026-12-20 (versionCode 1001)
+
+Owner feedback: creating a screen by moving right should still
+be possible — first move shows the message, moving right one
+more time creates the screen and shows that it was created.
+
+### Changed
+
+- Two-swipe screen creation: swiping past the last screen
+  shows "Swipe right again to create a new screen" and arms a
+  4 s confirm window (the toast lifetime); a second swipe
+  inside the window creates the screen, navigates to it, and
+  shows "Screen created — screen N of M". An expired hint
+  re-arms instead of creating; leaving the last screen
+  disarms it. The + button and home options still create
+  directly, with the same "Screen created" message.
+  Not device-verified yet.
+- Add-widget page performance: opening no longer blocks on
+  provider enumeration. Root cause: every open enumerated all
+  profiles and, per provider, loaded its preview image
+  cross-package, rendered + PNG-encoded + base64'd it, then
+  Rust decoded every icon and painted every row. Now: Java
+  provider cache (5 min, profile/lock fingerprint, background
+  prewarm at attach), icon-only at 64px/160dpi instead of
+  preview images, shell cache across opens, instant open with
+  "Loading widgets…" skeleton + deferred load after first
+  paint, rendered rows capped at 60 (search narrows), picker
+  load timing in diagnostics. Not device-verified yet.
+
 ## [0.10.0] — 2026-12-20 (versionCode 1000)
 
 Owner's 0.9.0 device report: "In apps can we add groups and

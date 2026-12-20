@@ -181,8 +181,16 @@ public final class WidgetBridge {
     private static final int RC_EXPORT_ZIP = 7105;
     private static final int RC_IMPORT_ZIP = 7106;
 
-    private static final int PREVIEW_MAX_PX = 96;
-    private static final int PREVIEW_DENSITY_DPI = 320;
+    // Picker icon only (0.10.1 perf): loadPreviewImage per
+    // provider was cross-package resource loading + bitmap
+    // render + PNG + base64 for every provider on every open.
+    private static final int PREVIEW_MAX_PX = 64;
+    private static final int PREVIEW_DENSITY_DPI = 160;
+    private static final long PROVIDER_CACHE_TTL_MS = 5 * 60 * 1000;
+    private static String providerCache;
+    private static String providerCacheFingerprint;
+    private static long providerCacheAtMs;
+    private static boolean providerPrewarmStarted;
     private static final int MAX_IMPORT_BYTES = 4 * 1024 * 1024;
 
     // Backup ZIP caps (hostile-file guard; a layout backup is small).
@@ -1284,6 +1292,7 @@ public final class WidgetBridge {
      * resume) so the provider's first update is never missed.
      */
     public static void attach(Activity activity) {
+        prewarmProviders(activity);
         ensureHost(activity);
         ensureListening(activity);
         lastActivity = new WeakReference<>(activity);
@@ -1940,20 +1949,51 @@ public final class WidgetBridge {
     }
 
     private static String previewBase64(Activity activity, AppWidgetProviderInfo info) {
-        Drawable drawable = null;
+        // Icon only: preview images are the expensive part
+        // (cross-package drawable load + render + PNG encode
+        // per provider) and the picker row shows a 40dp icon.
         try {
-            drawable = info.loadPreviewImage(activity, PREVIEW_DENSITY_DPI);
+            return renderDrawableBase64(
+                    info.loadIcon(activity, PREVIEW_DENSITY_DPI), PREVIEW_MAX_PX);
         } catch (Exception e) {
-            // fall through to icon
+            return "";
         }
-        if (drawable == null) {
-            try {
-                drawable = info.loadIcon(activity, PREVIEW_DENSITY_DPI);
-            } catch (Exception e) {
-                return "";
+    }
+
+    /** Cheap profile/lock fingerprint so a cached provider list
+     *  is never served after a profile locks (its labels would
+     *  reveal that profile's apps) or profiles change. */
+    private static String providerFingerprint(Activity activity) {
+        try {
+            LauncherApps launcherApps = (LauncherApps)
+                    activity.getSystemService(Context.LAUNCHER_APPS_SERVICE);
+            if (launcherApps == null) return "";
+            UserManager um = userManager(activity);
+            StringBuilder sb = new StringBuilder();
+            for (UserHandle profile : launcherApps.getProfiles()) {
+                sb.append(serialFor(um, profile)).append(':')
+                        .append(LauncherBridge.isLockedProfile(activity, launcherApps, profile)
+                                ? '1' : '0')
+                        .append(';');
             }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
         }
-        return renderDrawableBase64(drawable, PREVIEW_MAX_PX);
+    }
+
+    /** Warm the provider cache off the UI thread at attach so
+     *  the first picker open is a cache hit. */
+    private static void prewarmProviders(final Activity activity) {
+        synchronized (WidgetBridge.class) {
+            if (providerPrewarmStarted) return;
+            providerPrewarmStarted = true;
+        }
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try { listProviders(activity); } catch (Exception ignored) {}
+            }
+        }, "rustyhome-widget-providers").start();
     }
 
     // ---- provider enumeration ---------------------------------------------
@@ -1977,6 +2017,17 @@ public final class WidgetBridge {
      * doc for the wire format.
      */
     public static String listProviders(Activity activity) {
+        long startedMs = System.currentTimeMillis();
+        String fingerprint = providerFingerprint(activity);
+        synchronized (WidgetBridge.class) {
+            if (providerCache != null
+                    && fingerprint.equals(providerCacheFingerprint)
+                    && startedMs - providerCacheAtMs < PROVIDER_CACHE_TTL_MS) {
+                recordDiag("picker", "providers cache hit ms="
+                        + (System.currentTimeMillis() - startedMs));
+                return providerCache;
+            }
+        }
         setPendingStage("picker");
         LauncherApps launcherApps =
                 (LauncherApps) activity.getSystemService(Context.LAUNCHER_APPS_SERVICE);
@@ -2026,8 +2077,15 @@ public final class WidgetBridge {
         for (ProviderRow row : rows) {
             sb.append(row.line).append('\n');
         }
-        recordDiag("picker", "providers=" + rows.size());
-        return sb.toString();
+        String result = sb.toString();
+        synchronized (WidgetBridge.class) {
+            providerCache = result;
+            providerCacheFingerprint = fingerprint;
+            providerCacheAtMs = System.currentTimeMillis();
+        }
+        recordDiag("picker", "providers=" + rows.size()
+                + " cache miss ms=" + (System.currentTimeMillis() - startedMs));
+        return result;
     }
 
     /** Provider/size fields for a bound widget id; "" if unknown. */

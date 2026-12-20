@@ -184,6 +184,16 @@ first build where widget content can physically appear.
 | P6 | Lock/unlock, HOME from another app, force-stop + reopen | Widget content returns each time |
 | P7 | If anything fails: Settings → diagnostics → **Copy diagnostics** (or Share…) and send the text + placeholder exact text + device/Android version | — (evidence; includes `panels_added=`, `panel_added=`, `stage=`, `provider_info=`) |
 
+## Part 1f — two-swipe screen creation (0.10.1)
+
+| # | Exact steps | PASS looks like |
+|---|---|---|
+| S1 | Go to the last screen, swipe to move right past it once | Message "Swipe right again to create a new screen"; no new screen yet (page dots unchanged) |
+| S2 | Immediately swipe right one more time | New empty screen created and shown; message "Screen created — screen N of M"; page dots +1 |
+| S3 | On the new last screen, swipe right once, wait >4 s for the message to disappear, swipe right again | Hint shows again; still no new screen (expired hint re-arms, does not create) |
+| S4 | Tap **+** / home options → add screen | Screen created directly with the same "Screen created" message |
+| S5 | Open **Add widget** (first time after reboot, then again) | Page appears immediately (skeleton or list), list fills in; second open is instant from cache. Diagnostics shows picker load ms |
+
 ## Part 2 — Widgets (W)
 
 Use a simple, known-good widget first (e.g. a clock), then the one
