@@ -519,6 +519,16 @@ pub const SETTINGS_PAGES: &[&str] = &[
     "battery",
     "sound",
     "location",
+    "mobile-network",
+    "storage",
+    "notifications",
+    "wallpaper",
+    "accessibility",
+    "privacy",
+    "security",
+    "date-time",
+    "language",
+    "about",
     "main",
 ];
 

@@ -76,8 +76,9 @@ Android side (no AndroidX, no network stack).
 
 - `android:allowBackup="false"`: no cloud backup, no device-to-device
   transfer by default. Layout export/import is a local file (JSON,
-  or a ZIP container since 0.3.0) the user controls via the system
-  file picker — format and exclusions in
+  ZIP since 0.3.0, or passphrase-encrypted `.rhb` since 0.11.0 —
+  AES-256-GCM/PBKDF2, passphrase never stored) the user controls
+  via the system file picker or a chosen auto-backup folder — format and exclusions in
   [BACKUP-FORMAT.md](BACKUP-FORMAT.md). Badge counts, history,
   logs, and diagnostics are never in an export.
 - Work-profile / Private Space apps are handled per profile. The

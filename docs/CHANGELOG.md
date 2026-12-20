@@ -6,43 +6,54 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
-## [Unreleased] — shell UI (track C, draft)
+## [0.11.0] — 2026-12-20 (versionCode 1100)
+
+Owner batch: search actions, gesture actions, quick access
+menu, encrypted backup sync, Settings polish with diagnostics
+as a sub-screen, missing-icon fixes, performance for old
+devices. Not device-verified yet.
 
 ### Added
 
-- Quick menu: a fast popup grid of pinned actions (calculator,
-  torch, camera, Settings, search by default), opened from the
-  new Quick menu icon in Apps/home, Home options, Settings, or
-  a configurable gesture slot (Settings → Gestures & quick
-  menu; while chosen, that gesture opens the quick menu instead
-  of its usual action). Long-press a pin to remove it; pin apps
-  from their long-press menu in Apps. Pins are stored on-device
-  only. Torch and any calculator/camera app that is not
-  installed are placeholders until the platform bridge commands
-  land (`quick_torch`, `quick_camera`, `quick_calculator`).
-- Apps search actions: calculations (`2+3*4`) and unit
-  conversions (`5 km to mi`, `100f to c`) show a result card at
-  the top of Apps search (tap copies the result); `timer 5m`,
-  `alarm 7:30`, `settings gestures`, `search …` and `torch`
-  show action rows. Timer/alarm/web-search dispatch bridge
-  commands (`set_timer:`, `set_alarm:`, `web_search:`) that are
-  placeholders in this build. Ordinary app search is unchanged.
-- Low-end mode (Settings → Performance): flat scrims, no popup
-  shadows, no page-slide/wallpaper parallax, smaller icons.
-  Manual toggle, with a hint row when measured frame times look
-  slow; never enabled silently. Stored on-device only.
+- Apps search actions: calculator (safe parser, tap copies),
+  local unit conversions, `timer 5m` / `alarm 7:30` (clock app
+  intents), system settings keywords (`wifi`, `battery`, …),
+  `call <number>` / `message <number>` (dialer/messenger
+  prefilled on tap, nothing sent), `search …` web search in
+  the browser on tap only. Offline, early-reject, ordinary app
+  search unchanged. No contacts access, no new permissions.
+- Quick access menu: instant popup of pinned actions
+  (calculator, torch, camera, Settings, search by default),
+  Quick menu icon, Home options, configurable gesture
+  (double-tap empty space by default), long-press pin to
+  remove, pin apps from Apps long-press. Pins on-device only.
+- Gesture actions: Quick access, Search, Torch, Camera,
+  Calculator, Sleep (honestly unsupported without device
+  admin/accessibility) added to every gesture slot; edge
+  swipes from left/right configurable (default Quick access)
+  and recognised; two-finger slots configurable but GPUI's
+  recognizer does not report finger count yet, so they do
+  not fire — labelled in Settings.
+- Encrypted backup sync: export/import `.rhb`
+  (AES-256-GCM, PBKDF2-HMAC-SHA256 600k, random salt/IV,
+  versioned header, passphrase never stored), auto-backup
+  folder via SAF with persisted grant and one-tap encrypted
+  write (newest 5 kept). No cloud, no INTERNET; only
+  ciphertext reaches the chosen folder. Auto-backup is
+  user-triggered because the passphrase is never stored.
+- Low-end mode (Settings → Performance): flat scrims, no
+  shadows/page-slide/parallax, smaller icons; manual toggle
+  plus slow-frame hint, never silent. Icon rendering capped
+  (256px) and adaptive/themed/masked icons audited.
 
 ### Changed
 
-- Settings reorganised into friendlier sections (Home screen,
-  Accessibility, Performance, Gestures & quick menu, Widgets
-  badges & icons, Apps & search, Backup & system, Agent
-  access, Profiles), keeping section/row icons and Settings
-  search. All diagnostics moved out of main Settings into a
-  Diagnostics sub-screen behind the single "Diagnostics" row;
-  Back returns to Settings.
-- Missing or invalid app/widget icons now render a coloured
-  initial-letter tile instead of a blank/translucent ghost.
+- Settings reorganised into friendlier sections with icons
+  and search; all debug/diagnostics moved to a Diagnostics
+  sub-screen behind one Settings row, Back returns.
+- Missing/invalid icons render a coloured initial-letter
+  tile instead of blank/ghost; icon cache keys can carry
+  pack/theme versions for invalidation.
 
 ## [0.10.3] — 2026-12-20 (versionCode 1003)
 

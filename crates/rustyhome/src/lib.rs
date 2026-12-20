@@ -831,6 +831,13 @@ enum Screen {
     OverridePicker,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackupPassMode {
+    Export,
+    Import,
+    AutoBackupNow,
+}
+
 #[derive(Clone, Copy)]
 enum Source {
     Home(Loc),
@@ -1311,6 +1318,52 @@ fn search_actions(query: &str) -> Vec<SearchAction> {
                         command: format!("web_search:{term}"),
                     });
                 }
+                break;
+            }
+        }
+    }
+    // Core-detected actions shell keywords don't cover:
+    // call/message with a number, system settings keywords
+    // (wifi, battery, ... incl. Polish). Name targets are not
+    // resolved (no contacts access) and produce no row.
+    if actions.is_empty() {
+        for detected in rustyhome_core::detect_search_actions(q) {
+            use rustyhome_core::search_actions::{ContactTarget, SearchAction as CoreAction};
+            let row = match detected {
+                CoreAction::Call {
+                    target: ContactTarget::Number(number),
+                } => Some(SearchAction {
+                    label: format!("Call {number}"),
+                    detail: "Opens the dialer, nothing dialed yet".into(),
+                    glyph: "☎",
+                    color: 0x15803d,
+                    command: format!("dial:{number}"),
+                }),
+                CoreAction::Message {
+                    target: ContactTarget::Number(number),
+                } => Some(SearchAction {
+                    label: format!("Message {number}"),
+                    detail: "Opens messaging, nothing sent yet".into(),
+                    glyph: "✉",
+                    color: 0x15803d,
+                    command: format!("message:{number}"),
+                }),
+                CoreAction::SettingsPage(page) => {
+                    let name = page.as_str();
+                    (name != "launcher").then(|| SearchAction {
+                        label: format!("System settings: {name}"),
+                        detail: "Opens Android Settings".into(),
+                        glyph: "⚙",
+                        color: 0x3f6212,
+                        command: format!("open_settings_page:{name}"),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(row) = row {
+                actions.push(row);
+            }
+            if actions.len() >= 3 {
                 break;
             }
         }
@@ -2796,6 +2849,10 @@ pub struct Home {
     usage_path: Option<PathBuf>,
     alias_edit: Option<AppId>,
     alias_text: String,
+    /// Encrypted-backup passphrase prompt (export/import/auto).
+    /// Passphrase is never stored; cleared on confirm/cancel.
+    backup_pass_mode: Option<BackupPassMode>,
+    passphrase_text: String,
     profiles: Vec<platform::ProfileInfo>,
     font_scale: f32,
     night_mode: i32,
@@ -3272,6 +3329,8 @@ impl Home {
             usage_path,
             alias_edit: None,
             alias_text: String::new(),
+            backup_pass_mode: None,
+            passphrase_text: String::new(),
             profiles: platform::list_profiles(),
             font_scale: config.font_scale,
             night_mode: config.night,
@@ -4280,29 +4339,34 @@ impl Home {
         self.diag(format!("bridge command {command}"));
         match command {
             "quick_calculator" => {
-                if !self.launch_known_package(&[
-                    "com.google.android.calculator",
-                    "com.android.calculator2",
-                    "org.lineageos.calculator",
-                    "com.sec.android.app.popupcalculator",
-                ]) {
-                    self.set_status("Calculator isn't available yet");
+                if platform::open_calculator().is_err()
+                    && !self.launch_known_package(&[
+                        "com.google.android.calculator",
+                        "com.android.calculator2",
+                        "org.lineageos.calculator",
+                        "com.sec.android.app.popupcalculator",
+                    ])
+                {
+                    self.set_status("Calculator isn't available");
                 }
             }
             "quick_camera" => {
-                if !self.launch_known_package(&[
-                    "com.google.android.GoogleCamera",
-                    "com.android.camera2",
-                    "com.android.camera",
-                    "org.lineageos.snap",
-                    "com.sec.android.app.camera",
-                ]) {
-                    self.set_status("Camera isn't available yet");
+                if platform::open_camera(false).is_err()
+                    && !self.launch_known_package(&[
+                        "com.google.android.GoogleCamera",
+                        "com.android.camera2",
+                        "com.android.camera",
+                        "org.lineageos.snap",
+                        "com.sec.android.app.camera",
+                    ])
+                {
+                    self.set_status("Camera isn't available");
                 }
             }
-            "quick_torch" => {
-                self.set_status("Torch isn't available yet");
-            }
+            "quick_torch" => match platform::torch_toggle() {
+                Ok(on) => self.set_status(if on { "Torch on" } else { "Torch off" }),
+                Err(e) => self.set_status(format!("Torch unavailable: {e}")),
+            },
             "open_search" => {
                 self.open_drawer();
                 self.search_focused = true;
@@ -4320,22 +4384,50 @@ impl Home {
                         Err(e) => self.set_status(format!("Copy failed: {e}")),
                     }
                 } else if let Some(term) = command.strip_prefix("web_search:") {
-                    // No internet permission by design: the
-                    // platform track opens the browser intent.
-                    self.set_status(format!("Web search for “{term}” isn't available yet"));
+                    // Tap-only: browser/handler intent, rustyhome
+                    // itself has no INTERNET permission.
+                    if let Err(e) = platform::web_search(term, None) {
+                        self.set_status(format!("Web search unavailable: {e}"));
+                    }
+                } else if let Some(number) = command.strip_prefix("dial:") {
+                    if let Err(e) = platform::dial(number) {
+                        self.set_status(format!("Dialer unavailable: {e}"));
+                    }
+                } else if let Some(number) = command.strip_prefix("message:") {
+                    if let Err(e) = platform::message(number, "") {
+                        self.set_status(format!("Messaging unavailable: {e}"));
+                    }
                 } else if command == "set_alarm" || command.starts_with("set_alarm:") {
-                    let when = command
-                        .strip_prefix("set_alarm:")
-                        .map(|t| format!(" for {t}"))
-                        .unwrap_or_default();
-                    self.set_status(format!("Setting an alarm{when} isn't available yet"));
+                    let parsed = command.strip_prefix("set_alarm:").and_then(|t| {
+                        let (h, m) = t.split_once(':')?;
+                        Some((h.parse::<u32>().ok()?, m.parse::<u32>().ok()?))
+                    });
+                    let result = match parsed {
+                        Some((h, m)) => platform::set_alarm(h, m, ""),
+                        None => platform::show_alarms().map(|()| String::new()),
+                    };
+                    match result {
+                        Ok(detail) if detail.starts_with("fallback") => {
+                            self.set_status("Clock app opened; alarm not set automatically")
+                        }
+                        Ok(_) => {}
+                        Err(e) => self.set_status(format!("Alarm unavailable: {e}")),
+                    }
                 } else if command == "set_timer" || command.starts_with("set_timer:") {
-                    let when = command
+                    let parsed = command
                         .strip_prefix("set_timer:")
-                        .and_then(|t| t.parse::<u64>().ok())
-                        .map(|seconds| format!(" for {}", format_duration(seconds)))
-                        .unwrap_or_default();
-                    self.set_status(format!("Setting a timer{when} isn't available yet"));
+                        .and_then(|t| t.parse::<u32>().ok());
+                    let result = match parsed {
+                        Some(seconds) => platform::set_timer(seconds, ""),
+                        None => platform::show_timers().map(|()| String::new()),
+                    };
+                    match result {
+                        Ok(detail) if detail.starts_with("fallback") => {
+                            self.set_status("Clock app opened; timer not started automatically")
+                        }
+                        Ok(_) => {}
+                        Err(e) => self.set_status(format!("Timer unavailable: {e}")),
+                    }
                 } else {
                     self.set_status("That action isn't available yet");
                 }
@@ -4383,8 +4475,18 @@ impl Home {
                 self.screen = Screen::Settings;
             }
             None => {
-                self.diag(format!("bridge command {command}: no shell page"));
-                self.set_status(format!("Settings page “{page}” isn't available yet"));
+                // System settings pages (wifi, battery, ...) via
+                // platform intent; unknown names stay honest.
+                match platform::open_settings_page(page) {
+                    Ok(_) => {
+                        self.menu = None;
+                        self.quick_open = false;
+                    }
+                    Err(_) => {
+                        self.diag(format!("bridge command {command}: no shell page"));
+                        self.set_status(format!("Settings page “{page}” isn't available"));
+                    }
+                }
             }
         }
     }
@@ -4424,6 +4526,19 @@ impl Home {
             GestureAction::AddWidget => {
                 self.open_widgets();
             }
+            GestureAction::QuickAccess => self.open_quick_menu(),
+            GestureAction::Search => {
+                self.open_drawer();
+                self.search_focused = true;
+                platform::show_keyboard();
+            }
+            GestureAction::Torch => self.dispatch_bridge_command("quick_torch"),
+            GestureAction::Camera => self.dispatch_bridge_command("quick_camera"),
+            GestureAction::Calculator => self.dispatch_bridge_command("quick_calculator"),
+            GestureAction::Sleep => match platform::lock_screen() {
+                Ok(()) => {}
+                Err(e) => self.set_status(format!("Sleep unavailable: {e}")),
+            },
             GestureAction::NextPage => self.next_page_or_hint(),
             GestureAction::PreviousPage => {
                 if self.page > 0 {
@@ -5504,7 +5619,9 @@ impl Home {
         for text in texts {
             match text.as_str() {
                 "\x08" => {
-                    if self.alias_edit.is_some() {
+                    if self.backup_pass_mode.is_some() {
+                        self.passphrase_text.pop();
+                    } else if self.alias_edit.is_some() {
                         self.alias_text.pop();
                     } else if self.rename_folder.is_some() {
                         self.rename_text.pop();
@@ -5513,13 +5630,17 @@ impl Home {
                     }
                 }
                 "\x1b" => {
+                    self.backup_pass_mode = None;
+                    self.passphrase_text.clear();
                     self.alias_edit = None;
                     self.rename_folder = None;
                     self.search_focused = false;
                     platform::hide_keyboard();
                 }
                 "\n" | "\r" => {
-                    if self.alias_edit.is_some() {
+                    if self.backup_pass_mode.is_some() {
+                        self.confirm_backup_passphrase();
+                    } else if self.alias_edit.is_some() {
                         self.save_alias_edit();
                     } else if let Some(id) = self.rename_folder.take() {
                         let name = self.rename_text.trim().to_string();
@@ -5562,7 +5683,11 @@ impl Home {
                     }
                 }
                 other if !other.starts_with('\x1b') => {
-                    if self.alias_edit.is_some() {
+                    if self.backup_pass_mode.is_some() {
+                        if self.passphrase_text.chars().count() < 256 {
+                            self.passphrase_text.push_str(other);
+                        }
+                    } else if self.alias_edit.is_some() {
                         if self.alias_text.chars().count() < 512 {
                             self.alias_text.push_str(other);
                         }
@@ -5977,6 +6102,37 @@ impl Home {
                 }
                 Some("import_failed") => {
                     self.set_status("Import failed or cancelled");
+                    changed = true;
+                }
+                Some("import_encrypted_failed") => {
+                    let reason = parts.next().unwrap_or("io");
+                    self.set_status(match reason {
+                        "wrong_passphrase" => {
+                            "Encrypted import failed: wrong passphrase or corrupted file"
+                        }
+                        "not_encrypted" => "That file is not a rustyhome encrypted backup",
+                        "unsupported_version" => "Encrypted backup version not supported",
+                        "too_large" => "Encrypted backup file too large",
+                        "cancelled" => "Encrypted import cancelled",
+                        _ => "Encrypted import failed",
+                    });
+                    changed = true;
+                }
+                Some("auto_backup_done") => {
+                    self.set_status("Encrypted auto-backup written");
+                    changed = true;
+                }
+                Some("auto_backup_failed") => {
+                    let reason = parts.next().unwrap_or("");
+                    self.set_status(format!("Auto-backup failed {reason}"));
+                    changed = true;
+                }
+                Some("auto_backup_folder_ready") => {
+                    self.set_status("Auto-backup folder chosen");
+                    changed = true;
+                }
+                Some("auto_backup_folder_failed") => {
+                    self.set_status("Auto-backup folder not chosen");
                     changed = true;
                 }
                 Some("widget_editor_move") => {
@@ -6419,6 +6575,34 @@ impl Home {
             }
             if kind != ListKind::Drawer {
                 return; // list pans never fire gestures
+            }
+        }
+        // Edge swipes: horizontal pan starting at a screen edge
+        // fires its configured action instead of changing page.
+        // (Two-finger swipes are configurable in Settings but
+        // GPUI's touch recognizer does not report finger count,
+        // so they cannot fire yet — noted honestly there.)
+        if self.screen == Screen::Home && dx.abs() > 64.0 && dx.abs() > dy.abs() * 1.5 {
+            let edge_action = if pan_start.0 < 28.0 && dx > 0.0 {
+                Some(self.gestures.edge_swipe_left)
+            } else if pan_start.0 > self.viewport.0 - 28.0 && dx < 0.0 {
+                Some(self.gestures.edge_swipe_right)
+            } else {
+                None
+            };
+            if let Some(action) = edge_action {
+                if action != GestureAction::None {
+                    if let Some(pan) = &mut self.pan {
+                        pan.fired = true;
+                    }
+                    self.page_offset = 0.0;
+                    self.diag(format!(
+                        "pan fired edge-swipe {} dx={dx:.0}",
+                        action.label()
+                    ));
+                    self.run_gesture_action(action, Some(pan_start), None);
+                    return;
+                }
             }
         }
         let decision = pan_decision(
@@ -7673,6 +7857,71 @@ impl Home {
             Ok(()) => self.last_export_summary = Some(summary),
             Err(e) => self.set_status(format!("Export failed: {e}")),
         }
+    }
+
+    fn confirm_backup_passphrase(&mut self) {
+        let Some(mode) = self.backup_pass_mode.take() else {
+            return;
+        };
+        let passphrase = std::mem::take(&mut self.passphrase_text);
+        platform::hide_keyboard();
+        if passphrase.chars().count() < platform::MIN_BACKUP_PASSPHRASE_CHARS
+            && mode != BackupPassMode::Import
+        {
+            self.backup_pass_mode = Some(mode);
+            self.set_status(format!(
+                "Passphrase needs at least {} characters",
+                platform::MIN_BACKUP_PASSPHRASE_CHARS
+            ));
+            platform::show_keyboard();
+            return;
+        }
+        match mode {
+            BackupPassMode::Import => {
+                if let Err(e) = platform::import_encrypted_backup_zip(&passphrase) {
+                    self.set_status(format!("Import failed: {e}"));
+                }
+            }
+            BackupPassMode::Export | BackupPassMode::AutoBackupNow => {
+                match self.encrypted_backup_spec() {
+                    Ok(spec) => {
+                        let result = if mode == BackupPassMode::Export {
+                            platform::export_encrypted_backup_zip(&spec, &passphrase)
+                        } else {
+                            platform::auto_backup_now(&spec, &passphrase)
+                        };
+                        match result {
+                            Ok(()) => self.set_status(
+                                "Encrypted backup started (AES-256-GCM, passphrase never stored)",
+                            ),
+                            Err(e) => self.set_status(format!("Encrypted backup failed: {e}")),
+                        }
+                    }
+                    Err(e) => self.set_status(format!("Encrypted backup failed: {e}")),
+                }
+            }
+        }
+    }
+
+    fn encrypted_backup_spec(&mut self) -> Result<String, String> {
+        self.refresh_profiles();
+        let excluded: Vec<ProfileId> = if self.include_private_in_export {
+            Vec::new()
+        } else {
+            self.private_profiles()
+        };
+        let options = ExportOptions::excluding_profiles(excluded).with_gestures(self.gestures);
+        let exported_at = now_unix();
+        let bundle = rustyhome_core::encode_export_bundle(
+            &self.layout,
+            &self.settings,
+            &self.aliases,
+            &options,
+            exported_at,
+        )
+        .map_err(|e| e.to_string())?;
+        let entries = backup_zip_entries(&bundle, exported_at, 0);
+        platform::encode_backup_zip_spec(&entries)
     }
 
     fn on_import_ready(&mut self) {
@@ -10727,6 +10976,57 @@ impl Home {
                 },
             ))
             .child(self.menu_row_icon(
+                "set-gesture-edge-left".into(),
+                "→",
+                0x7c3aed,
+                format!("Edge swipe from left: {}", self.gestures.edge_swipe_left.label()),
+                cx,
+                |this, _cx| {
+                    this.gestures.edge_swipe_left = this.gestures.edge_swipe_left.next();
+                    this.save_gestures();
+                },
+            ))
+            .child(self.menu_row_icon(
+                "set-gesture-edge-right".into(),
+                "←",
+                0x7c3aed,
+                format!("Edge swipe from right: {}", self.gestures.edge_swipe_right.label()),
+                cx,
+                |this, _cx| {
+                    this.gestures.edge_swipe_right = this.gestures.edge_swipe_right.next();
+                    this.save_gestures();
+                },
+            ))
+            .child(self.menu_row_icon(
+                "set-gesture-two-finger-up".into(),
+                "↑↑",
+                0x7c3aed,
+                format!(
+                    "Two-finger swipe up: {} (recognizer pending)",
+                    self.gestures.two_finger_swipe_up.label()
+                ),
+                cx,
+                |this, _cx| {
+                    this.gestures.two_finger_swipe_up = this.gestures.two_finger_swipe_up.next();
+                    this.save_gestures();
+                },
+            ))
+            .child(self.menu_row_icon(
+                "set-gesture-two-finger-down".into(),
+                "↓↓",
+                0x7c3aed,
+                format!(
+                    "Two-finger swipe down: {} (recognizer pending)",
+                    self.gestures.two_finger_swipe_down.label()
+                ),
+                cx,
+                |this, _cx| {
+                    this.gestures.two_finger_swipe_down =
+                        this.gestures.two_finger_swipe_down.next();
+                    this.save_gestures();
+                },
+            ))
+            .child(self.menu_row_icon(
                 "set-gesture-long-press".into(),
                 "●",
                 0x7c3aed,
@@ -10961,6 +11261,72 @@ impl Home {
                 ));
         }
         if show_backup {
+            if let Some(mode) = self.backup_pass_mode {
+                let title = match mode {
+                    BackupPassMode::Export => "Passphrase for encrypted export",
+                    BackupPassMode::Import => "Passphrase for encrypted import",
+                    BackupPassMode::AutoBackupNow => "Passphrase for auto-backup",
+                };
+                col = col.child(
+                    div()
+                        .id("backup-pass-panel")
+                        .role(gpui::Role::Dialog)
+                        .aria_label(title)
+                        .mx_4()
+                        .p_4()
+                        .rounded_3xl()
+                        .bg(rgba(0x1c1c22f5))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(self.heading("backup-pass-title", title.into(), 2).text_lg())
+                        .child(
+                            self.label_node(
+                                "backup-pass-note",
+                                "AES-256-GCM, PBKDF2 600k. Never stored; without it the backup cannot be opened.".into(),
+                            )
+                            .text_xs()
+                            .text_color(rgb(0xd0d0d0)),
+                        )
+                        .child(
+                            div()
+                                .id("backup-pass-input")
+                                .role(gpui::Role::TextInput)
+                                .aria_label("Backup passphrase")
+                                .min_h(px(48.0))
+                                .flex()
+                                .items_center()
+                                .px_4()
+                                .py_3()
+                                .rounded_full()
+                                .bg(rgba(0xffffff2e))
+                                .text_color(rgb(0xffffff))
+                                .child(if self.passphrase_text.is_empty() {
+                                    "Passphrase".to_string()
+                                } else {
+                                    format!("{}▏", "•".repeat(self.passphrase_text.chars().count()))
+                                })
+                                .on_click(cx.listener(|_this, _ev, _win, cx| {
+                                    platform::show_keyboard();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(self.chip("backup-pass-confirm", "Continue".into(), cx, |this, _cx| {
+                                    this.confirm_backup_passphrase();
+                                }))
+                                .child(self.chip("backup-pass-cancel", "Cancel".into(), cx, |this, _cx| {
+                                    this.backup_pass_mode = None;
+                                    this.passphrase_text.clear();
+                                    platform::hide_keyboard();
+                                })),
+                        ),
+                );
+            }
             col = col.child(self.section_heading(
                 "settings-backup",
                 "↻",
@@ -11026,6 +11392,62 @@ impl Home {
                     if let Err(e) = platform::import_layout() {
                         this.set_status(format!("Import failed: {e}"));
                     }
+                },
+            ))
+            .child(self.menu_row_icon(
+                "set-export-encrypted".into(),
+                "🔒",
+                0x92400e,
+                "Export encrypted backup (.rhb)…".into(),
+                cx,
+                |this, _cx| {
+                    this.backup_pass_mode = Some(BackupPassMode::Export);
+                    this.passphrase_text.clear();
+                    platform::show_keyboard();
+                },
+            ))
+            .child(self.menu_row_icon(
+                "set-import-encrypted".into(),
+                "🔓",
+                0x92400e,
+                "Import encrypted backup (.rhb)…".into(),
+                cx,
+                |this, _cx| {
+                    this.backup_pass_mode = Some(BackupPassMode::Import);
+                    this.passphrase_text.clear();
+                    platform::show_keyboard();
+                },
+            ))
+            .child(self.menu_row_icon(
+                "set-auto-backup-folder".into(),
+                "↻",
+                0x92400e,
+                {
+                    let st = platform::auto_backup_status();
+                    if st.configured && st.permission_held {
+                        "Auto-backup folder: chosen (tap to change)".into()
+                    } else if st.configured {
+                        "Auto-backup folder: permission lost (tap to re-choose)".into()
+                    } else {
+                        "Choose auto-backup folder…".into()
+                    }
+                },
+                cx,
+                |this, _cx| match platform::choose_auto_backup_folder() {
+                    Ok(()) => this.set_status("Choose a folder for encrypted auto-backups"),
+                    Err(e) => this.set_status(format!("Folder picker failed: {e}")),
+                },
+            ))
+            .child(self.menu_row_icon(
+                "set-auto-backup-now".into(),
+                "↑",
+                0x92400e,
+                "Write encrypted auto-backup now…".into(),
+                cx,
+                |this, _cx| {
+                    this.backup_pass_mode = Some(BackupPassMode::AutoBackupNow);
+                    this.passphrase_text.clear();
+                    platform::show_keyboard();
                 },
             ))
             .child(self.menu_row_icon(
@@ -14078,18 +14500,20 @@ mod tests {
             swipe_down: GestureAction::None,
             double_tap_empty: GestureAction::OpenSettings,
             long_press_empty: GestureAction::AddWidget,
+            ..GestureConfig::default()
         };
         assert_eq!(GestureConfig::decode_text(&config.encode_text()), config);
         // Standard launcher defaults (0.4.0).
         let default = GestureConfig::default();
         assert_eq!(default.swipe_up, GestureAction::OpenDrawer);
         assert_eq!(default.swipe_down, GestureAction::Notifications);
-        assert_eq!(default.double_tap_empty, GestureAction::None);
+        assert_eq!(default.double_tap_empty, GestureAction::QuickAccess);
         assert_eq!(default.long_press_empty, GestureAction::HomeOptions);
-        // Legacy separate-Search configs map to unified Apps.
+        // Legacy "search" now maps to the real Search action
+        // (Apps with search focused).
         assert_eq!(
             GestureConfig::decode_text("swipe_up=search\n").swipe_up,
-            GestureAction::OpenDrawer
+            GestureAction::Search
         );
     }
 
@@ -14102,7 +14526,7 @@ mod tests {
         assert_eq!(config.swipe_down, GestureAction::NextPage);
         assert_eq!(GestureAction::None.next(), GestureAction::OpenDrawer);
         assert_eq!(
-            GestureAction::PreviousPage.next(),
+            GestureAction::Sleep.next(),
             GestureAction::None,
             "cycle wraps"
         );

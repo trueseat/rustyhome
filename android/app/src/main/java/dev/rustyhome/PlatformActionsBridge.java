@@ -515,6 +515,40 @@ public final class PlatformActionsBridge {
             case "location":
                 actions = new String[]{Settings.ACTION_LOCATION_SOURCE_SETTINGS};
                 break;
+            case "mobile-network":
+                actions = new String[]{Settings.ACTION_NETWORK_OPERATOR_SETTINGS,
+                        Settings.ACTION_WIRELESS_SETTINGS};
+                break;
+            case "storage":
+                actions = new String[]{Settings.ACTION_INTERNAL_STORAGE_SETTINGS,
+                        Settings.ACTION_MEMORY_CARD_SETTINGS};
+                break;
+            case "notifications":
+                actions = new String[]{Settings.ACTION_APP_NOTIFICATION_SETTINGS,
+                        Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS};
+                break;
+            case "wallpaper":
+                actions = new String[]{Intent.ACTION_SET_WALLPAPER};
+                break;
+            case "accessibility":
+                actions = new String[]{Settings.ACTION_ACCESSIBILITY_SETTINGS};
+                break;
+            case "privacy":
+                actions = new String[]{Settings.ACTION_PRIVACY_SETTINGS};
+                break;
+            case "security":
+                actions = new String[]{Settings.ACTION_SECURITY_SETTINGS};
+                break;
+            case "date-time":
+                actions = new String[]{Settings.ACTION_DATE_SETTINGS};
+                break;
+            case "language":
+                actions = new String[]{Settings.ACTION_LOCALE_SETTINGS,
+                        Settings.ACTION_INPUT_METHOD_SETTINGS};
+                break;
+            case "about":
+                actions = new String[]{Settings.ACTION_DEVICE_INFO_SETTINGS};
+                break;
             case "main":
                 actions = new String[]{Settings.ACTION_SETTINGS};
                 break;

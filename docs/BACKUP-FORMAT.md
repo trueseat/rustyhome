@@ -21,7 +21,19 @@ permission, so an export can only go where the user puts it.
 
 ## Containers
 
-Two equivalent containers, both offered in Settings:
+Encrypted container (0.11.0): **`.rhb`** wraps the backup ZIP
+bytes in AES-256-GCM with a key from PBKDF2-HMAC-SHA256
+(600,000 iterations, random salt/IV, versioned header as GCM
+AAD). The passphrase is supplied per operation and never
+stored; wrong passphrase and corruption are indistinguishable
+and return nothing partial. Auto-backup writes timestamped
+`.rhb` files (newest 5 kept) into a user-chosen SAF folder
+with a persisted grant; it is user-triggered (one tap in
+Settings) precisely because no passphrase is stored for a
+scheduler. Only ciphertext reaches that folder, though file
+names reveal backup times.
+
+Two equivalent plain containers, both offered in Settings:
 
 - **Backup ZIP** (`rustyhome-backup.zip`): exactly two entries.
   - `manifest.json` —
