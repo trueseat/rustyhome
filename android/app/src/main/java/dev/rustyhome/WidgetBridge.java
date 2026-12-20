@@ -10,6 +10,9 @@ import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.UriPermission;
+import android.database.Cursor;
 import android.content.pm.LauncherApps;
 import android.content.pm.ShortcutInfo;
 import android.graphics.Bitmap;
@@ -17,6 +20,7 @@ import android.graphics.PixelFormat;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.drawable.AdaptiveIconDrawable;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.DrawableContainer;
@@ -31,6 +35,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.widget.RemoteViews;
 import android.os.Process;
+import android.provider.DocumentsContract;
 import android.os.UserHandle;
 import android.os.UserManager;
 import android.util.Base64;
@@ -51,6 +56,7 @@ import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -127,8 +133,17 @@ import java.util.zip.ZipOutputStream;
  *       invalidated it — the shell must restore the placeholder;
  *       loaded state is never a one-way latch),
  *       "widget_longpress &lt;id&gt;", "pin_widget", "pin_shortcut",
- *       "export_done", "export_failed", "import_ready",
- *       "import_failed", "import_zip_ready",
+ *       "export_done", "export_failed" (plain and encrypted export
+ *       share these; the shell tracks which it started),
+ *       "import_ready", "import_failed", "import_zip_ready"
+ *       (plain and encrypted import share this; then call
+ *       takeImportedBackupZip), "import_encrypted_failed
+ *       &lt;reason&gt;" (reason: wrong_passphrase, corrupt,
+ *       not_encrypted, unsupported_version, too_large, cancelled,
+ *       io — distinct from import_failed so the shell can offer a
+ *       passphrase retry), "auto_backup_folder_ready",
+ *       "auto_backup_folder_failed", "auto_backup_done",
+ *       "auto_backup_failed &lt;reason&gt;",
  *       "widget_editor_move/done/cancel &lt;id&gt; &lt;xDp&gt; &lt;yDp&gt;
  *       &lt;wDp&gt; &lt;hDp&gt;" (ints, dp; move is live during a drag,
  *       done/cancel end it), "widget_editor_failed &lt;id&gt;",
@@ -180,12 +195,17 @@ public final class WidgetBridge {
     private static final int RC_IMPORT = 7104;
     private static final int RC_EXPORT_ZIP = 7105;
     private static final int RC_IMPORT_ZIP = 7106;
+    private static final int RC_EXPORT_ENCRYPTED = 7107;
+    private static final int RC_IMPORT_ENCRYPTED = 7108;
+    private static final int RC_AUTO_FOLDER = 7109;
 
     // Picker icon only (0.10.1 perf): loadPreviewImage per
     // provider was cross-package resource loading + bitmap
     // render + PNG + base64 for every provider on every open.
     private static final int PREVIEW_MAX_PX = 64;
-    private static final int PREVIEW_DENSITY_DPI = 160;
+    // 240dpi so a nominal 48dp icon loads at 72px and downscales
+    // to PREVIEW_MAX_PX instead of upscaling a 48px (160dpi) load.
+    private static final int PREVIEW_DENSITY_DPI = 240;
     private static final long PROVIDER_CACHE_TTL_MS = 5 * 60 * 1000;
     private static String providerCache;
     private static String providerCacheFingerprint;
@@ -452,6 +472,22 @@ public final class WidgetBridge {
     private static String importedLayout;
     private static List<String[]> pendingExportZipEntries;
     private static String importedBackupZip;
+    // Encrypted-backup pending state. Passphrases live here only
+    // between the shell's call and the picker result/worker
+    // finishing, as char[] so they can be wiped; they are never
+    // persisted anywhere.
+    private static List<String[]> pendingEncryptedExportEntries;
+    private static char[] pendingExportPassphrase;
+    private static char[] pendingImportPassphrase;
+
+    // Encrypted backup / auto-backup (see BackupCrypto).
+    private static final int MAX_ENCRYPTED_FILE_BYTES =
+            MAX_ZIP_FILE_BYTES + 4096;
+    private static final String AUTO_BACKUP_PREFS = "rustyhome_backup";
+    private static final String AUTO_BACKUP_FOLDER_KEY = "auto_folder_uri";
+    private static final String AUTO_BACKUP_PREFIX = "rustyhome-auto-backup-";
+    private static final String AUTO_BACKUP_SUFFIX = ".rhb";
+    private static final int AUTO_BACKUP_KEEP = 5;
 
     // Long-press de-duplication: gesture detector and the view's own
     // long-click (accessibility) can both fire for one press.
@@ -1935,9 +1971,31 @@ public final class WidgetBridge {
             }
             bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
             Canvas canvas = new Canvas(bitmap);
-            Drawable d = drawable.mutate();
-            d.setBounds(0, 0, w, h);
-            d.draw(canvas);
+            if (drawable instanceof AdaptiveIconDrawable) {
+                // Adaptive layers live in a 108dp viewport whose
+                // center 72dp is visible; expand bounds by 1.5x
+                // (as LauncherBridge.drawLayer) or the preview
+                // shows the icon shrunken inside its padding.
+                AdaptiveIconDrawable adaptive = (AdaptiveIconDrawable) drawable;
+                int insetX = Math.round(w * 0.25f);
+                int insetY = Math.round(h * 0.25f);
+                Drawable bg = adaptive.getBackground();
+                if (bg != null) {
+                    Drawable d = bg.mutate();
+                    d.setBounds(-insetX, -insetY, w + insetX, h + insetY);
+                    d.draw(canvas);
+                }
+                Drawable fg = adaptive.getForeground();
+                if (fg != null) {
+                    Drawable d = fg.mutate();
+                    d.setBounds(-insetX, -insetY, w + insetX, h + insetY);
+                    d.draw(canvas);
+                }
+            } else {
+                Drawable d = drawable.mutate();
+                d.setBounds(0, 0, w, h);
+                d.draw(canvas);
+            }
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
             return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
@@ -2396,6 +2454,15 @@ public final class WidgetBridge {
                 return true;
             case RC_IMPORT_ZIP:
                 handleImportZipResult(activity, resultCode, data);
+                return true;
+            case RC_EXPORT_ENCRYPTED:
+                handleExportEncryptedResult(activity, resultCode, data);
+                return true;
+            case RC_IMPORT_ENCRYPTED:
+                handleImportEncryptedResult(activity, resultCode, data);
+                return true;
+            case RC_AUTO_FOLDER:
+                handleAutoFolderResult(activity, resultCode, data);
                 return true;
             default:
                 return false;
@@ -3812,6 +3879,590 @@ public final class WidgetBridge {
             String spec = importedBackupZip;
             importedBackupZip = null;
             return spec != null ? spec : "";
+        }
+    }
+
+    // ---- encrypted backup (passphrase) + auto-backup folder ------------------
+    //
+    // The encrypted form wraps exactly the backup ZIP above:
+    // export builds the same ZIP bytes in memory and encrypts
+    // them with BackupCrypto (AES-256-GCM, PBKDF2-HMAC-SHA256,
+    // 600k iterations, versioned header); import decrypts, then
+    // runs the same hostile-archive validation as plain import
+    // before anything reaches Rust. A wrong passphrase fails
+    // GCM authentication: import_encrypted_failed
+    // wrong_passphrase, no partial spec, importedBackupZip
+    // untouched. Encryption/decryption run on worker threads
+    // (PBKDF2 is deliberately slow); the synchronous
+    // encrypt/decrypt payload calls below run on the caller's
+    // (Rust) thread and take on the order of a second.
+    //
+    // The passphrase is never stored: it exists as a char[] only
+    // between the shell's call and the worker finishing, and is
+    // wiped then. Auto-backup therefore needs the shell to
+    // supply the passphrase on every run (prompt, or hold it in
+    // memory for the session) — there is no stored credential
+    // to steal, and no background scheduler in this bridge (no
+    // WorkManager dependency, no alarm permission): the shell
+    // triggers autoBackupNow on layout change / app start.
+    // The chosen folder may be a cloud provider's folder; what
+    // lands there is ciphertext only, but the timestamped file
+    // names reveal when backups happened. Persisted URI
+    // permission survives reboot, is revoked if the user clears
+    // it / uninstalls, and providers can still refuse writes —
+    // autoBackupStatus + the failure events surface that.
+
+    private static void wipe(char[] chars) {
+        if (chars != null) Arrays.fill(chars, '\0');
+    }
+
+    private static String cryptoError(BackupCrypto.CryptoException e) {
+        switch (e.kind) {
+            case WRONG_PASSPHRASE_OR_CORRUPT:
+                return "error: wrong passphrase or corrupted backup";
+            case NOT_ENCRYPTED:
+                return "error: not a rustyhome encrypted backup";
+            case UNSUPPORTED_VERSION:
+                return "error: unsupported encrypted backup version";
+            case TOO_LARGE:
+                return "error: backup payload too large";
+            case WEAK_PASSPHRASE:
+                return "error: passphrase must be at least "
+                        + BackupCrypto.MIN_PASSPHRASE_CHARS + " characters";
+            case EMPTY_PASSPHRASE:
+                return "error: passphrase is empty";
+            default:
+                return "error: encryption unavailable on this device";
+        }
+    }
+
+    private static String cryptoReason(BackupCrypto.CryptoException e) {
+        switch (e.kind) {
+            case WRONG_PASSPHRASE_OR_CORRUPT: return "wrong_passphrase";
+            case NOT_ENCRYPTED: return "not_encrypted";
+            case UNSUPPORTED_VERSION: return "unsupported_version";
+            case TOO_LARGE: return "too_large";
+            case WEAK_PASSPHRASE: return "weak_passphrase";
+            case EMPTY_PASSPHRASE: return "wrong_passphrase";
+            default: return "io";
+        }
+    }
+
+    /** ZIP bytes for validated spec entries (fixed timestamps). */
+    private static byte[] zipBytesFromEntries(List<String[]> entries)
+            throws Exception {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        ZipOutputStream zip = new ZipOutputStream(buffer);
+        try {
+            for (String[] entry : entries) {
+                ZipEntry zipEntry = new ZipEntry(entry[0]);
+                zipEntry.setTime(0L);
+                zip.putNextEntry(zipEntry);
+                zip.write(Base64.decode(entry[1], Base64.DEFAULT));
+                zip.closeEntry();
+            }
+            zip.finish();
+            zip.flush();
+        } finally {
+            zip.close();
+        }
+        return buffer.toByteArray();
+    }
+
+    /**
+     * Encrypt a base64 payload with a passphrase; returns the
+     * base64 envelope or "error:...". Payload cap is the backup
+     * ZIP cap ({@value #MAX_ZIP_TOTAL_BYTES} bytes decoded).
+     * Synchronous and deliberately slow (PBKDF2): call from the
+     * Rust thread, never the UI thread.
+     */
+    public static String encryptBackupPayload(Activity activity,
+                                              String base64Plain,
+                                              String passphrase) {
+        byte[] plain;
+        try {
+            plain = Base64.decode(base64Plain == null ? "" : base64Plain,
+                    Base64.DEFAULT);
+        } catch (IllegalArgumentException e) {
+            return "error: bad base64 payload";
+        }
+        if (plain.length > MAX_ZIP_TOTAL_BYTES) {
+            return "error: backup payload too large";
+        }
+        char[] pass = passphrase == null ? null : passphrase.toCharArray();
+        try {
+            byte[] envelope = BackupCrypto.encrypt(plain, pass);
+            return Base64.encodeToString(envelope, Base64.NO_WRAP);
+        } catch (BackupCrypto.CryptoException e) {
+            return cryptoError(e);
+        } finally {
+            wipe(pass);
+        }
+    }
+
+    /**
+     * Decrypt a base64 envelope; returns the base64 plaintext or
+     * "error:..." (wrong passphrase and corruption share one
+     * message, and nothing partial is returned). Synchronous,
+     * same threading note as encrypt.
+     */
+    public static String decryptBackupPayload(Activity activity,
+                                              String base64Envelope,
+                                              String passphrase) {
+        byte[] envelope;
+        try {
+            envelope = Base64.decode(base64Envelope == null ? "" : base64Envelope,
+                    Base64.DEFAULT);
+        } catch (IllegalArgumentException e) {
+            return "error: bad base64 payload";
+        }
+        if (envelope.length > MAX_ENCRYPTED_FILE_BYTES) {
+            return "error: backup payload too large";
+        }
+        char[] pass = passphrase == null ? null : passphrase.toCharArray();
+        try {
+            byte[] plain = BackupCrypto.decrypt(envelope, pass);
+            return Base64.encodeToString(plain, Base64.NO_WRAP);
+        } catch (BackupCrypto.CryptoException e) {
+            return cryptoError(e);
+        } finally {
+            wipe(pass);
+        }
+    }
+
+    /**
+     * Export an encrypted backup ZIP through the document
+     * picker. Same spec/validation as exportBackupZip; the
+     * passphrase must be at least
+     * {@link BackupCrypto#MIN_PASSPHRASE_CHARS} characters.
+     * "ok" once the picker launches; completion is the shared
+     * export_done / export_failed event.
+     */
+    public static String exportEncryptedBackupZip(Activity activity, String spec,
+                                                  String passphrase) {
+        if (passphrase == null
+                || passphrase.length() < BackupCrypto.MIN_PASSPHRASE_CHARS) {
+            return "error: passphrase must be at least "
+                    + BackupCrypto.MIN_PASSPHRASE_CHARS + " characters";
+        }
+        String[] error = new String[1];
+        List<String[]> entries = parseZipSpec(spec, error);
+        if (entries == null) return error[0];
+        synchronized (WidgetBridge.class) {
+            wipe(pendingExportPassphrase);
+            pendingEncryptedExportEntries = entries;
+            pendingExportPassphrase = passphrase.toCharArray();
+        }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/octet-stream");
+        intent.putExtra(Intent.EXTRA_TITLE, "rustyhome-backup.rhb");
+        try {
+            activity.startActivityForResult(intent, RC_EXPORT_ENCRYPTED);
+            return "ok";
+        } catch (Exception e) {
+            synchronized (WidgetBridge.class) {
+                pendingEncryptedExportEntries = null;
+                wipe(pendingExportPassphrase);
+                pendingExportPassphrase = null;
+            }
+            return errorString(e);
+        }
+    }
+
+    private static void handleExportEncryptedResult(final Activity activity,
+                                                    int resultCode, Intent data) {
+        final List<String[]> entries;
+        final char[] passphrase;
+        synchronized (WidgetBridge.class) {
+            entries = pendingEncryptedExportEntries;
+            passphrase = pendingExportPassphrase;
+            pendingEncryptedExportEntries = null;
+            pendingExportPassphrase = null;
+        }
+        final Uri uri = data != null ? data.getData() : null;
+        if (resultCode != Activity.RESULT_OK || uri == null
+                || entries == null || passphrase == null) {
+            wipe(passphrase);
+            LauncherBridge.queueEvent("export_failed");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override public void run() {
+                boolean ok = false;
+                OutputStream out = null;
+                try {
+                    byte[] envelope = BackupCrypto.encrypt(
+                            zipBytesFromEntries(entries), passphrase);
+                    out = activity.getContentResolver()
+                            .openOutputStream(uri, "wt");
+                    if (out != null) {
+                        out.write(envelope);
+                        out.flush();
+                        ok = true;
+                    }
+                } catch (Exception e) {
+                    ok = false;
+                } finally {
+                    wipe(passphrase);
+                    if (out != null) {
+                        try {
+                            out.close();
+                        } catch (Exception ignored) {
+                            // outcome already decided
+                        }
+                    }
+                }
+                LauncherBridge.queueEvent(ok ? "export_done" : "export_failed");
+            }
+        }, "rustyhome-export-encrypted").start();
+    }
+
+    /**
+     * Import an encrypted backup through the document picker.
+     * "ok" once launched; completion is import_zip_ready (then
+     * takeImportedBackupZip, same as plain import) or
+     * "import_encrypted_failed &lt;reason&gt;".
+     */
+    public static String importEncryptedBackupZip(Activity activity,
+                                                  String passphrase) {
+        if (passphrase == null || passphrase.isEmpty()) {
+            return "error: passphrase is empty";
+        }
+        synchronized (WidgetBridge.class) {
+            wipe(pendingImportPassphrase);
+            pendingImportPassphrase = passphrase.toCharArray();
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "application/octet-stream"});
+        try {
+            activity.startActivityForResult(intent, RC_IMPORT_ENCRYPTED);
+            return "ok";
+        } catch (Exception e) {
+            synchronized (WidgetBridge.class) {
+                wipe(pendingImportPassphrase);
+                pendingImportPassphrase = null;
+            }
+            return errorString(e);
+        }
+    }
+
+    private static void handleImportEncryptedResult(final Activity activity,
+                                                    int resultCode, Intent data) {
+        final char[] passphrase;
+        synchronized (WidgetBridge.class) {
+            passphrase = pendingImportPassphrase;
+            pendingImportPassphrase = null;
+        }
+        final Uri uri = data != null ? data.getData() : null;
+        if (resultCode != Activity.RESULT_OK || uri == null || passphrase == null) {
+            wipe(passphrase);
+            LauncherBridge.queueEvent("import_encrypted_failed cancelled");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String spec = null;
+                String reason = "io";
+                InputStream in = null;
+                try {
+                    in = activity.getContentResolver().openInputStream(uri);
+                    if (in != null) {
+                        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                        byte[] chunk = new byte[8192];
+                        int total = 0;
+                        int read;
+                        while ((read = in.read(chunk)) != -1) {
+                            total += read;
+                            if (total > MAX_ENCRYPTED_FILE_BYTES) {
+                                reason = "too_large";
+                                throw new IllegalStateException("too large");
+                            }
+                            buffer.write(chunk, 0, read);
+                        }
+                        byte[] plain = BackupCrypto.decrypt(
+                                buffer.toByteArray(), passphrase);
+                        // Same hostile-archive validation as plain
+                        // import before Rust sees anything.
+                        spec = readBackupZip(
+                                new java.io.ByteArrayInputStream(plain));
+                        if (spec == null) reason = "corrupt";
+                    }
+                } catch (BackupCrypto.CryptoException e) {
+                    spec = null;
+                    reason = cryptoReason(e);
+                } catch (Exception e) {
+                    spec = null;
+                    if (!"too_large".equals(reason)) reason = "io";
+                } finally {
+                    wipe(passphrase);
+                    if (in != null) {
+                        try {
+                            in.close();
+                        } catch (Exception ignored) {
+                            // outcome already decided
+                        }
+                    }
+                }
+                if (spec == null) {
+                    LauncherBridge.queueEvent(
+                            "import_encrypted_failed " + reason);
+                } else {
+                    synchronized (WidgetBridge.class) {
+                        importedBackupZip = spec;
+                    }
+                    LauncherBridge.queueEvent("import_zip_ready");
+                }
+            }
+        }, "rustyhome-import-encrypted").start();
+    }
+
+    // ---- auto-backup folder ---------------------------------------------------
+
+    private static SharedPreferences backupPrefs(Context context) {
+        return context.getSharedPreferences(AUTO_BACKUP_PREFS,
+                Context.MODE_PRIVATE);
+    }
+
+    private static String autoBackupFolderUri(Context context) {
+        try {
+            return backupPrefs(context).getString(AUTO_BACKUP_FOLDER_KEY, null);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** True when a persisted write grant for {@code uri} is held. */
+    private static boolean hasPersistedWrite(Context context, String uri) {
+        if (uri == null) return false;
+        try {
+            for (UriPermission permission
+                    : context.getContentResolver().getPersistedUriPermissions()) {
+                if (permission.isWritePermission()
+                        && uri.equals(String.valueOf(permission.getUri()))) {
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            // fall through: not held
+        }
+        return false;
+    }
+
+    /**
+     * Ask the user to pick the auto-backup folder
+     * (ACTION_OPEN_DOCUMENT_TREE). "ok" once launched; the
+     * result arrives as auto_backup_folder_ready /
+     * auto_backup_folder_failed, and the grant is persisted
+     * (read+write) so later auto-backups need no picker.
+     */
+    public static String chooseAutoBackupFolder(Activity activity) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            activity.startActivityForResult(intent, RC_AUTO_FOLDER);
+            return "ok";
+        } catch (Exception e) {
+            return errorString(e);
+        }
+    }
+
+    private static void handleAutoFolderResult(Activity activity,
+                                               int resultCode, Intent data) {
+        Uri uri = data != null ? data.getData() : null;
+        if (resultCode != Activity.RESULT_OK || uri == null) {
+            LauncherBridge.queueEvent("auto_backup_folder_failed");
+            return;
+        }
+        int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        if ((flags & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) == 0) {
+            LauncherBridge.queueEvent("auto_backup_folder_failed");
+            return;
+        }
+        try {
+            activity.getContentResolver()
+                    .takePersistableUriPermission(uri, flags);
+            String previous = autoBackupFolderUri(activity);
+            if (previous != null && !previous.equals(String.valueOf(uri))) {
+                try {
+                    activity.getContentResolver().releasePersistableUriPermission(
+                            Uri.parse(previous),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                } catch (Exception ignored) {
+                    // stale grant cleanup is best-effort
+                }
+            }
+            backupPrefs(activity).edit()
+                    .putString(AUTO_BACKUP_FOLDER_KEY, String.valueOf(uri))
+                    .apply();
+            LauncherBridge.queueEvent("auto_backup_folder_ready");
+        } catch (Exception e) {
+            LauncherBridge.queueEvent("auto_backup_folder_failed");
+        }
+    }
+
+    /**
+     * "configured\tpermissionHeld" as 0/1 fields: whether a
+     * folder was chosen, and whether the persisted write grant
+     * is still held (it can be revoked outside the app). The
+     * folder URI itself is not handed to the shell.
+     */
+    public static String autoBackupStatus(Activity activity) {
+        String uri = autoBackupFolderUri(activity);
+        return (uri != null ? "1" : "0") + "\t"
+                + (hasPersistedWrite(activity, uri) ? "1" : "0");
+    }
+
+    /** Forget the auto-backup folder and release its grant. */
+    public static String clearAutoBackupFolder(Activity activity) {
+        String uri = autoBackupFolderUri(activity);
+        if (uri != null) {
+            try {
+                activity.getContentResolver().releasePersistableUriPermission(
+                        Uri.parse(uri),
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            } catch (Exception ignored) {
+                // grant may already be gone; forgetting is the point
+            }
+        }
+        try {
+            backupPrefs(activity).edit().remove(AUTO_BACKUP_FOLDER_KEY).apply();
+        } catch (Exception e) {
+            return errorString(e);
+        }
+        return "ok";
+    }
+
+    /**
+     * Write an encrypted backup into the chosen folder now:
+     * rustyhome-auto-backup-&lt;epochMs&gt;.rhb, keeping the
+     * newest {@value #AUTO_BACKUP_KEEP} and deleting older ones
+     * with that name pattern. Same spec/passphrase rules as
+     * exportEncryptedBackupZip. "ok" means started; completion
+     * is auto_backup_done / "auto_backup_failed &lt;reason&gt;"
+     * (no_folder, permission_lost, weak_passphrase, io). The
+     * shell supplies the passphrase every run — see section doc.
+     */
+    public static String autoBackupNow(Activity activity, String spec,
+                                       String passphrase) {
+        if (passphrase == null
+                || passphrase.length() < BackupCrypto.MIN_PASSPHRASE_CHARS) {
+            return "error: passphrase must be at least "
+                    + BackupCrypto.MIN_PASSPHRASE_CHARS + " characters";
+        }
+        String[] error = new String[1];
+        final List<String[]> entries = parseZipSpec(spec, error);
+        if (entries == null) return error[0];
+        final String folderUri = autoBackupFolderUri(activity);
+        if (folderUri == null) return "error: no auto-backup folder chosen";
+        if (!hasPersistedWrite(activity, folderUri)) {
+            return "error: auto-backup folder permission lost;"
+                    + " choose the folder again";
+        }
+        final Context context = activity.getApplicationContext();
+        final char[] pass = passphrase.toCharArray();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String reason = null;
+                try {
+                    byte[] envelope = BackupCrypto.encrypt(
+                            zipBytesFromEntries(entries), pass);
+                    writeAutoBackup(context, Uri.parse(folderUri), envelope);
+                } catch (BackupCrypto.CryptoException e) {
+                    reason = cryptoReason(e);
+                } catch (SecurityException e) {
+                    reason = "permission_lost";
+                } catch (Exception e) {
+                    reason = "io";
+                } finally {
+                    wipe(pass);
+                }
+                LauncherBridge.queueEvent(reason == null
+                        ? "auto_backup_done"
+                        : "auto_backup_failed " + reason);
+            }
+        }, "rustyhome-auto-backup").start();
+        return "ok";
+    }
+
+    /** Create the timestamped file in the tree, then prune old ones. */
+    private static void writeAutoBackup(Context context, Uri treeUri,
+                                        byte[] envelope) throws Exception {
+        android.content.ContentResolver resolver = context.getContentResolver();
+        String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
+        Uri parentDocUri = DocumentsContract.buildDocumentUriUsingTree(
+                treeUri, treeDocId);
+        String name = AUTO_BACKUP_PREFIX + System.currentTimeMillis()
+                + AUTO_BACKUP_SUFFIX;
+        Uri created = DocumentsContract.createDocument(
+                resolver, parentDocUri, "application/octet-stream", name);
+        if (created == null) throw new IllegalStateException("create failed");
+        OutputStream out = null;
+        try {
+            out = resolver.openOutputStream(created, "wt");
+            if (out == null) throw new IllegalStateException("open failed");
+            out.write(envelope);
+            out.flush();
+        } finally {
+            if (out != null) out.close();
+        }
+        pruneAutoBackups(context, treeUri, treeDocId);
+    }
+
+    /** Delete all but the newest AUTO_BACKUP_KEEP auto-backups. */
+    private static void pruneAutoBackups(Context context, Uri treeUri,
+                                         String treeDocId) {
+        android.content.ContentResolver resolver = context.getContentResolver();
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                treeUri, treeDocId);
+        List<String[]> backups = new ArrayList<>(); // {docId, name, modified}
+        Cursor cursor = null;
+        try {
+            cursor = resolver.query(childrenUri, new String[]{
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED},
+                    null, null, null);
+            if (cursor == null) return;
+            while (cursor.moveToNext()) {
+                String docId = cursor.getString(0);
+                String name = cursor.getString(1);
+                long modified = cursor.isNull(2) ? 0 : cursor.getLong(2);
+                if (docId != null && name != null
+                        && name.startsWith(AUTO_BACKUP_PREFIX)
+                        && name.endsWith(AUTO_BACKUP_SUFFIX)) {
+                    backups.add(new String[]{docId, name,
+                            String.valueOf(modified)});
+                }
+            }
+        } catch (Exception e) {
+            return; // pruning is housekeeping; the backup itself landed
+        } finally {
+            if (cursor != null) cursor.close();
+        }
+        Collections.sort(backups, new Comparator<String[]>() {
+            @Override public int compare(String[] a, String[] b) {
+                long byModified = Long.compare(
+                        Long.parseLong(b[2]), Long.parseLong(a[2]));
+                return byModified != 0 ? byModified : b[1].compareTo(a[1]);
+            }
+        });
+        for (int i = AUTO_BACKUP_KEEP; i < backups.size(); i++) {
+            try {
+                DocumentsContract.deleteDocument(resolver,
+                        DocumentsContract.buildDocumentUriUsingTree(
+                                treeUri, backups.get(i)[0]));
+            } catch (Exception ignored) {
+                // a stuck old file is not a failed backup
+            }
         }
     }
 

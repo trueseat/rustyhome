@@ -19,6 +19,8 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
 import android.graphics.RectF;
 import android.graphics.drawable.AdaptiveIconDrawable;
 import android.graphics.drawable.Drawable;
@@ -199,12 +201,16 @@ public final class LauncherBridge {
             // Drop cached targets/shortcuts at once: a removed app
             // must not stay launchable from cache until the reload.
             purgePackageCaches(pkg, user);
+            purgePackageVersionAndIcons(pkg);
             queueEvent("removed " + pkg + " " + profileId(user));
         }
         @Override public void onPackageAdded(String pkg, UserHandle user) {
             queueEvent("added " + pkg + " " + profileId(user));
         }
         @Override public void onPackageChanged(String pkg, UserHandle user) {
+            // An update can change the icon and version fields;
+            // drop both caches so the next enumeration re-reads.
+            purgePackageVersionAndIcons(pkg);
             queueEvent("changed " + pkg + " " + profileId(user));
         }
         @Override public void onPackagesAvailable(String[] pkgs, UserHandle user, boolean replacing) {
@@ -346,12 +352,14 @@ public final class LauncherBridge {
     private static void purgeProfileCaches(UserHandle user) {
         if (user == null) return;
         Set<String> keys = new HashSet<>();
+        Set<Long> serials = new HashSet<>();
         synchronized (TARGETS) {
             Iterator<Map.Entry<String, Target>> it = TARGETS.entrySet().iterator();
             while (it.hasNext()) {
                 Map.Entry<String, Target> entry = it.next();
                 if (user.equals(entry.getValue().user)) {
                     keys.add(entry.getKey());
+                    serials.add(entry.getValue().profileSerial);
                     it.remove();
                 }
             }
@@ -359,6 +367,9 @@ public final class LauncherBridge {
         synchronized (SHORTCUTS) {
             for (String key : keys) SHORTCUTS.remove(key);
         }
+        // Rendered icons reveal the app just as much as its row:
+        // a locked profile's icons must not be served from cache.
+        for (long serial : serials) purgeIconCacheForSerial(serial);
     }
 
     private static void purgePackageCaches(String pkg, UserHandle user) {
@@ -623,15 +634,37 @@ public final class LauncherBridge {
     }
 
     /**
+     * [versionCode, lastUpdateMs, firstInstallMs] by package,
+     * cached process-wide: listApps used to re-query
+     * PackageManager for every app on every enumeration, which
+     * is binder IPC per app on old devices. Entries are purged
+     * by the LauncherApps callback on package changed/removed,
+     * so an update is picked up on the next enumeration. The
+     * map is bounded; overflow clears it wholesale (a re-query
+     * round is cheaper than LRU bookkeeping here).
+     */
+    private static final int MAX_VERSION_CACHE = 1024;
+    private static final Map<String, long[]> VERSION_CACHE = new HashMap<>();
+
+    private static void purgePackageVersionAndIcons(String pkg) {
+        if (pkg == null) return;
+        synchronized (VERSION_CACHE) {
+            VERSION_CACHE.remove(pkg);
+        }
+        purgeIconCacheForPackage(pkg);
+    }
+
+    /**
      * [versionCode, lastUpdateMs, firstInstallMs] via PackageManager, 0s if unknown.
      * Note: this queries the primary profile's PackageManager, so an app
      * installed only in a work profile reports 0/0 (there is no public
      * cross-profile PackageInfo API).
      */
-    private static long[] packageVersion(Activity activity, String pkg,
-                                         Map<String, long[]> cache) {
-        long[] cached = cache.get(pkg);
-        if (cached != null) return cached;
+    private static long[] packageVersion(Activity activity, String pkg) {
+        synchronized (VERSION_CACHE) {
+            long[] cached = VERSION_CACHE.get(pkg);
+            if (cached != null) return cached;
+        }
         long[] result = new long[] {0, 0, 0};
         try {
             PackageInfo info = activity.getPackageManager().getPackageInfo(pkg, 0);
@@ -642,7 +675,10 @@ public final class LauncherBridge {
         } catch (PackageManager.NameNotFoundException | RuntimeException e) {
             // keep 0/0
         }
-        cache.put(pkg, result);
+        synchronized (VERSION_CACHE) {
+            if (VERSION_CACHE.size() >= MAX_VERSION_CACHE) VERSION_CACHE.clear();
+            VERSION_CACHE.put(pkg, result);
+        }
         return result;
     }
 
@@ -715,17 +751,226 @@ public final class LauncherBridge {
         d.draw(canvas);
     }
 
+    /**
+     * Hard cap on rendered icon size. Was 1024: a single icon at
+     * that size is a 4 MiB bitmap plus PNG/base64 copies, for a
+     * glyph the shell shows at well under 200px. 256px covers
+     * the largest home/dock rendering on xxxhdpi with headroom
+     * and bounds decode + encode cost on old devices. Requests
+     * above the cap are rendered at the cap (the shell scales
+     * the PNG to its slot either way).
+     */
+    static final int MAX_ICON_PX = 256;
+
+    static int clampIconPx(int sizePx) {
+        return Math.max(1, Math.min(MAX_ICON_PX, sizePx));
+    }
+
+    /**
+     * Icon size for listApps rows: ~56dp at the display density,
+     * clamped to 96..144px. Low-density (old) devices get a
+     * smaller bitmap to decode/encode/cache per app; high-density
+     * devices keep the previous 144px. The shell scales the PNG
+     * to its slot, so this only trades sharpness it cannot show
+     * for memory it can feel.
+     */
+    private static int listIconSizePx(Activity activity) {
+        int dpi = activity.getResources().getDisplayMetrics().densityDpi;
+        int px = Math.round(56f * dpi / 160f);
+        return Math.max(96, Math.min(144, px));
+    }
+
+    // Rendered-icon cache: listApps re-rendered every app's icon
+    // (drawable load + rasterize + PNG + base64) on every
+    // enumeration. Keyed by app key + size + shape + themed +
+    // night + managed + versionCode + lastUpdateMs, so an app
+    // update misses naturally even if a callback is lost; the
+    // LauncherApps callback and profile purges also drop entries
+    // eagerly. Bounded by entries and total base64 chars; eldest
+    // (least recently used) evicted first.
+    private static final int MAX_ICON_CACHE_ENTRIES = 192;
+    private static final int MAX_ICON_CACHE_CHARS = 4_000_000;
+    private static final Map<String, String> ICON_CACHE =
+            new LinkedHashMap<String, String>(64, 0.75f, true);
+    private static int iconCacheChars;
+
+    private static String iconCacheKey(String appKey, int size, String shape,
+                                       boolean themed, boolean night,
+                                       boolean managed, long[] version) {
+        return appKey + '|' + size + '|' + shape + '|' + (themed ? 1 : 0)
+                + '|' + (night ? 1 : 0) + '|' + (managed ? 1 : 0)
+                + '|' + version[0] + '|' + version[1];
+    }
+
+    private static String iconCacheGet(String key) {
+        synchronized (ICON_CACHE) {
+            return ICON_CACHE.get(key);
+        }
+    }
+
+    private static void iconCachePut(String key, String base64) {
+        if (base64 == null || base64.isEmpty()) return;
+        synchronized (ICON_CACHE) {
+            String previous = ICON_CACHE.put(key, base64);
+            iconCacheChars += base64.length()
+                    - (previous == null ? 0 : previous.length());
+            Iterator<Map.Entry<String, String>> it =
+                    ICON_CACHE.entrySet().iterator();
+            while ((ICON_CACHE.size() > MAX_ICON_CACHE_ENTRIES
+                    || iconCacheChars > MAX_ICON_CACHE_CHARS) && it.hasNext()) {
+                Map.Entry<String, String> eldest = it.next();
+                if (eldest.getKey().equals(key) && ICON_CACHE.size() > 1) continue;
+                iconCacheChars -= eldest.getValue().length();
+                it.remove();
+            }
+        }
+    }
+
+    private static void purgeIconCacheForPackage(String pkg) {
+        String prefix = pkg + "/";
+        synchronized (ICON_CACHE) {
+            Iterator<Map.Entry<String, String>> it =
+                    ICON_CACHE.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, String> entry = it.next();
+                if (entry.getKey().startsWith(prefix)) {
+                    iconCacheChars -= entry.getValue().length();
+                    it.remove();
+                }
+            }
+        }
+    }
+
+    private static void purgeIconCacheForSerial(long serial) {
+        String marker = "@" + serial + "|";
+        synchronized (ICON_CACHE) {
+            Iterator<Map.Entry<String, String>> it =
+                    ICON_CACHE.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, String> entry = it.next();
+                if (entry.getKey().contains(marker)) {
+                    iconCacheChars -= entry.getValue().length();
+                    it.remove();
+                }
+            }
+        }
+    }
+
+    /**
+     * Apply the icon shape as an anti-aliased alpha mask.
+     * Canvas.clipPath (the previous approach) is aliased and
+     * left visibly jagged circle edges at home-icon sizes;
+     * DST_IN with an anti-aliased path keeps partial-alpha edge
+     * pixels instead. Square needs no mask.
+     */
+    private static void applyShapeMask(Canvas canvas, String shape, int size) {
+        if ("square".equals(shape)) return;
+        Paint mask = new Paint(Paint.ANTI_ALIAS_FLAG);
+        mask.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
+        canvas.drawPath(shapePath(shape, size), mask);
+    }
+
+    private static void drawManagedBadge(Canvas canvas, int size) {
+        // Work-profile badge: filled circle, bottom-right,
+        // drawn after the shape mask so it can overlap the edge.
+        Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+        ring.setColor(Color.WHITE);
+        Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        fill.setColor(Color.rgb(0x5F, 0x63, 0x68));
+        float cx = size * 0.78f;
+        float cy = size * 0.78f;
+        canvas.drawCircle(cx, cy, size * 0.17f, ring);
+        canvas.drawCircle(cx, cy, size * 0.13f, fill);
+    }
+
+    private static String bitmapBase64(Bitmap bitmap) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+    }
+
+    /** True when a sampled grid finds no opaque-enough pixel. */
+    private static boolean isBlank(Bitmap bitmap, int size) {
+        int step = Math.max(1, size / 24);
+        for (int y = step / 2; y < size; y += step) {
+            for (int x = step / 2; x < size; x += step) {
+                if (Color.alpha(bitmap.getPixel(x, y)) > 16) return false;
+            }
+        }
+        return Color.alpha(bitmap.getPixel(size / 2, size / 2)) <= 16;
+    }
+
+    private static final int[] LETTER_COLORS = {
+            Color.rgb(0x5F, 0x63, 0x68), Color.rgb(0x1A, 0x73, 0xE8),
+            Color.rgb(0x18, 0x80, 0x38), Color.rgb(0xB0, 0x60, 0x00),
+            Color.rgb(0xA5, 0x0E, 0x0E), Color.rgb(0x68, 0x1D, 0x9E),
+            Color.rgb(0x00, 0x77, 0x8B), Color.rgb(0xC2, 0x18, 0x5B),
+    };
+
+    /**
+     * Initial-letter fallback icon: what the shell gets when an
+     * app has no drawable, its adaptive layers are both empty,
+     * or rendering produced a blank bitmap — instead of an
+     * empty string the shell can only draw as a hole. Colour is
+     * a stable hash of the label, so an app keeps its colour
+     * across enumerations. "" only if even this fails.
+     */
+    private static String renderLetterBase64(String label, int size,
+                                             String shape, boolean managed) {
+        Bitmap bitmap = null;
+        try {
+            String text = label == null ? "" : label.trim();
+            String letter = "?";
+            if (!text.isEmpty()) {
+                int cp = text.codePointAt(0);
+                if (Character.isLetterOrDigit(cp)) {
+                    letter = new String(Character.toChars(
+                            Character.toUpperCase(cp)));
+                }
+            }
+            bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bitmap);
+            Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
+            bg.setColor(LETTER_COLORS[(text.hashCode() & 0x7fffffff)
+                    % LETTER_COLORS.length]);
+            canvas.drawRect(0, 0, size, size, bg);
+            Paint fg = new Paint(Paint.ANTI_ALIAS_FLAG);
+            fg.setColor(Color.WHITE);
+            fg.setTextAlign(Paint.Align.CENTER);
+            fg.setTextSize(size * 0.52f);
+            Paint.FontMetrics fm = fg.getFontMetrics();
+            float baseline = size / 2f - (fm.ascent + fm.descent) / 2f;
+            canvas.drawText(letter, size / 2f, baseline, fg);
+            applyShapeMask(canvas, shape, size);
+            if (managed) drawManagedBadge(canvas, size);
+            return bitmapBase64(bitmap);
+        } catch (Exception e) {
+            return "";
+        } finally {
+            if (bitmap != null) bitmap.recycle();
+        }
+    }
+
+    /**
+     * Render one app icon to base64 PNG. {@code themed} uses the
+     * monochrome layer on a system-tinted background when the
+     * icon provides one (API 33+); without a monochrome layer it
+     * falls back to the normal adaptive icon — the shell cannot
+     * distinguish that case, by design (a themed row of holes
+     * would be worse). Non-adaptive (legacy) drawables are drawn
+     * full-bleed and shape-masked like adaptive ones. Any
+     * missing/blank/failed render falls back to the
+     * initial-letter icon for {@code label}.
+     */
     private static String renderIconBase64(Activity activity, Drawable icon, int sizePx,
-                                           String shape, boolean themed, boolean managed) {
-        if (icon == null) return "";
-        int size = Math.max(1, Math.min(1024, sizePx));
+                                           String shape, boolean themed, boolean managed,
+                                           String label) {
+        int size = clampIconPx(sizePx);
+        if (icon == null) return renderLetterBase64(label, size, shape, managed);
         Bitmap bitmap = null;
         try {
             bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
             Canvas canvas = new Canvas(bitmap);
-            Path clip = shapePath(shape, size);
-            canvas.save();
-            canvas.clipPath(clip);
             boolean drawn = false;
             if (icon instanceof AdaptiveIconDrawable) {
                 AdaptiveIconDrawable adaptive = (AdaptiveIconDrawable) icon;
@@ -740,39 +985,34 @@ public final class LauncherBridge {
                             == Configuration.UI_MODE_NIGHT_YES;
                     Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
                     bg.setColor(themedColor(activity, night, true));
-                    canvas.drawPath(clip, bg);
+                    canvas.drawRect(0, 0, size, size, bg);
                     Drawable mono = monochrome.mutate();
                     mono.setTint(themedColor(activity, night, false));
                     drawLayer(mono, canvas, size);
                     drawn = true;
-                } else {
+                } else if (adaptive.getBackground() != null
+                        || adaptive.getForeground() != null) {
                     drawLayer(adaptive.getBackground(), canvas, size);
                     drawLayer(adaptive.getForeground(), canvas, size);
                     drawn = true;
                 }
+                // Both layers null: not drawn — letter fallback
+                // below, instead of a transparent hole.
             }
-            if (!drawn) {
+            if (!drawn && !(icon instanceof AdaptiveIconDrawable)) {
                 Drawable d = icon.mutate();
                 d.setBounds(0, 0, size, size);
                 d.draw(canvas);
+                drawn = true;
             }
-            canvas.restore();
-            if (managed) {
-                // Work-profile badge: filled circle, bottom-right.
-                Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
-                ring.setColor(Color.WHITE);
-                Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-                fill.setColor(Color.rgb(0x5F, 0x63, 0x68));
-                float cx = size * 0.78f;
-                float cy = size * 0.78f;
-                canvas.drawCircle(cx, cy, size * 0.17f, ring);
-                canvas.drawCircle(cx, cy, size * 0.13f, fill);
+            if (!drawn || isBlank(bitmap, size)) {
+                return renderLetterBase64(label, size, shape, managed);
             }
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
-            return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+            applyShapeMask(canvas, shape, size);
+            if (managed) drawManagedBadge(canvas, size);
+            return bitmapBase64(bitmap);
         } catch (Exception e) {
-            return "";
+            return renderLetterBase64(label, size, shape, managed);
         } finally {
             if (bitmap != null) bitmap.recycle();
         }
@@ -783,7 +1023,8 @@ public final class LauncherBridge {
     /**
      * Enumerate launchable apps in every profile (personal, work,
      * private space as exposed). See class doc for the wire format;
-     * icons are 144px circle-masked adaptive renders. A locked
+     * icons are circle-masked adaptive renders at a density-scaled
+     * size (96..144px, see listIconSizePx). A locked
      * profile is skipped without querying it at all, and shortcut
      * caches for apps that were not re-enumerated are dropped, so
      * a profile that locked since the last enumeration cannot
@@ -796,7 +1037,7 @@ public final class LauncherBridge {
         if (launcherApps == null) return "";
         List<ProfileState> states = profileStates(activity, launcherApps);
         StringBuilder sb = new StringBuilder();
-        Map<String, long[]> versionCache = new HashMap<>();
+        int iconSize = listIconSizePx(activity);
         Set<String> enumeratedKeys = new HashSet<>();
         synchronized (TARGETS) {
             TARGETS.clear();
@@ -822,16 +1063,24 @@ public final class LauncherBridge {
                             + "@" + state.serial;
                     if (!enumeratedKeys.add(key)) continue;
                     TARGETS.put(key, new Target(info, state));
-                    long[] version = packageVersion(activity, c.getPackageName(), versionCache);
-                    String icon;
-                    try {
-                        icon = renderIconBase64(activity, info.getIcon(densityFor(144)),
-                                144, "circle", false, state.managed);
-                    } catch (Exception e) {
-                        icon = "";
+                    long[] version = packageVersion(activity, c.getPackageName());
+                    String label = sanitize(String.valueOf(info.getLabel()));
+                    String cacheKey = iconCacheKey(key, iconSize, "circle",
+                            false, false, state.managed, version);
+                    String icon = iconCacheGet(cacheKey);
+                    if (icon == null) {
+                        try {
+                            icon = renderIconBase64(activity,
+                                    info.getIcon(densityFor(iconSize)),
+                                    iconSize, "circle", false, state.managed, label);
+                        } catch (Exception e) {
+                            icon = renderLetterBase64(label, iconSize,
+                                    "circle", state.managed);
+                        }
+                        iconCachePut(cacheKey, icon);
                     }
                     sb.append(key).append('\t')
-                      .append(sanitize(String.valueOf(info.getLabel()))).append('\t')
+                      .append(label).append('\t')
                       .append(c.getPackageName()).append('\t')
                       .append(icon).append('\t')
                       .append(c.getClassName()).append('\t')
@@ -853,7 +1102,15 @@ public final class LauncherBridge {
         return sb.toString();
     }
 
-    /** Re-render one app's icon; base64 PNG, "" if unknown/failed. */
+    /**
+     * Re-render one app's icon; base64 PNG, "" only when the key
+     * is unknown or its profile has locked. A missing/blank
+     * drawable yields the initial-letter fallback, not "".
+     * sizePx is clamped to {@link #MAX_ICON_PX}. Results are
+     * served from the rendered-icon cache when possible (the
+     * locked-profile check above runs before the cache lookup,
+     * so a cached private icon is never served after locking).
+     */
     public static String iconPng(Activity activity, String key, int sizePx,
                                  String shape, boolean themed) {
         Target target;
@@ -864,11 +1121,26 @@ public final class LauncherBridge {
         // A cached private target must not render its icon once
         // the space has locked (that alone reveals the app).
         if (targetLockedNow(activity, target)) return "";
-        int size = Math.max(1, Math.min(1024, sizePx));
+        int size = clampIconPx(sizePx);
+        String shapeName = shape == null ? "circle" : shape;
+        boolean night = (activity.getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        long[] version = packageVersion(activity,
+                target.component.getPackageName());
+        String cacheKey = iconCacheKey(key, size, shapeName, themed, night,
+                target.managed, version);
+        String cached = iconCacheGet(cacheKey);
+        if (cached != null) return cached;
+        String label = sanitize(String.valueOf(target.info.getLabel()));
         try {
             Drawable icon = target.info.getIcon(densityFor(size));
-            String rendered = renderIconBase64(activity, icon, size, shape, themed, target.managed);
-            if (!rendered.isEmpty()) return rendered;
+            String rendered = renderIconBase64(activity, icon, size, shapeName,
+                    themed, target.managed, label);
+            if (!rendered.isEmpty()) {
+                iconCachePut(cacheKey, rendered);
+                return rendered;
+            }
         } catch (Exception e) {
             // fall through to re-query
         }
@@ -883,8 +1155,11 @@ public final class LauncherBridge {
                     synchronized (TARGETS) {
                         target.info = info;
                     }
-                    return renderIconBase64(activity, info.getIcon(densityFor(size)),
-                            size, shape, themed, target.managed);
+                    String rendered = renderIconBase64(activity,
+                            info.getIcon(densityFor(size)),
+                            size, shapeName, themed, target.managed, label);
+                    iconCachePut(cacheKey, rendered);
+                    return rendered;
                 }
             }
         } catch (Exception e) {

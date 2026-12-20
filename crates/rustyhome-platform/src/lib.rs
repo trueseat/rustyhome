@@ -38,8 +38,10 @@ pub struct AppEntry {
     pub last_update_ms: i64,
     /// First install time in epoch ms; 0 if unknown.
     pub first_install_ms: i64,
-    /// PNG bytes of the rendered icon (144px, circle-masked adaptive;
-    /// may be empty if rendering failed).
+    /// PNG bytes of the rendered icon (density-scaled 96..=144px,
+    /// circle-masked adaptive; an initial-letter fallback when the
+    /// app has no usable drawable, so empty only if even that
+    /// failed).
     pub icon_png: Vec<u8>,
 }
 
@@ -487,6 +489,249 @@ pub fn parse_backup_zip_spec(spec: &str) -> Result<Vec<(String, Vec<u8>)>, Strin
     Ok(entries)
 }
 
+// ---- platform quick actions (PlatformActionsBridge) ----
+//
+// One Java dispatch, `PlatformActionsBridge.action(command, arg)`,
+// returning "ok" / "ok\t<detail>" / "error: ..." /
+// "unsupported: ...". The typed wrappers below build the arg
+// strings; validation shared with the Java side lives here so it
+// is host-testable and the shell gets errors before any intent
+// fires. Commands: torch_toggle, torch_set, torch_state,
+// camera_open, calculator_open, alarm_set, alarm_show,
+// timer_set, timer_show, settings_open, web_search, dial,
+// message, lock_screen (always unsupported: it would need
+// device-admin or an accessibility service). No command needs
+// or declares a manifest permission; web_search/dial/message
+// only prefill/open another app and must be called solely from
+// an explicit user tap.
+
+/// Hard cap on rendered icon size, mirrored from LauncherBridge.
+/// Requests above it render at the cap.
+pub const MAX_ICON_PX: u32 = 256;
+
+/// Settings pages accepted by `open_settings_page` /
+/// the `settings_open` command.
+pub const SETTINGS_PAGES: &[&str] = &[
+    "wifi",
+    "bluetooth",
+    "display",
+    "apps",
+    "battery",
+    "sound",
+    "location",
+    "main",
+];
+
+/// One action group from `platform_capabilities`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlatformCapability {
+    /// torch|camera|calculator|alarm|timer|settings|web_search|
+    /// dial|message|lock_screen
+    pub name: String,
+    pub available: bool,
+    pub detail: String,
+}
+
+/// Parse `capabilities` output (`name \t 1-or-0 \t detail`).
+pub fn parse_capabilities(raw: &str) -> Vec<PlatformCapability> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let name = parts.next()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(PlatformCapability {
+                name: name.to_string(),
+                available: parts.next().map(|v| v.trim() == "1").unwrap_or(false),
+                detail: parts.next().unwrap_or("").to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Parse a bridge action result: `Ok(detail)` for "ok" /
+/// "ok\t<detail>" (detail may be "fallback_show_alarms" etc. —
+/// the shell must surface those, the requested thing did not
+/// fully happen), `Err(message)` otherwise, including the
+/// "unsupported: ..." lock_screen result.
+pub fn parse_platform_action_result(raw: &str) -> Result<String, String> {
+    let raw = raw.trim_end_matches(['\n', '\r']);
+    if raw == "ok" {
+        Ok(String::new())
+    } else if let Some(detail) = raw.strip_prefix("ok\t") {
+        Ok(detail.to_string())
+    } else if raw.is_empty() {
+        Err("error: empty bridge reply".into())
+    } else {
+        Err(raw.to_string())
+    }
+}
+
+/// Flatten a label/body/query for a tab-separated bridge arg:
+/// tab/newline become spaces, capped at `max_chars` characters.
+pub fn flatten_arg_field(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .map(|c| {
+            if matches!(c, '\t' | '\n' | '\r') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Keep only dialable characters (digits, leading +, * # for
+/// service codes), dropping separators people type. `None` when
+/// nothing dialable remains. Mirrors the Java-side cleaning.
+pub fn clean_phone_number(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in raw.trim().chars() {
+        if out.len() >= 32 {
+            break;
+        }
+        if c.is_ascii_digit() || c == '*' || c == '#' {
+            out.push(c);
+        } else if c == '+' && out.is_empty() {
+            out.push(c);
+        }
+    }
+    if out.bytes().any(|b| b.is_ascii_digit()) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+pub fn validate_alarm(hour: u32, minute: u32) -> Result<(), String> {
+    if hour > 23 || minute > 59 {
+        return Err("error: alarm time out of range".into());
+    }
+    Ok(())
+}
+
+/// Timer length bounds, mirrored from the Java bridge (7 days).
+pub const MAX_TIMER_SECONDS: u32 = 7 * 24 * 3600;
+
+pub fn validate_timer(seconds: u32) -> Result<(), String> {
+    if seconds == 0 || seconds > MAX_TIMER_SECONDS {
+        return Err("error: timer length out of range".into());
+    }
+    Ok(())
+}
+
+/// Build the `web_search` arg. Without a template the query
+/// goes to the system's ACTION_WEB_SEARCH handler; with one,
+/// the template (chosen by the shell/user, never hardcoded in
+/// the bridge) must be http(s) and contain `%s`.
+pub fn build_web_search_arg(query: &str, template: Option<&str>) -> Result<String, String> {
+    let query = flatten_arg_field(query, 512);
+    if query.is_empty() {
+        return Err("error: empty search query".into());
+    }
+    match template {
+        None => Ok(query),
+        Some(template) => {
+            let template = template.trim();
+            let lower = template.to_lowercase();
+            if !(lower.starts_with("https://") || lower.starts_with("http://"))
+                || !template.contains("%s")
+                || template.contains(['\t', '\n', '\r'])
+            {
+                return Err("error: search url template must be http(s) and contain %s".into());
+            }
+            Ok(format!("{query}\t{template}"))
+        }
+    }
+}
+
+// ---- encrypted backup (BackupCrypto via WidgetBridge) ----
+//
+// The encrypted backup wraps the backup ZIP bytes above:
+// AES-256-GCM, key from PBKDF2-HMAC-SHA256 (600k iterations,
+// random salt/IV, versioned header as GCM AAD). The passphrase
+// is supplied per operation and never stored by the bridge;
+// auto-backup to a user-chosen folder therefore needs the
+// shell to supply it on every run. Wrong passphrase and
+// corruption are indistinguishable and return nothing partial.
+
+/// Minimum passphrase length for creating an encrypted backup
+/// (decryption accepts any non-empty passphrase).
+pub const MIN_BACKUP_PASSPHRASE_CHARS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackupCryptoError {
+    /// Wrong passphrase, or the file is corrupted/tampered.
+    WrongPassphraseOrCorrupt,
+    /// Not a rustyhome encrypted backup at all (e.g. plain ZIP).
+    NotEncrypted,
+    UnsupportedVersion,
+    TooLarge,
+    WeakPassphrase,
+    EmptyPassphrase,
+    Other(String),
+}
+
+impl std::fmt::Display for BackupCryptoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            BackupCryptoError::WrongPassphraseOrCorrupt => "wrong passphrase or corrupted backup",
+            BackupCryptoError::NotEncrypted => "not a rustyhome encrypted backup",
+            BackupCryptoError::UnsupportedVersion => "unsupported encrypted backup version",
+            BackupCryptoError::TooLarge => "backup payload too large",
+            BackupCryptoError::WeakPassphrase => "passphrase too short",
+            BackupCryptoError::EmptyPassphrase => "passphrase is empty",
+            BackupCryptoError::Other(message) => message.as_str(),
+        };
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for BackupCryptoError {}
+
+/// Classify a Java bridge crypto error string.
+pub fn classify_backup_crypto_error(raw: &str) -> BackupCryptoError {
+    let raw = raw.trim();
+    if raw.contains("wrong passphrase or corrupted") {
+        BackupCryptoError::WrongPassphraseOrCorrupt
+    } else if raw.contains("not a rustyhome encrypted backup") {
+        BackupCryptoError::NotEncrypted
+    } else if raw.contains("unsupported encrypted backup version") {
+        BackupCryptoError::UnsupportedVersion
+    } else if raw.contains("too large") {
+        BackupCryptoError::TooLarge
+    } else if raw.contains("passphrase must be at least") {
+        BackupCryptoError::WeakPassphrase
+    } else if raw.contains("passphrase is empty") {
+        BackupCryptoError::EmptyPassphrase
+    } else {
+        BackupCryptoError::Other(raw.to_string())
+    }
+}
+
+/// Auto-backup folder state (`WidgetBridge.autoBackupStatus`).
+/// The folder URI itself is never handed to the shell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AutoBackupStatus {
+    /// A folder was chosen at some point.
+    pub configured: bool,
+    /// The persisted write grant is still held (it can be
+    /// revoked outside the app; then the user must re-choose).
+    pub permission_held: bool,
+}
+
+pub fn parse_auto_backup_status(raw: &str) -> AutoBackupStatus {
+    let mut parts = raw.trim().split('\t');
+    AutoBackupStatus {
+        configured: parts.next().map(|v| v.trim() == "1").unwrap_or(false),
+        permission_held: parts.next().map(|v| v.trim() == "1").unwrap_or(false),
+    }
+}
+
 static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 /// Milliseconds since `android_main` entry (process start proxy).
@@ -783,9 +1028,14 @@ mod android_impl {
 
     /// Re-render one app's icon. `shape` is one of
     /// `circle|rounded_square|squircle|square|teardrop` (unknown values
-    /// render as circle). `themed` uses the monochrome layer on a solid
-    /// system-tinted background where available (API 33+ adaptive icons).
-    /// Empty vec if the key is unknown or rendering failed.
+    /// render as circle), applied as an anti-aliased mask. `themed`
+    /// uses the monochrome layer on a solid system-tinted background
+    /// where available (API 33+ adaptive icons; without a monochrome
+    /// layer it falls back to the normal icon). `size_px` is clamped
+    /// to [`MAX_ICON_PX`]. A missing/blank drawable yields an
+    /// initial-letter fallback icon, not an empty vec; empty only
+    /// when the key is unknown or its profile has locked. Renders
+    /// are cached in Java (invalidated on package/profile change).
     pub fn icon_png(
         key: &str,
         component: &str,
@@ -795,7 +1045,7 @@ mod android_impl {
         pack: &str,
         override_drawable: &str,
     ) -> Vec<u8> {
-        let size = size_px.min(i32::MAX as u32) as i32;
+        let size = size_px.min(MAX_ICON_PX) as i32;
         // Icon pack first (M2): a mapped/override drawable wins; empty
         // result falls back to the system icon below.
         if !pack.is_empty() {
@@ -982,7 +1232,15 @@ mod android_impl {
     /// the shortcut sweep; on unavailable also drop every cached
     /// app/shortcut row for that profile — a locked Private Space
     /// must vanish from search and home immediately), or
-    /// `shortcuts_sweep_truncated` (a sweep cap was hit).
+    /// `shortcuts_sweep_truncated` (a sweep cap was hit), or
+    /// `torch_changed 0/1` (flashlight changed outside rustyhome,
+    /// e.g. quick-settings tile), or `import_encrypted_failed
+    /// <reason>` (wrong_passphrase / corrupt / not_encrypted /
+    /// unsupported_version / too_large / cancelled / io — offer a
+    /// passphrase retry on wrong_passphrase), or
+    /// `auto_backup_folder_ready` / `auto_backup_folder_failed`,
+    /// or `auto_backup_done` / `auto_backup_failed <reason>`
+    /// (no_folder / permission_lost / weak_passphrase / io).
     pub fn poll_events() -> Vec<String> {
         match call_string_activity(jni::jni_str!("pollEvents")) {
             Ok(raw) => raw
@@ -1476,6 +1734,350 @@ mod android_impl {
         .filter(|s| !s.is_empty())
     }
 
+    // ---- platform quick actions + encrypted/auto backup ----
+    //
+    // Bridge protocol (see PlatformActionsBridge / WidgetBridge
+    // class docs for the full contract):
+    //   PlatformActionsBridge.action(Activity, command, arg)
+    //     -> "ok" | "ok\t<detail>" | "error: ..." | "unsupported: ..."
+    //   PlatformActionsBridge.capabilities(Activity)
+    //     -> "name\t1-or-0\tdetail" lines (cached 5 min in Java)
+    //   WidgetBridge.encryptBackupPayload(Activity, b64, passphrase)
+    //   WidgetBridge.decryptBackupPayload(Activity, b64, passphrase)
+    //     -> base64, or "error: ..." (classify_backup_crypto_error)
+    //   WidgetBridge.exportEncryptedBackupZip(Activity, spec, passphrase)
+    //     -> "ok" once the picker launches; export_done/export_failed
+    //   WidgetBridge.importEncryptedBackupZip(Activity, passphrase)
+    //     -> "ok" once launched; import_zip_ready (then
+    //        take_imported_backup_zip) or
+    //        "import_encrypted_failed <reason>" event
+    //   WidgetBridge.chooseAutoBackupFolder(Activity)
+    //     -> "ok" once launched; auto_backup_folder_ready/failed
+    //   WidgetBridge.autoBackupStatus(Activity)
+    //     -> "configured\tpermissionHeld" (0/1 fields)
+    //   WidgetBridge.clearAutoBackupFolder(Activity) -> "ok"/"error:..."
+    //   WidgetBridge.autoBackupNow(Activity, spec, passphrase)
+    //     -> "ok" once started; auto_backup_done /
+    //        "auto_backup_failed <reason>" event
+
+    fn call_class_string_activity_str_str(
+        class: &str,
+        method: &'static jni::strings::JNIStr,
+        arg_a: &str,
+        arg_b: &str,
+    ) -> Result<String, String> {
+        with_class(class, |env, activity, cls| {
+            let j_a = env.new_string(arg_a).map_err(|e| e.to_string())?;
+            let j_b = env.new_string(arg_b).map_err(|e| e.to_string())?;
+            call_string(
+                env,
+                cls,
+                method,
+                jni::jni_sig!(
+                    "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
+                ),
+                &[
+                    JValue::Object(activity),
+                    JValue::Object(&j_a),
+                    JValue::Object(&j_b),
+                ],
+            )
+        })
+    }
+
+    /// Run one platform action command (see the command table in
+    /// PlatformActionsBridge). `Ok(detail)` on success — detail
+    /// is "" normally, or a fallback token such as
+    /// "fallback_show_alarms" / "fallback_main" when the exact
+    /// request could not be honoured and a nearby screen opened
+    /// instead; the shell must surface that. Prefer the typed
+    /// wrappers below; this is the escape hatch.
+    pub fn platform_action(command: &str, arg: &str) -> Result<String, String> {
+        let raw = call_class_string_activity_str_str(
+            "dev.rustyhome.PlatformActionsBridge",
+            jni::jni_str!("action"),
+            command,
+            arg,
+        )?;
+        parse_platform_action_result(&raw)
+    }
+
+    /// Which action groups this device can fulfil, for greying
+    /// out quick actions. Cached in Java for 5 minutes; actions
+    /// themselves never consult the cache. `lock_screen` is
+    /// always unavailable (device-admin/accessibility only).
+    pub fn platform_capabilities() -> Vec<PlatformCapability> {
+        call_class_string_activity(
+            "dev.rustyhome.PlatformActionsBridge",
+            jni::jni_str!("capabilities"),
+        )
+        .map(|raw| parse_capabilities(&raw))
+        .unwrap_or_default()
+    }
+
+    fn torch_result(raw: Result<String, String>) -> Result<bool, String> {
+        match raw?.as_str() {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            other => Err(format!("error: unexpected torch state {other:?}")),
+        }
+    }
+
+    /// Toggle the flashlight (CameraManager; no CAMERA
+    /// permission). Returns the new state.
+    pub fn torch_toggle() -> Result<bool, String> {
+        torch_result(platform_action("torch_toggle", ""))
+    }
+
+    /// Set the flashlight on/off. Returns the resulting state.
+    pub fn torch_set(on: bool) -> Result<bool, String> {
+        torch_result(platform_action("torch_set", if on { "1" } else { "0" }))
+    }
+
+    /// Current flashlight state. Err when there is no flash unit.
+    /// External changes (quick-settings tile) also arrive as
+    /// `torch_changed 0/1` platform events.
+    pub fn torch_state() -> Result<bool, String> {
+        torch_result(platform_action("torch_state", ""))
+    }
+
+    /// Open the camera app (photo, or video capture when
+    /// `video`). No CAMERA permission: the camera app owns it.
+    pub fn open_camera(video: bool) -> Result<(), String> {
+        platform_action("camera_open", if video { "video" } else { "photo" })?;
+        Ok(())
+    }
+
+    /// Open the calculator app (APP_CALCULATOR category, then
+    /// known calculator packages).
+    pub fn open_calculator() -> Result<(), String> {
+        platform_action("calculator_open", "")?;
+        Ok(())
+    }
+
+    /// Ask the clock app to set an alarm. `Ok("")` when accepted
+    /// (its confirmation UI still shows — SKIP_UI is never used,
+    /// it needs the SET_ALARM permission rustyhome does not
+    /// declare); `Ok("fallback_show_alarms")` when the clock app
+    /// refused and only the alarms list opened — the alarm was
+    /// NOT set, tell the user.
+    pub fn set_alarm(hour: u32, minute: u32, label: &str) -> Result<String, String> {
+        validate_alarm(hour, minute)?;
+        let label = flatten_arg_field(label, 100);
+        let arg = if label.is_empty() {
+            format!("{hour}\t{minute}")
+        } else {
+            format!("{hour}\t{minute}\t{label}")
+        };
+        platform_action("alarm_set", &arg)
+    }
+
+    pub fn show_alarms() -> Result<(), String> {
+        platform_action("alarm_show", "")?;
+        Ok(())
+    }
+
+    /// Ask the clock app to start a timer; same fallback
+    /// contract as [`set_alarm`] ("fallback_show_timers").
+    pub fn set_timer(seconds: u32, label: &str) -> Result<String, String> {
+        validate_timer(seconds)?;
+        let label = flatten_arg_field(label, 100);
+        let arg = if label.is_empty() {
+            format!("{seconds}")
+        } else {
+            format!("{seconds}\t{label}")
+        };
+        platform_action("timer_set", &arg)
+    }
+
+    pub fn show_timers() -> Result<(), String> {
+        platform_action("timer_show", "")?;
+        Ok(())
+    }
+
+    /// Open a system settings page: one of [`SETTINGS_PAGES`]
+    /// (wifi, bluetooth, display, apps, battery, sound,
+    /// location, main). `Ok("fallback_main")` when the page had
+    /// no handler and main Settings opened instead.
+    pub fn open_settings_page(page: &str) -> Result<String, String> {
+        if !SETTINGS_PAGES.contains(&page) {
+            return Err(format!("error: unknown settings page {page}"));
+        }
+        platform_action("settings_open", page)
+    }
+
+    /// Open a web search for `query` in the browser/handler app.
+    /// TAP-ONLY: call solely from an explicit user tap; the
+    /// query goes to the app the user then sees. Without
+    /// `template`, ACTION_WEB_SEARCH decides the handler; with
+    /// one (http(s), containing `%s`, chosen by shell/user —
+    /// never hardcoded here) that URL opens instead.
+    pub fn web_search(query: &str, template: Option<&str>) -> Result<(), String> {
+        let arg = build_web_search_arg(query, template)?;
+        platform_action("web_search", &arg)?;
+        Ok(())
+    }
+
+    /// Open the dialer with `number` prefilled (ACTION_DIAL).
+    /// TAP-ONLY; nothing is dialed until the user presses call.
+    /// No CALL_PHONE permission.
+    pub fn dial(number: &str) -> Result<(), String> {
+        let number = clean_phone_number(number).ok_or("error: no dialable number")?;
+        platform_action("dial", &number)?;
+        Ok(())
+    }
+
+    /// Open the messaging app with number/body prefilled
+    /// (ACTION_SENDTO smsto:). TAP-ONLY; the user presses send.
+    /// No SEND_SMS permission.
+    pub fn message(number: &str, body: &str) -> Result<(), String> {
+        let number = clean_phone_number(number).ok_or("error: no dialable number")?;
+        let body = flatten_arg_field(body, 1000);
+        let arg = if body.is_empty() {
+            number
+        } else {
+            format!("{number}\t{body}")
+        };
+        platform_action("message", &arg)?;
+        Ok(())
+    }
+
+    /// Always `Err("unsupported: ...")`: locking needs
+    /// device-admin or an accessibility service, neither of
+    /// which rustyhome uses. Exists so the shell has one typed
+    /// call to grey out via [`platform_capabilities`].
+    pub fn lock_screen() -> Result<(), String> {
+        platform_action("lock_screen", "")?;
+        Ok(())
+    }
+
+    /// Encrypt backup payload bytes (normally the backup ZIP)
+    /// with a passphrase: AES-256-GCM, PBKDF2-HMAC-SHA256 600k
+    /// iterations, random salt/IV, versioned header. Passphrase
+    /// must be at least [`MIN_BACKUP_PASSPHRASE_CHARS`]
+    /// characters. Synchronous and deliberately slow (~a
+    /// second); call off the UI path. The passphrase is not
+    /// stored anywhere.
+    pub fn encrypt_backup_payload(
+        plain: &[u8],
+        passphrase: &str,
+    ) -> Result<Vec<u8>, BackupCryptoError> {
+        if plain.len() > MAX_BACKUP_ZIP_TOTAL_BYTES {
+            return Err(BackupCryptoError::TooLarge);
+        }
+        let raw = call_class_string_activity_str_str(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("encryptBackupPayload"),
+            &b64_encode(plain),
+            passphrase,
+        )
+        .map_err(BackupCryptoError::Other)?;
+        if raw.starts_with("error:") {
+            return Err(classify_backup_crypto_error(&raw));
+        }
+        b64_decode_strict(raw.trim())
+            .ok_or_else(|| BackupCryptoError::Other("bad base64 from bridge".into()))
+    }
+
+    /// Decrypt an encrypted-backup envelope. Wrong passphrase
+    /// and corruption share
+    /// [`BackupCryptoError::WrongPassphraseOrCorrupt`] and
+    /// return nothing partial. Synchronous, same threading note
+    /// as [`encrypt_backup_payload`].
+    pub fn decrypt_backup_payload(
+        envelope: &[u8],
+        passphrase: &str,
+    ) -> Result<Vec<u8>, BackupCryptoError> {
+        let raw = call_class_string_activity_str_str(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("decryptBackupPayload"),
+            &b64_encode(envelope),
+            passphrase,
+        )
+        .map_err(BackupCryptoError::Other)?;
+        if raw.starts_with("error:") {
+            return Err(classify_backup_crypto_error(&raw));
+        }
+        b64_decode_strict(raw.trim())
+            .ok_or_else(|| BackupCryptoError::Other("bad base64 from bridge".into()))
+    }
+
+    /// Export an encrypted backup ZIP (spec from
+    /// [`encode_backup_zip_spec`]) through the document picker;
+    /// completion is the shared `export_done` / `export_failed`
+    /// platform event. The file is `rustyhome-backup.rhb`
+    /// ciphertext; only the passphrase opens it.
+    pub fn export_encrypted_backup_zip(spec: &str, passphrase: &str) -> Result<(), String> {
+        status(call_class_string_activity_str_str(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("exportEncryptedBackupZip"),
+            spec,
+            passphrase,
+        ))
+    }
+
+    /// Import an encrypted backup through the document picker;
+    /// completion is `import_zip_ready` (then
+    /// [`take_imported_backup_zip`], same as plain import) or
+    /// an `import_encrypted_failed <reason>` event (reason:
+    /// wrong_passphrase, corrupt, not_encrypted,
+    /// unsupported_version, too_large, cancelled, io) so the
+    /// shell can offer a passphrase retry. The decrypted ZIP
+    /// passes the same hostile-archive validation as plain
+    /// import before the spec is handed over.
+    pub fn import_encrypted_backup_zip(passphrase: &str) -> Result<(), String> {
+        status(call_class_string_activity_str(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("importEncryptedBackupZip"),
+            passphrase,
+        ))
+    }
+
+    /// Ask the user to pick the auto-backup folder; the grant
+    /// is persisted (read+write) across reboots. Completion is
+    /// `auto_backup_folder_ready` / `auto_backup_folder_failed`.
+    pub fn choose_auto_backup_folder() -> Result<(), String> {
+        status(call_class_string_activity(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("chooseAutoBackupFolder"),
+        ))
+    }
+
+    pub fn auto_backup_status() -> AutoBackupStatus {
+        call_class_string_activity(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("autoBackupStatus"),
+        )
+        .map(|raw| parse_auto_backup_status(&raw))
+        .unwrap_or_default()
+    }
+
+    /// Forget the auto-backup folder and release its grant.
+    pub fn clear_auto_backup_folder() -> Result<(), String> {
+        status(call_class_string_activity(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("clearAutoBackupFolder"),
+        ))
+    }
+
+    /// Write an encrypted backup into the chosen folder now
+    /// (timestamped `.rhb`, newest 5 kept). `Ok` means started;
+    /// completion is `auto_backup_done` /
+    /// `auto_backup_failed <reason>`. There is no scheduler in
+    /// the bridge and the passphrase is never stored, so the
+    /// shell triggers this (layout change / app start) and
+    /// supplies the passphrase every run. The folder may be a
+    /// cloud provider's; only ciphertext lands there, though
+    /// file names reveal backup times.
+    pub fn auto_backup_now(spec: &str, passphrase: &str) -> Result<(), String> {
+        status(call_class_string_activity_str_str(
+            "dev.rustyhome.WidgetBridge",
+            jni::jni_str!("autoBackupNow"),
+            spec,
+            passphrase,
+        ))
+    }
+
     pub fn safe_area() -> Insets {
         if let Some(platform) = jni_helpers::platform() {
             if let Some(win) = platform.primary_window() {
@@ -1662,6 +2264,86 @@ mod stub {
     pub fn take_imported_backup_zip() -> Option<String> {
         None
     }
+    pub fn platform_action(_command: &str, _arg: &str) -> Result<String, String> {
+        Err("not Android".into())
+    }
+    pub fn platform_capabilities() -> Vec<PlatformCapability> {
+        Vec::new()
+    }
+    pub fn torch_toggle() -> Result<bool, String> {
+        Err("not Android".into())
+    }
+    pub fn torch_set(_on: bool) -> Result<bool, String> {
+        Err("not Android".into())
+    }
+    pub fn torch_state() -> Result<bool, String> {
+        Err("not Android".into())
+    }
+    pub fn open_camera(_video: bool) -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn open_calculator() -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn set_alarm(_hour: u32, _minute: u32, _label: &str) -> Result<String, String> {
+        Err("not Android".into())
+    }
+    pub fn show_alarms() -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn set_timer(_seconds: u32, _label: &str) -> Result<String, String> {
+        Err("not Android".into())
+    }
+    pub fn show_timers() -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn open_settings_page(_page: &str) -> Result<String, String> {
+        Err("not Android".into())
+    }
+    pub fn web_search(_query: &str, _template: Option<&str>) -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn dial(_number: &str) -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn message(_number: &str, _body: &str) -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn lock_screen() -> Result<(), String> {
+        Err("unsupported: locking the screen requires device-admin \
+                or an accessibility service, neither of which rustyhome uses"
+            .into())
+    }
+    pub fn encrypt_backup_payload(
+        _plain: &[u8],
+        _passphrase: &str,
+    ) -> Result<Vec<u8>, BackupCryptoError> {
+        Err(BackupCryptoError::Other("not Android".into()))
+    }
+    pub fn decrypt_backup_payload(
+        _envelope: &[u8],
+        _passphrase: &str,
+    ) -> Result<Vec<u8>, BackupCryptoError> {
+        Err(BackupCryptoError::Other("not Android".into()))
+    }
+    pub fn export_encrypted_backup_zip(_spec: &str, _passphrase: &str) -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn import_encrypted_backup_zip(_passphrase: &str) -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn choose_auto_backup_folder() -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn auto_backup_status() -> AutoBackupStatus {
+        AutoBackupStatus::default()
+    }
+    pub fn clear_auto_backup_folder() -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn auto_backup_now(_spec: &str, _passphrase: &str) -> Result<(), String> {
+        Err("not Android".into())
+    }
     pub fn badge_counts() -> Vec<(String, i32, u32)> {
         Vec::new()
     }
@@ -1820,5 +2502,112 @@ mod tests {
         assert!(b64_decode_strict("QQ==").unwrap() == b"A");
         assert!(b64_decode_strict("QQ=A").is_none());
         assert!(b64_decode_strict("QQ==QQ==").is_none());
+    }
+    #[test]
+    fn platform_action_result_parses_ok_detail_and_errors() {
+        assert_eq!(parse_platform_action_result("ok").unwrap(), "");
+        assert_eq!(parse_platform_action_result("ok\t1").unwrap(), "1");
+        assert_eq!(
+            parse_platform_action_result("ok\tfallback_show_alarms").unwrap(),
+            "fallback_show_alarms"
+        );
+        assert!(parse_platform_action_result("error: no flash unit").is_err());
+        assert!(parse_platform_action_result("unsupported: device-admin").is_err());
+        assert!(parse_platform_action_result("").is_err());
+    }
+
+    #[test]
+    fn capabilities_parse() {
+        let caps =
+            parse_capabilities("torch\t1\tflash unit\nlock_screen\t0\trequires device-admin\n\n");
+        assert_eq!(caps.len(), 2);
+        assert!(caps[0].available && caps[0].name == "torch");
+        assert!(!caps[1].available);
+        assert!(parse_capabilities("").is_empty());
+    }
+
+    #[test]
+    fn phone_number_cleaning() {
+        assert_eq!(
+            clean_phone_number("+48 600-100-200").unwrap(),
+            "+48600100200"
+        );
+        assert_eq!(clean_phone_number("(600) 100.200").unwrap(), "600100200");
+        assert_eq!(clean_phone_number("*#06#").unwrap(), "*#06#");
+        assert_eq!(clean_phone_number("112").unwrap(), "112");
+        assert!(clean_phone_number("").is_none());
+        assert!(clean_phone_number("+").is_none());
+        assert!(clean_phone_number("call me").is_none());
+        // A + in the middle is dropped, not kept.
+        assert_eq!(clean_phone_number("600+100").unwrap(), "600100");
+    }
+
+    #[test]
+    fn alarm_timer_and_search_arg_validation() {
+        assert!(validate_alarm(7, 30).is_ok());
+        assert!(validate_alarm(24, 0).is_err());
+        assert!(validate_alarm(7, 60).is_err());
+        assert!(validate_timer(60).is_ok());
+        assert!(validate_timer(0).is_err());
+        assert!(validate_timer(MAX_TIMER_SECONDS + 1).is_err());
+        assert_eq!(
+            build_web_search_arg("rusty home", None).unwrap(),
+            "rusty home"
+        );
+        assert_eq!(
+            build_web_search_arg("a\tb", Some("https://example.org/?q=%s")).unwrap(),
+            "a b\thttps://example.org/?q=%s"
+        );
+        assert!(build_web_search_arg("", None).is_err());
+        assert!(build_web_search_arg("x", Some("https://example.org/")).is_err());
+        assert!(build_web_search_arg("x", Some("javascript:alert(%s)")).is_err());
+        assert!(SETTINGS_PAGES.contains(&"battery"));
+    }
+
+    #[test]
+    fn backup_crypto_error_classification() {
+        assert_eq!(
+            classify_backup_crypto_error("error: wrong passphrase or corrupted backup"),
+            BackupCryptoError::WrongPassphraseOrCorrupt
+        );
+        assert_eq!(
+            classify_backup_crypto_error("error: not a rustyhome encrypted backup"),
+            BackupCryptoError::NotEncrypted
+        );
+        assert_eq!(
+            classify_backup_crypto_error("error: unsupported encrypted backup version"),
+            BackupCryptoError::UnsupportedVersion
+        );
+        assert_eq!(
+            classify_backup_crypto_error("error: passphrase must be at least 8 characters"),
+            BackupCryptoError::WeakPassphrase
+        );
+        assert_eq!(
+            classify_backup_crypto_error("error: passphrase is empty"),
+            BackupCryptoError::EmptyPassphrase
+        );
+        assert!(matches!(
+            classify_backup_crypto_error("error: something else"),
+            BackupCryptoError::Other(_)
+        ));
+    }
+
+    #[test]
+    fn auto_backup_status_parses() {
+        assert_eq!(
+            parse_auto_backup_status("1\t1"),
+            AutoBackupStatus {
+                configured: true,
+                permission_held: true
+            }
+        );
+        assert_eq!(
+            parse_auto_backup_status("1\t0"),
+            AutoBackupStatus {
+                configured: true,
+                permission_held: false
+            }
+        );
+        assert_eq!(parse_auto_backup_status(""), AutoBackupStatus::default());
     }
 }
