@@ -16,6 +16,7 @@ import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
 import android.graphics.RectF;
 import android.graphics.drawable.AdaptiveIconDrawable;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.util.Base64;
 import android.util.Xml;
@@ -63,7 +64,8 @@ import java.util.Set;
  *       throw, including for a null activity or unknown pack.</li>
  *   <li>Parsed packs are cached per package (at most
  *       {@value #MAX_CACHED_PACKS}, eldest evicted) and reloaded when the
- *       pack's versionCode changes. Failed loads are not cached.</li>
+ *       pack's versionCode changes (checked at most once a minute per
+ *       pack, not per icon). Failed loads are not cached.</li>
  *   <li>Mapping entries are capped at {@value #MAX_MAPPING_ENTRIES};
  *       a later duplicate component wins over an earlier one.
  *       {@link #packDrawables} returns at most
@@ -97,8 +99,10 @@ public final class IconPackBridge {
     private static final int MAX_NAME_SET = 25000;
     private static final int MAX_XML_EVENTS = 300000;
     private static final int MAX_CACHED_PACKS = 8;
+    private static final long VERSION_CHECK_TTL_MS = 60 * 1000;
+    private static final int MAX_DRAWABLE_ID_CACHE = 512;
 
-    /** One parsed icon pack. Immutable after construction. */
+    /** One parsed icon pack. Mapping immutable; caches below mutate. */
     private static final class Pack {
         final String pkg;
         final long versionCode;
@@ -112,6 +116,10 @@ public final class IconPackBridge {
         final String iconMask;  // drawable name or null
         final String iconUpon;  // drawable name or null
         final float scale;      // icon scale factor, 1 = full size
+        /** Last PackageManager version check (guarded by CACHE). */
+        long lastVersionCheckMs;
+        /** Drawable name -> resource id (0 = absent), bounded. */
+        final Map<String, Integer> drawableIds = new HashMap<>();
 
         Pack(String pkg, long versionCode, Context context, Resources resources,
              Map<String, String> mapping, List<String> drawableNames,
@@ -245,6 +253,20 @@ public final class IconPackBridge {
         if (activity == null || packPkg == null) return null;
         String pkg = packPkg.trim();
         if (pkg.isEmpty()) return null;
+        // Version-check at most once per TTL per pack: this ran a
+        // PackageManager query on every icon render (one binder
+        // call per app icon) to catch pack updates. An updated
+        // pack is still picked up within the TTL, and a pack
+        // whose resources vanished fails rendering and falls
+        // back to the system icon in the meantime.
+        long now = System.currentTimeMillis();
+        synchronized (CACHE) {
+            Pack cached = CACHE.get(pkg);
+            if (cached != null
+                    && now - cached.lastVersionCheckMs < VERSION_CHECK_TTL_MS) {
+                return cached;
+            }
+        }
         long version = packageVersionCode(activity, pkg);
         if (version < 0) {
             synchronized (CACHE) {
@@ -254,12 +276,16 @@ public final class IconPackBridge {
         }
         synchronized (CACHE) {
             Pack cached = CACHE.get(pkg);
-            if (cached != null && cached.versionCode == version) return cached;
+            if (cached != null && cached.versionCode == version) {
+                cached.lastVersionCheckMs = now;
+                return cached;
+            }
             Pack loaded = parsePack(activity, pkg, version);
             if (loaded == null) {
                 CACHE.remove(pkg);
                 return null;
             }
+            loaded.lastVersionCheckMs = now;
             CACHE.put(pkg, loaded);
             return loaded;
         }
@@ -548,17 +574,55 @@ public final class IconPackBridge {
         return path;
     }
 
-    /** Load a pack drawable by name at a density covering sizePx; null if absent. */
+    /**
+     * Load a pack drawable by name at a density covering sizePx;
+     * null if absent. Resource ids are cached per pack
+     * (getIdentifier is a string-table walk per call, and this
+     * runs up to four times per icon). A raster drawable far
+     * larger than the render size — packs shipping 512px PNGs in
+     * drawable-nodpi — is downscaled once here so the draw does
+     * not walk the full bitmap; the shared resource bitmap
+     * itself is never recycled.
+     */
     private static Drawable loadDrawable(Pack pack, String name, int sizePx) {
         if (name == null) return null;
         try {
-            int id = pack.resources.getIdentifier(name, "drawable", pack.pkg);
-            if (id == 0) return null;
-            try {
-                return pack.resources.getDrawableForDensity(id, densityFor(sizePx), null);
-            } catch (Exception e) {
-                return pack.resources.getDrawable(id, null);
+            int id;
+            synchronized (pack.drawableIds) {
+                Integer cached = pack.drawableIds.get(name);
+                if (cached != null) {
+                    id = cached;
+                } else {
+                    id = pack.resources.getIdentifier(name, "drawable", pack.pkg);
+                    if (pack.drawableIds.size() >= MAX_DRAWABLE_ID_CACHE) {
+                        pack.drawableIds.clear();
+                    }
+                    pack.drawableIds.put(name, id);
+                }
             }
+            if (id == 0) return null;
+            Drawable drawable;
+            try {
+                drawable = pack.resources.getDrawableForDensity(
+                        id, densityFor(sizePx), null);
+            } catch (Exception e) {
+                drawable = pack.resources.getDrawable(id, null);
+            }
+            if (drawable instanceof BitmapDrawable) {
+                Bitmap bitmap = ((BitmapDrawable) drawable).getBitmap();
+                int cap = Math.max(LauncherBridge.MAX_ICON_PX, sizePx * 2);
+                if (bitmap != null && (bitmap.getWidth() > cap
+                        || bitmap.getHeight() > cap)) {
+                    float scale = Math.min((float) cap / bitmap.getWidth(),
+                            (float) cap / bitmap.getHeight());
+                    Bitmap scaled = Bitmap.createScaledBitmap(bitmap,
+                            Math.max(1, Math.round(bitmap.getWidth() * scale)),
+                            Math.max(1, Math.round(bitmap.getHeight() * scale)),
+                            true);
+                    return new BitmapDrawable(pack.resources, scaled);
+                }
+            }
+            return drawable;
         } catch (Exception e) {
             return null;
         }
@@ -602,8 +666,10 @@ public final class IconPackBridge {
      * pack — the caller falls back to the system icon. Never throws.
      *
      * <p>{@code shape} is one of circle/rounded_square/squircle/square/
-     * teardrop (unknown = circle), same as LauncherBridge. sizePx is
-     * clamped to 1..1024. iconback/mask/upon/scale apply whenever the
+     * teardrop (unknown = circle), same as LauncherBridge, applied as
+     * an anti-aliased alpha mask. sizePx is clamped to
+     * 1..LauncherBridge.MAX_ICON_PX (256). iconback/mask/upon/scale
+     * apply whenever the
      * pack defines them; see class doc.
      */
     public static String iconPng(Activity activity, String packPkg, String component,
@@ -624,7 +690,7 @@ public final class IconPackBridge {
                 }
                 if (name == null) return "";
             }
-            int size = Math.max(1, Math.min(1024, sizePx));
+            int size = LauncherBridge.clampIconPx(sizePx);
             Drawable icon = loadDrawable(pack, name, size);
             if (icon == null) return "";
             Drawable back = loadDrawable(pack, pack.iconBack, size);
@@ -634,8 +700,6 @@ public final class IconPackBridge {
 
             bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
             Canvas canvas = new Canvas(bitmap);
-            canvas.save();
-            canvas.clipPath(shapePath(shape, size));
             if (framed) {
                 drawDrawable(back, canvas, 0, 0, size, size);
                 int inset = Math.round(size * (1f - pack.scale) / 2f);
@@ -654,7 +718,14 @@ public final class IconPackBridge {
             } else {
                 drawDrawable(icon, canvas, 0, 0, size, size);
             }
-            canvas.restore();
+            // Anti-aliased shape mask (clipPath is aliased and
+            // jagged at icon sizes; same fix as LauncherBridge).
+            if (!"square".equals(shape)) {
+                Paint shapeMask = new Paint(Paint.ANTI_ALIAS_FLAG);
+                shapeMask.setXfermode(
+                        new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
+                canvas.drawPath(shapePath(shape, size), shapeMask);
+            }
 
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
