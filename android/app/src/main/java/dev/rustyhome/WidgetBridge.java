@@ -4450,7 +4450,7 @@ public final class WidgetBridge {
         }
         Collections.sort(backups, new Comparator<String[]>() {
             @Override public int compare(String[] a, String[] b) {
-                long byModified = Long.compare(
+                int byModified = Long.compare(
                         Long.parseLong(b[2]), Long.parseLong(a[2]));
                 return byModified != 0 ? byModified : b[1].compareTo(a[1]);
             }
