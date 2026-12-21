@@ -1994,6 +1994,15 @@ const PAN_DRAWER_CLOSE_PX: f32 = 96.0;
 /// drag requires a claimed long press first, which suppresses the
 /// pan entirely), and the old 700ms gate is part of why swipes
 /// felt dead even where delivery worked.
+/// While the -1 feed panel is open it owns touches; any pan
+/// that still reaches the launcher (provider window behind /
+/// not touchable) must not fire home gestures (shade, Apps,
+/// page turn) underneath it. Only a clearly horizontal
+/// leftward swipe closes the feed.
+fn feed_open_pan_closes(dx: f32, dy: f32) -> bool {
+    dx < -64.0 && dx.abs() > dy.abs() * 1.5
+}
+
 fn pan_decision(
     on_home: bool,
     on_drawer: bool,
@@ -6658,6 +6667,20 @@ impl Home {
     fn evaluate_pan(&mut self) {
         let Some(pan) = &self.pan else { return };
         if pan.fired || pan.blocked.is_some() {
+            return;
+        }
+        if self.feed_open {
+            // The feed panel owns input while open; never fire
+            // home gestures underneath it. Leftward swipe is
+            // the close gesture (provider also handles it).
+            let (dx, dy) = (pan.dx, pan.dy);
+            if feed_open_pan_closes(dx, dy) {
+                if let Some(pan) = &mut self.pan {
+                    pan.fired = true;
+                }
+                self.diag(format!("pan fired close-feed dx={dx:.0} dy={dy:.0}"));
+                self.close_feed();
+            }
             return;
         }
         let (dx, dy, drawer_at_top, scroll_kind, scroll_start_offset, pan_start) = (
@@ -15748,6 +15771,15 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].app, mail);
         assert_eq!(entries[0].shortcut_id, "compose");
+    }
+
+    #[test]
+    fn feed_open_pan_only_leftward_closes() {
+        assert!(feed_open_pan_closes(-100.0, 10.0));
+        assert!(!feed_open_pan_closes(-100.0, 90.0)); // vertical scroll
+        assert!(!feed_open_pan_closes(100.0, 0.0)); // opening direction
+        assert!(!feed_open_pan_closes(-40.0, 0.0)); // below threshold
+        assert!(!feed_open_pan_closes(0.0, -120.0)); // swipe up
     }
 
     #[test]

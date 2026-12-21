@@ -6,6 +6,14 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
+## [0.12.1] — 2026-12-21 (versionCode 1201)
+
+- Feed (-1 panel) scroll fix, launcher side: while the feed is
+  open, pans reaching the launcher no longer fire home gestures
+  underneath it (shade/Apps/page turn); a leftward swipe closes
+  the feed. The provider-side window-type fix is rustyfeed
+  0.2.1 (panel was behind the launcher window for input).
+
 ## [0.12.0] — 2026-12-20 (versionCode 1200)
 
 Discovery feed layer: ILauncherOverlay (-1 panel) client.
