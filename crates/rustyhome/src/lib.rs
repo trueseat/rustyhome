@@ -2003,6 +2003,107 @@ fn feed_open_pan_closes(dx: f32, dy: f32) -> bool {
     dx < -64.0 && dx.abs() > dy.abs() * 1.5
 }
 
+/// Whether the cached provider list must be re-queried before
+/// trusting it for `selected`: never loaded yet, or the selected
+/// package is absent from a non-empty stale list (0.12.1 bug: a
+/// provider installed after an earlier refresh stayed invisible
+/// until the user tapped Refresh, and Settings claimed
+/// "not installed" from the empty initial list).
+fn feed_needs_provider_refresh(
+    loaded: bool,
+    providers: &[platform::FeedProvider],
+    selected: &str,
+) -> bool {
+    !loaded || !providers.iter().any(|p| p.package == selected)
+}
+
+/// What an open request (swipe past threshold, or Settings
+/// "Open feed") should do given the binding state. Binding is
+/// async: `bindService` returns long before
+/// `onServiceConnected`, so an open issued in between must queue
+/// and fire on `feed_connected` instead of being dropped
+/// (0.12.1: the first swipe after start/update did nothing).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FeedOpenAction {
+    OpenNow,
+    QueueUntilConnected,
+    Unavailable,
+}
+
+fn feed_open_action(selected: bool, bound: bool, connected: bool) -> FeedOpenAction {
+    if !selected {
+        FeedOpenAction::Unavailable
+    } else if bound && connected {
+        FeedOpenAction::OpenNow
+    } else {
+        FeedOpenAction::QueueUntilConnected
+    }
+}
+
+/// Human reason for a provider failure event, shown in the
+/// status toast, Settings and diagnostics instead of failing
+/// silently (0.12.1 swallowed died/disconnected/null-binding).
+/// `detail` is the event's second token: a reason for
+/// `feed_failed`, the package for died/disconnected.
+fn feed_failure_reason(kind: &str, detail: Option<&str>) -> String {
+    match (kind, detail) {
+        ("feed_failed", Some("null_binding")) => {
+            "provider returned no binder (null binding); its overlay service did not start"
+                .to_string()
+        }
+        ("feed_failed", Some("connect")) => "connecting to the provider failed".to_string(),
+        ("feed_failed", Some("attach")) => {
+            "provider connected but window attach failed".to_string()
+        }
+        ("feed_failed", Some(other)) => format!("provider failed ({other})"),
+        ("feed_failed", None) => "provider failed".to_string(),
+        ("feed_died", _) => "provider process died".to_string(),
+        ("feed_disconnected", _) => "provider disconnected".to_string(),
+        _ => "provider unavailable".to_string(),
+    }
+}
+
+/// One accurate status line for Settings -> Feed and
+/// diagnostics: selected / installed / bound / connected, plus
+/// the last error when there is one. Never claims
+/// "not installed" before the provider list has been loaded.
+#[allow(clippy::too_many_arguments)]
+fn feed_status_line(
+    selected: Option<&str>,
+    providers_loaded: bool,
+    providers: &[platform::FeedProvider],
+    bound_package: &str,
+    connected: bool,
+    pending_open: bool,
+    last_error: Option<&str>,
+) -> String {
+    let Some(package) = selected else {
+        return "Feed status: Off (no provider selected; swipe right does nothing)".to_string();
+    };
+    let mut line = if !providers_loaded {
+        format!("Feed status: {package} selected; checking installed providers\u{2026}")
+    } else if !providers.iter().any(|p| p.package == package) {
+        format!(
+            "Feed status: {package} selected but not installed (no WINDOW_OVERLAY provider found)"
+        )
+    } else if bound_package == package && connected {
+        format!("Feed status: {package} installed, selected and connected")
+    } else if bound_package == package {
+        format!(
+            "Feed status: {package} installed and selected; binding\u{2026} (waiting for the provider to connect)"
+        )
+    } else {
+        format!("Feed status: {package} installed and selected; not bound yet")
+    };
+    if pending_open {
+        line.push_str("; open queued until connected");
+    }
+    if let Some(error) = last_error {
+        line.push_str(&format!("; last error: {error}"));
+    }
+    line
+}
+
 fn pan_decision(
     on_home: bool,
     on_drawer: bool,
@@ -2883,9 +2984,25 @@ pub struct Home {
     /// Encrypted-backup passphrase prompt (export/import/auto).
     /// Passphrase is never stored; cleared on confirm/cancel.
     feed_providers: Vec<platform::FeedProvider>,
+    /// True once `feed_providers` has been queried at least
+    /// once; before that the empty list means "unknown", never
+    /// "not installed".
+    feed_providers_loaded: bool,
     feed_open: bool,
     feed_hint: bool,
     feed_bound_package: String,
+    /// `onServiceConnected` has fired for `feed_bound_package`
+    /// (bind alone is async and not yet usable).
+    feed_connected: bool,
+    /// Open intent queued while binding; fired on
+    /// `feed_connected` so the first swipe is never dropped.
+    feed_pending_open: bool,
+    /// Last provider failure, for the Settings status line and
+    /// diagnostics; cleared on a successful connect.
+    feed_last_error: Option<String>,
+    /// Provider list already refreshed for this Settings visit
+    /// (reset when leaving Settings).
+    feed_settings_refreshed: bool,
     backup_pass_mode: Option<BackupPassMode>,
     passphrase_text: String,
     profiles: Vec<platform::ProfileInfo>,
@@ -3365,9 +3482,14 @@ impl Home {
             alias_edit: None,
             alias_text: String::new(),
             feed_providers: Vec::new(),
+            feed_providers_loaded: false,
             feed_open: false,
             feed_hint: false,
             feed_bound_package: String::new(),
+            feed_connected: false,
+            feed_pending_open: false,
+            feed_last_error: None,
+            feed_settings_refreshed: false,
             backup_pass_mode: None,
             passphrase_text: String::new(),
             profiles: platform::list_profiles(),
@@ -3546,6 +3668,14 @@ impl Home {
                     self.apps.len(),
                     self.startup_apps_ms.unwrap_or(0)
                 ));
+                // Bind the feed provider eagerly (quietly: no
+                // hint/toast if it is not installed) so the
+                // first swipe is not racing onServiceConnected.
+                // Explicit Off is respected.
+                self.refresh_feed_providers();
+                if self.shell_prefs.feed_provider.is_some() {
+                    self.ensure_feed_bound_quiet();
+                }
             }
             1 => {
                 let at = Instant::now();
@@ -4535,20 +4665,63 @@ impl Home {
     /// names the gesture that fired, so a quick-menu-owned slot
     /// opens the quick menu instead of its core action.
     fn refresh_feed_providers(&mut self) {
+        let before = self.feed_providers.len();
+        let was_loaded = self.feed_providers_loaded;
         self.feed_providers = platform::feed_providers();
+        self.feed_providers_loaded = true;
+        if !was_loaded || self.feed_providers.len() != before {
+            self.diag(format!(
+                "feed providers refreshed: {} found",
+                self.feed_providers.len()
+            ));
+        }
+        // A stale "not installed" error must not outlive the
+        // provider appearing in the list.
+        if let Some(package) = self.shell_prefs.feed_provider.clone() {
+            if self.feed_providers.iter().any(|p| p.package == package)
+                && self
+                    .feed_last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("not installed"))
+            {
+                self.feed_last_error = None;
+            }
+        }
+    }
+
+    /// Forget binding state (provider switch / Off). The Java
+    /// side unbinds the old connection on the next bind/unbind.
+    fn reset_feed_binding_state(&mut self) {
+        self.feed_bound_package.clear();
+        self.feed_connected = false;
+        self.feed_pending_open = false;
+        self.feed_open = false;
     }
 
     /// Bind the chosen provider if installed; returns true when
-    /// a bind was started/already bound. Missing companion ->
-    /// install hint panel, never a silent dead swipe.
+    /// a bind was started/already bound (connection completes
+    /// asynchronously — see `feed_connected`). Missing companion
+    /// -> install hint panel, never a silent dead swipe.
     fn ensure_feed_bound(&mut self) -> bool {
+        self.ensure_feed_bound_mode(true)
+    }
+
+    /// Eager bind at shell start/resume/package events: same as
+    /// `ensure_feed_bound` but never shows the hint panel or a
+    /// toast unprompted; the reason still lands in
+    /// `feed_last_error` + diagnostics for Settings.
+    fn ensure_feed_bound_quiet(&mut self) -> bool {
+        self.ensure_feed_bound_mode(false)
+    }
+
+    fn ensure_feed_bound_mode(&mut self, user_initiated: bool) -> bool {
         let Some(package) = self.shell_prefs.feed_provider.clone() else {
             return false;
         };
         if self.feed_bound_package == package {
             return true;
         }
-        if self.feed_providers.is_empty() {
+        if feed_needs_provider_refresh(self.feed_providers_loaded, &self.feed_providers, &package) {
             self.refresh_feed_providers();
         }
         let Some(provider) = self
@@ -4557,23 +4730,97 @@ impl Home {
             .find(|p| p.package == package)
             .cloned()
         else {
-            self.feed_hint = true;
+            let reason = format!("{package} is not installed (no WINDOW_OVERLAY provider found)");
+            if self.feed_last_error.as_deref() != Some(reason.as_str()) {
+                self.diag(format!("feed bind skipped: {reason}"));
+            }
+            self.feed_last_error = Some(reason);
+            if user_initiated {
+                self.feed_hint = true;
+            }
             return false;
         };
         match platform::feed_bind(&provider.package, &provider.class) {
             Ok(()) => {
                 self.feed_bound_package = package;
-                self.diag(format!("feed bind {}", provider.package));
+                self.feed_connected = false;
+                self.feed_last_error = None;
+                self.diag(format!(
+                    "feed bind {} (waiting for connect)",
+                    provider.package
+                ));
                 true
             }
             Err(e) => {
-                self.set_status(format!("Feed provider unavailable: {e}"));
+                self.feed_connected = false;
+                let reason = format!("bind to {} failed: {e}", provider.package);
+                if self.feed_last_error.as_deref() != Some(reason.as_str()) {
+                    self.diag(format!("feed {reason}"));
+                }
+                self.feed_last_error = Some(reason);
+                if user_initiated {
+                    self.set_status(format!("Feed provider unavailable: {e}"));
+                }
                 false
             }
         }
     }
 
+    /// Open the feed now, or queue the intent until the provider
+    /// connects. Shared by the swipe threshold and the Settings
+    /// "Open feed" fallback; failures are visible, never
+    /// dropped silently.
+    fn request_feed_open(&mut self) {
+        if self.shell_prefs.feed_provider.is_none() {
+            self.set_status("Feed is off \u{2014} pick a provider in Settings \u{2192} Feed");
+            return;
+        }
+        if !self.ensure_feed_bound() {
+            return; // hint / status / last error already set
+        }
+        match feed_open_action(
+            true,
+            !self.feed_bound_package.is_empty(),
+            self.feed_connected,
+        ) {
+            FeedOpenAction::OpenNow => match platform::feed_open() {
+                Ok(()) => {
+                    self.feed_open = true;
+                    self.feed_pending_open = false;
+                    self.diag("feed open".into());
+                }
+                Err(e) => {
+                    // Died between connect and open: queue and
+                    // rebind once instead of a dead swipe.
+                    let reason = format!("open failed: {e}; reconnecting");
+                    self.diag(format!("feed {reason}"));
+                    self.feed_last_error = Some(reason);
+                    self.feed_connected = false;
+                    self.feed_bound_package.clear();
+                    self.feed_pending_open = true;
+                    if self.ensure_feed_bound_quiet() {
+                        self.set_status(
+                            "Feed reconnecting\u{2026} will open when the provider is ready",
+                        );
+                    } else {
+                        self.feed_pending_open = false;
+                        if let Some(error) = self.feed_last_error.clone() {
+                            self.set_status(format!("Feed unavailable: {error}"));
+                        }
+                    }
+                }
+            },
+            FeedOpenAction::QueueUntilConnected => {
+                self.feed_pending_open = true;
+                self.diag("feed open queued until provider connects".into());
+                self.set_status("Feed connecting\u{2026} will open when the provider is ready");
+            }
+            FeedOpenAction::Unavailable => {}
+        }
+    }
+
     fn close_feed(&mut self) {
+        self.feed_pending_open = false;
         if self.feed_open {
             let _ = platform::feed_close();
             self.feed_open = false;
@@ -5833,6 +6080,19 @@ impl Home {
             }
         }
         let mut changed = self.drain_text();
+        // Refresh the feed provider list when Settings opens so
+        // the Feed section never renders from the empty/stale
+        // initial list ("rustyfeed \u{2014} not installed" while
+        // installed, 0.12.1). Once per Settings visit.
+        if self.screen == Screen::Settings {
+            if !self.feed_settings_refreshed {
+                self.feed_settings_refreshed = true;
+                self.refresh_feed_providers();
+                changed = true;
+            }
+        } else {
+            self.feed_settings_refreshed = false;
+        }
         // Audit G5: announce the search result count, debounced so
         // TalkBack is not spammed per keystroke.
         if self.screen == Screen::Drawer
@@ -5908,6 +6168,17 @@ impl Home {
                     pending_reload = true;
                     pending_sweep = true;
                     changed = true;
+                    // The feed provider may have just been
+                    // installed/updated/removed: re-query and
+                    // bind eagerly if it appeared unbound.
+                    self.refresh_feed_providers();
+                    if self.feed_bound_package.is_empty()
+                        && self.shell_prefs.feed_provider.as_ref().is_some_and(|pkg| {
+                            self.feed_providers.iter().any(|p| &p.package == pkg)
+                        })
+                    {
+                        self.ensure_feed_bound_quiet();
+                    }
                 }
                 Some("profile_available") => {
                     // Profile unlocked/resumed: re-list profiles
@@ -5954,16 +6225,72 @@ impl Home {
                 Some("feed_status") => {
                     let status = parts.next().unwrap_or("0");
                     self.feed_open = status == "1";
+                    if self.feed_open {
+                        self.feed_connected = true;
+                        self.feed_pending_open = false;
+                    }
                     changed = true;
                 }
-                Some("feed_died") | Some("feed_disconnected") | Some("feed_failed") => {
+                Some(kind @ ("feed_died" | "feed_disconnected" | "feed_failed")) => {
+                    let detail = parts.next();
+                    let event_package = if kind == "feed_failed" {
+                        parts.next()
+                    } else {
+                        detail
+                    };
+                    // Stale event queued before Off/provider
+                    // switch: never toast or clear the new binding.
+                    if event_package
+                        .is_some_and(|pkg| self.shell_prefs.feed_provider.as_deref() != Some(pkg))
+                        || (kind == "feed_failed"
+                            && event_package.is_none()
+                            && self.shell_prefs.feed_provider.is_none())
+                    {
+                        self.diag(format!("stale {kind} event ignored"));
+                        continue;
+                    }
+                    let reason = feed_failure_reason(kind, detail);
                     self.feed_open = false;
+                    self.feed_connected = false;
                     self.feed_bound_package.clear();
-                    self.diag("feed provider died/disconnected; home unaffected".into());
+                    self.feed_pending_open = false;
+                    self.diag(format!(
+                        "feed provider unavailable: {reason}; home unaffected"
+                    ));
+                    self.feed_last_error = Some(reason.clone());
+                    self.set_status(format!(
+                        "Feed unavailable: {reason} \u{2014} swipe right or Settings \u{2192} Feed \u{2192} Open feed to retry"
+                    ));
                     changed = true;
                 }
                 Some("feed_connected") => {
+                    if let Some(package) = parts.next() {
+                        if self.shell_prefs.feed_provider.as_deref() != Some(package) {
+                            self.diag("stale feed_connected event ignored".into());
+                            continue;
+                        }
+                        self.feed_bound_package = package.to_string();
+                    }
+                    self.feed_connected = true;
+                    self.feed_last_error = None;
                     self.diag("feed provider connected".into());
+                    if self.feed_pending_open {
+                        self.feed_pending_open = false;
+                        match platform::feed_open() {
+                            Ok(()) => {
+                                self.feed_open = true;
+                                self.diag("queued feed open fired on connect".into());
+                            }
+                            Err(e) => {
+                                let reason = format!("open after connect failed: {e}");
+                                self.diag(format!("feed {reason}"));
+                                self.feed_last_error = Some(reason.clone());
+                                self.feed_connected = false;
+                                self.feed_bound_package.clear();
+                                self.set_status(format!("Feed unavailable: {reason}"));
+                            }
+                        }
+                    }
                     changed = true;
                 }
                 Some("feed_progress") => {}
@@ -5993,6 +6320,14 @@ impl Home {
                         }
                         pending_reload = true;
                         pending_sweep = true;
+                    }
+                    // Eagerly (re)bind the feed provider on
+                    // resume when selected and not connected
+                    // (died while away, just installed, first
+                    // resume after update). Explicit Off is
+                    // respected; quiet — no hint/toast.
+                    if self.shell_prefs.feed_provider.is_some() && !self.feed_connected {
+                        self.ensure_feed_bound_quiet();
                     }
                     changed = true;
                 }
@@ -6641,11 +6976,17 @@ impl Home {
                         && pan.dx > 24.0
                     {
                         let progress = (pan.dx / self.viewport.0.max(1.0)).clamp(0.0, 1.0);
-                        let _ = platform::feed_scroll("end", progress);
+                        if let Err(e) = platform::feed_scroll("end", progress) {
+                            if self.feed_connected {
+                                self.diag(format!("feed scroll end failed: {e}"));
+                            }
+                        }
                         if progress > 0.35 {
-                            let _ = platform::feed_open();
-                            self.feed_open = true;
+                            // Queues until connected if the bind
+                            // is still in flight (first swipe).
+                            self.request_feed_open();
                         } else {
+                            self.feed_pending_open = false;
                             let _ = platform::feed_close();
                             self.feed_open = false;
                         }
@@ -6720,13 +7061,22 @@ impl Home {
         {
             if self.ensure_feed_bound() {
                 let progress = (dx / self.viewport.0.max(1.0)).clamp(0.0, 1.0);
-                if let Some(pan) = &mut self.pan {
-                    if !pan.fired {
-                        let _ = platform::feed_scroll("start", 0.0);
+                let pan_was_fired = self.pan.as_ref().map(|pan| pan.fired).unwrap_or(true);
+                if !pan_was_fired {
+                    if let Err(e) = platform::feed_scroll("start", 0.0) {
+                        self.diag(format!(
+                            "feed scroll start dropped ({e}); open will queue until connected"
+                        ));
                     }
+                }
+                if let Some(pan) = &mut self.pan {
                     pan.fired = true;
                 }
-                let _ = platform::feed_scroll("move", progress);
+                if let Err(e) = platform::feed_scroll("move", progress) {
+                    if self.feed_connected {
+                        self.diag(format!("feed scroll move failed: {e}"));
+                    }
+                }
                 self.page_offset = dx.min(self.viewport.0);
                 return;
             }
@@ -7441,7 +7791,9 @@ impl Home {
             }
         }
         self.last_back = Some((Instant::now(), source));
-        if self.feed_open || self.feed_hint {
+        if self.feed_open || self.feed_hint || self.feed_pending_open {
+            // Back also cancels a queued feed open, so the panel
+            // cannot pop up after the provider connects.
             self.close_feed();
             return BackAction::Noop;
         }
@@ -10611,7 +10963,7 @@ impl Home {
     /// Display only — never logged, persisted, or exported.
     fn diagnostics_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        lines.push("rustyhome 0.10.2 (versionCode 1002)".to_string());
+        lines.push("rustyhome 0.12.2 (versionCode 1202)".to_string());
         lines.push(format!(
             "Gestures: swipe up = {}, swipe down = {}, double-tap empty = {}, long-press empty = {}",
             self.gestures.swipe_up.label(),
@@ -10698,6 +11050,19 @@ impl Home {
                 ));
             }
         }
+        lines.push(feed_status_line(
+            self.shell_prefs.feed_provider.as_deref(),
+            self.feed_providers_loaded,
+            &self.feed_providers,
+            &self.feed_bound_package,
+            self.feed_connected,
+            self.feed_pending_open,
+            self.feed_last_error.as_deref(),
+        ));
+        lines.push(format!(
+            "Feed bridge (bound\\tattached\\tprogress\\tapi): {}",
+            platform::feed_status()
+        ));
         lines.push(format!(
             "Viewport {:.0}x{:.0}, insets top {:.0} bottom {:.0}, home role {}",
             self.viewport.0,
@@ -11433,11 +11798,48 @@ impl Home {
                 .child(
                     self.label_node(
                         "settings-feed-note",
-                        "Swipe right on the first screen. The provider app owns the panel and any network; rustyhome stays offline. Default: rustyfeed (Reddit + Wykop).".into(),
+                        "Swipe right on the first screen, or use Open feed below. The provider app owns the panel and any network; rustyhome stays offline. Default: rustyfeed (Reddit + Wykop).".into(),
                     )
                     .text_xs()
                     .text_color(rgb(0xd0d0d0)),
                 )
+                .child(
+                    self.label_node(
+                        "settings-feed-status",
+                        feed_status_line(
+                            self.shell_prefs.feed_provider.as_deref(),
+                            self.feed_providers_loaded,
+                            &self.feed_providers,
+                            &self.feed_bound_package,
+                            self.feed_connected,
+                            self.feed_pending_open,
+                            self.feed_last_error.as_deref(),
+                        ),
+                    )
+                    .text_xs()
+                    .text_color(rgb(0xd0d0d0)),
+                )
+                .child(self.menu_row_icon(
+                    "set-feed-open".into(),
+                    "\u{25b6}",
+                    0x0369a1,
+                    if self.shell_prefs.feed_provider.is_none() {
+                        "Open feed (off \u{2014} pick a provider first)".into()
+                    } else {
+                        "Open feed now".into()
+                    },
+                    cx,
+                    |this, _cx| {
+                        // Panel belongs over Home; closing it
+                        // returns there, not to Settings.
+                        if this.shell_prefs.feed_provider.is_some() {
+                            this.screen = Screen::Home;
+                            this.page = 0;
+                            this.page_offset = 0.0;
+                        }
+                        this.request_feed_open();
+                    },
+                ))
                 .child(self.menu_row_icon(
                     "set-feed-off".into(),
                     "✕",
@@ -11453,7 +11855,8 @@ impl Home {
                         this.save_shell_prefs();
                         this.close_feed();
                         let _ = platform::feed_unbind();
-                        this.feed_bound_package.clear();
+                        this.reset_feed_binding_state();
+                        this.feed_last_error = None;
                         this.set_status("Feed off");
                     },
                 ))
@@ -11465,6 +11868,11 @@ impl Home {
                     cx,
                     |this, _cx| {
                         this.refresh_feed_providers();
+                        if this.shell_prefs.feed_provider.is_some()
+                            && this.feed_bound_package.is_empty()
+                        {
+                            this.ensure_feed_bound_quiet();
+                        }
                         this.set_status(format!(
                             "{} feed provider(s) found",
                             this.feed_providers.len()
@@ -11472,6 +11880,7 @@ impl Home {
                     },
                 ));
             // Default companion row even when not installed.
+            // "not installed" only once the list has loaded.
             let companion_installed = self
                 .feed_providers
                 .iter()
@@ -11481,16 +11890,27 @@ impl Home {
                 "▤",
                 0x0369a1,
                 format!(
-                    "rustyfeed (Reddit + Wykop){}{}",
-                    if companion_installed {
-                        ""
+                    "rustyfeed (Reddit + Wykop){}{}{}",
+                    if !self.feed_providers_loaded {
+                        " \u{2014} checking\u{2026}"
+                    } else if companion_installed {
+                        " \u{2014} installed"
                     } else {
-                        " — not installed"
+                        " \u{2014} not installed"
                     },
                     if self.shell_prefs.feed_provider.as_deref()
                         == Some(platform::DEFAULT_FEED_PACKAGE)
                     {
                         " (selected)"
+                    } else {
+                        ""
+                    },
+                    if self.feed_bound_package == platform::DEFAULT_FEED_PACKAGE
+                        && self.feed_connected
+                    {
+                        " (connected)"
+                    } else if self.feed_bound_package == platform::DEFAULT_FEED_PACKAGE {
+                        " (binding\u{2026})"
                     } else {
                         ""
                     }
@@ -11500,10 +11920,12 @@ impl Home {
                     this.shell_prefs.feed_provider =
                         Some(platform::DEFAULT_FEED_PACKAGE.to_string());
                     this.save_shell_prefs();
-                    this.feed_bound_package.clear();
+                    this.reset_feed_binding_state();
                     this.refresh_feed_providers();
                     if this.ensure_feed_bound() {
-                        this.set_status("Feed provider: rustyfeed");
+                        this.set_status("Feed provider: rustyfeed (connecting\u{2026})");
+                    } else if let Some(error) = this.feed_last_error.clone() {
+                        this.set_status(format!("Feed unavailable: {error}"));
                     } else {
                         this.set_status("Install rustyfeed from F-Droid to use the feed");
                     }
@@ -11515,23 +11937,35 @@ impl Home {
                 }
                 let package = provider.package.clone();
                 let selected = self.shell_prefs.feed_provider.as_deref() == Some(package.as_str());
+                let bound_here = self.feed_bound_package == package;
                 col = col.child(self.menu_row_icon(
                     format!("set-feed-{}", provider.package),
                     "▤",
                     0x0369a1,
                     format!(
-                        "{} ({}){}",
+                        "{} ({}) \u{2014} installed{}{}",
                         provider.label,
                         provider.package,
-                        if selected { " (selected)" } else { "" }
+                        if selected { " (selected)" } else { "" },
+                        if bound_here && self.feed_connected {
+                            " (connected)"
+                        } else if bound_here {
+                            " (binding\u{2026})"
+                        } else {
+                            ""
+                        }
                     ),
                     cx,
                     move |this, _cx| {
                         this.shell_prefs.feed_provider = Some(package.clone());
                         this.save_shell_prefs();
-                        this.feed_bound_package.clear();
+                        this.reset_feed_binding_state();
                         if this.ensure_feed_bound() {
-                            this.set_status(format!("Feed provider: {package}"));
+                            this.set_status(format!(
+                                "Feed provider: {package} (connecting\u{2026})"
+                            ));
+                        } else if let Some(error) = this.feed_last_error.clone() {
+                            this.set_status(format!("Feed unavailable: {error}"));
                         }
                     },
                 ));
@@ -14577,6 +15011,9 @@ impl Render for Home {
                                 this.shell_prefs.feed_provider = None;
                                 this.save_shell_prefs();
                                 this.feed_hint = false;
+                                let _ = platform::feed_unbind();
+                                this.reset_feed_binding_state();
+                                this.feed_last_error = None;
                             }))
                             .child(self.chip("feed-hint-close", "Close".into(), cx, |this, _cx| {
                                 this.feed_hint = false;
@@ -15771,6 +16208,122 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].app, mail);
         assert_eq!(entries[0].shortcut_id, "compose");
+    }
+
+    fn feed_provider(package: &str) -> platform::FeedProvider {
+        platform::FeedProvider {
+            package: package.to_string(),
+            class: format!("{package}.OverlayService"),
+            label: package.to_string(),
+            api_version: 7,
+        }
+    }
+
+    #[test]
+    fn feed_provider_refresh_when_unloaded_or_selected_missing() {
+        let providers = vec![feed_provider("com.example.feed")];
+        // Never loaded: empty list means unknown, must refresh.
+        assert!(feed_needs_provider_refresh(
+            false,
+            &[],
+            platform::DEFAULT_FEED_PACKAGE
+        ));
+        // Loaded but selected absent from a non-empty stale list
+        // (installed after an earlier refresh): must refresh.
+        assert!(feed_needs_provider_refresh(
+            true,
+            &providers,
+            platform::DEFAULT_FEED_PACKAGE
+        ));
+        // Loaded and selected present: cache is usable.
+        assert!(!feed_needs_provider_refresh(
+            true,
+            &providers,
+            "com.example.feed"
+        ));
+    }
+
+    #[test]
+    fn feed_open_queues_until_connected() {
+        assert_eq!(
+            feed_open_action(false, false, false),
+            FeedOpenAction::Unavailable
+        );
+        // Bind started, onServiceConnected not yet fired: queue,
+        // never drop (first swipe after start/update).
+        assert_eq!(
+            feed_open_action(true, true, false),
+            FeedOpenAction::QueueUntilConnected
+        );
+        assert_eq!(
+            feed_open_action(true, false, false),
+            FeedOpenAction::QueueUntilConnected
+        );
+        assert_eq!(feed_open_action(true, true, true), FeedOpenAction::OpenNow);
+    }
+
+    #[test]
+    fn feed_status_line_never_claims_not_installed_before_load() {
+        let line = feed_status_line(
+            Some(platform::DEFAULT_FEED_PACKAGE),
+            false,
+            &[],
+            "",
+            false,
+            false,
+            None,
+        );
+        assert!(line.contains("checking"), "{line}");
+        assert!(!line.contains("not installed"), "{line}");
+        // Loaded, absent: now "not installed" is accurate.
+        let line = feed_status_line(
+            Some(platform::DEFAULT_FEED_PACKAGE),
+            true,
+            &[],
+            "",
+            false,
+            false,
+            None,
+        );
+        assert!(line.contains("not installed"), "{line}");
+        // Installed + bound + connected, with queued open + error.
+        let providers = vec![feed_provider(platform::DEFAULT_FEED_PACKAGE)];
+        let line = feed_status_line(
+            Some(platform::DEFAULT_FEED_PACKAGE),
+            true,
+            &providers,
+            platform::DEFAULT_FEED_PACKAGE,
+            true,
+            true,
+            Some("provider process died"),
+        );
+        assert!(line.contains("installed, selected and connected"), "{line}");
+        assert!(line.contains("open queued"), "{line}");
+        assert!(line.contains("last error: provider process died"), "{line}");
+        // Binding in flight and Off.
+        let line = feed_status_line(
+            Some(platform::DEFAULT_FEED_PACKAGE),
+            true,
+            &providers,
+            platform::DEFAULT_FEED_PACKAGE,
+            false,
+            false,
+            None,
+        );
+        assert!(line.contains("binding"), "{line}");
+        assert!(feed_status_line(None, true, &providers, "", false, false, None).contains("Off"));
+    }
+
+    #[test]
+    fn feed_failure_reasons_are_specific() {
+        assert!(feed_failure_reason("feed_failed", Some("null_binding")).contains("null binding"));
+        assert!(feed_failure_reason("feed_failed", Some("attach")).contains("attach"));
+        assert!(feed_failure_reason("feed_failed", Some("connect")).contains("connecting"));
+        assert!(feed_failure_reason("feed_died", Some("dev.rustyhome.feed")).contains("died"));
+        assert!(
+            feed_failure_reason("feed_disconnected", Some("dev.rustyhome.feed"))
+                .contains("disconnected")
+        );
     }
 
     #[test]

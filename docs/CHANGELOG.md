@@ -6,6 +6,27 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
+## [0.12.2] — 2026-12-22 (versionCode 1202)
+
+- Feed (-1 panel) accessibility fix ("rustyfeed is not
+  accessible in rustyhome"): the provider list is now refreshed
+  when Settings opens, at shell start, on package changes and
+  whenever the selected provider is missing from the cached
+  list, so Settings no longer claims "rustyfeed — not
+  installed" from an empty/stale list. The selected provider is
+  bound eagerly at shell start and on resume (explicit Off
+  respected), and an open requested before the provider
+  connects is queued and fired on connect instead of being
+  dropped — the first swipe after start/update works.
+  Settings → Feed shows an accurate installed/selected/
+  bound/connected status line with the last error, and gains
+  an explicit "Open feed now" action as a fallback to the
+  swipe. Provider death/disconnect/null-binding/attach
+  failures are visible (status + diagnostics) instead of
+  silent. Manifest `<queries>` now also names
+  `dev.rustyhome.feed` explicitly. Same three permissions, no
+  INTERNET. Not device-verified yet.
+
 ## [0.12.1] — 2026-12-21 (versionCode 1201)
 
 - Feed (-1 panel) scroll fix, launcher side: while the feed is

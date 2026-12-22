@@ -56,12 +56,19 @@ public final class FeedOverlayBridge {
                 }
             };
 
-    private static final IBinder.DeathRecipient DEATH = () -> {
-        overlay = null;
-        attached = false;
-        lastProgress = 0f;
-        LauncherBridge.queueEvent("feed_died " + boundPackage);
-    };
+    // Per-binder death recipient: a stale binder dying after a
+    // rebind must not clear the new connection.
+    private static IBinder.DeathRecipient deathRecipient(IBinder service) {
+        return () -> {
+            synchronized (FeedOverlayBridge.class) {
+                if (overlay == null || overlay.asBinder() != service) return;
+                overlay = null;
+                attached = false;
+                lastProgress = 0f;
+            }
+            LauncherBridge.queueEvent("feed_died " + boundPackage);
+        };
+    }
 
     /** TSV lines: package \t class \t label \t apiVersion. */
     public static String listProviders(Activity activity) {
@@ -94,6 +101,10 @@ public final class FeedOverlayBridge {
             return "error: empty provider";
         }
         if (overlay != null && pkg.equals(boundPackage) && cls.equals(boundClass)) {
+            // Already connected: re-announce it, or a shell that
+            // reset its state (provider reselected) would wait
+            // forever for an onServiceConnected that already fired.
+            LauncherBridge.queueEvent("feed_connected " + boundPackage);
             return "ok";
         }
         unbind(activity);
@@ -106,29 +117,44 @@ public final class FeedOverlayBridge {
                 + ":" + Process.myUid() + "?v=7&cv=9"));
         connection = new ServiceConnection() {
             @Override public void onServiceConnected(ComponentName name, IBinder service) {
+                if (connection != this) return; // stale connection
                 try {
                     overlay = ILauncherOverlay.Stub.asInterface(service);
-                    if (service != null) service.linkToDeath(DEATH, 0);
-                    attach(activity);
+                    if (service != null) service.linkToDeath(deathRecipient(service), 0);
+                    if (!attach(activity)) {
+                        // Attach failed: not a usable connection.
+                        // Report failure only (never a following
+                        // feed_connected that would clear it); the
+                        // shell clears its bound state and the next
+                        // bind unbinds this connection first.
+                        overlay = null;
+                        attached = false;
+                        LauncherBridge.queueEvent("feed_failed attach " + boundPackage);
+                        return;
+                    }
                     LauncherBridge.queueEvent("feed_connected " + boundPackage);
                 } catch (Exception e) {
                     overlay = null;
-                    LauncherBridge.queueEvent("feed_failed connect");
+                    attached = false;
+                    LauncherBridge.queueEvent("feed_failed connect " + boundPackage);
                 }
             }
             @Override public void onServiceDisconnected(ComponentName name) {
+                if (connection != this) return;
                 overlay = null;
                 attached = false;
                 LauncherBridge.queueEvent("feed_disconnected " + boundPackage);
             }
             @Override public void onBindingDied(ComponentName name) {
+                if (connection != this) return;
                 overlay = null;
                 attached = false;
                 LauncherBridge.queueEvent("feed_died " + boundPackage);
             }
             @Override public void onNullBinding(ComponentName name) {
+                if (connection != this) return;
                 overlay = null;
-                LauncherBridge.queueEvent("feed_failed null_binding");
+                LauncherBridge.queueEvent("feed_failed null_binding " + boundPackage);
             }
         };
         try {
@@ -152,8 +178,8 @@ public final class FeedOverlayBridge {
         return 0;
     }
 
-    private static void attach(Activity activity) {
-        if (overlay == null) return;
+    private static boolean attach(Activity activity) {
+        if (overlay == null) return false;
         try {
             WindowManager.LayoutParams lp =
                     new WindowManager.LayoutParams();
@@ -169,9 +195,10 @@ public final class FeedOverlayBridge {
             if (apiVersion >= 4) {
                 try { overlay.setActivityState(1); } catch (Exception ignored) {}
             }
+            return true;
         } catch (Exception e) {
             attached = false;
-            LauncherBridge.queueEvent("feed_failed attach");
+            return false;
         }
     }
 
@@ -192,9 +219,12 @@ public final class FeedOverlayBridge {
             }
             return "ok";
         } catch (RemoteException | RuntimeException e) {
+            // No feed_died event here: the synchronous error is
+            // the signal (the shell queues/rebinds on it). An
+            // async event would arrive after that rebind and
+            // wrongly clear the new binding as "died".
             overlay = null;
             attached = false;
-            LauncherBridge.queueEvent("feed_died " + boundPackage);
             return "error: provider died";
         }
     }
@@ -206,6 +236,11 @@ public final class FeedOverlayBridge {
             lastProgress = 1f;
             return "ok";
         } catch (Exception e) {
+            // Synchronous error only, as in scroll(): the shell
+            // queues the open and rebinds; a queued feed_died
+            // would land after the rebind and clear it.
+            overlay = null;
+            attached = false;
             return "error: provider died";
         }
     }

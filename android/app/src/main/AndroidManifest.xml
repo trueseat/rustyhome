@@ -39,6 +39,10 @@
     <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
 
     <queries>
+        <!-- Feed (-1 panel) providers; the explicit package entry
+             keeps the default rustyfeed companion visible even if
+             intent resolution is filtered (0.12.2). -->
+        <package android:name="dev.rustyhome.feed" />
         <intent>
             <action android:name="com.android.launcher3.WINDOW_OVERLAY" />
         </intent>

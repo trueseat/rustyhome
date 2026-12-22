@@ -296,6 +296,27 @@ code does. Nothing here is expected to work in 0.5.0:
   and a non-drag menu alternative), order persists and travels in
   backup (audit G10; core `folder_move_item` already exists).
 
+## Part 6 — feed (-1 panel) access (0.12.2)
+
+Owner report on 0.12.1: "Rustyfeed is not available accessible
+in rustyhome". With rustyfeed installed:
+
+- **F1 status:** Settings → Feed status line says
+  `dev.rustyhome.feed installed, selected and connected`
+  (never "not installed" while it is installed), without
+  tapping Refresh first.
+- **F2 first swipe:** force-stop rustyhome (or reboot), swipe
+  right on the first screen once — the feed opens (a brief
+  "Feed connecting…" toast then opening is acceptable).
+- **F3 fallback:** Settings → Feed → "Open feed now" opens the
+  panel over Home; Back/Home/left-swipe closes it.
+- **F4 failure visible:** force-stop rustyfeed, then swipe /
+  Open feed — either it reconnects and opens, or a
+  "Feed unavailable: …" toast with a reason appears (never a
+  silent dead swipe). Diagnostics shows the same reason.
+- **F5 Off respected:** Settings → Feed → Off, restart
+  rustyhome: no bind, swipe does nothing, status says Off.
+
 ## Reply template
 
 ```text
