@@ -6,6 +6,27 @@ scheme in [RELEASE.md](RELEASE.md)
 (`versionCode = major*10000 + minor*100 + patch`). Release-note
 wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
 
+## [0.12.3] — 2026-12-23 (versionCode 1203)
+
+- Feed (-1 panel) visible degradation + fallback. Context:
+  rustyfeed's native library failed to load (undefined
+  `android_main`), so its overlay bind died and the panel path
+  failed with nothing useful shown. Now: the overlay bridge
+  tracks the attached window token and re-attaches
+  (`windowAttached2`) on resume/open/bind-again/scroll-start
+  when the activity window changed or attach went stale,
+  instead of talking to a dead window. A queued open that
+  gets no connect within 5 s, a provider death, null binding,
+  or an attach/reattach/open failure degrades visibly:
+  Settings → Feed → "Open feed now" opens the provider's own
+  activity (rustyfeed: `dev.rustyhome.feed/.MainActivity`),
+  and the hint panel offers "Open … app" / "Retry panel".
+  Settings and diagnostics status lines name the last failure
+  stage (bind/connect/null_binding/attach/reattach/open/
+  provider_died/disconnected/connect_timeout/not_installed/
+  fallback). Same three permissions, no INTERNET. Not
+  device-verified yet.
+
 ## [0.12.2] — 2026-12-22 (versionCode 1202)
 
 - Feed (-1 panel) accessibility fix ("rustyfeed is not

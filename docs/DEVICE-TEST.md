@@ -317,6 +317,16 @@ in rustyhome". With rustyfeed installed:
 - **F5 Off respected:** Settings → Feed → Off, restart
   rustyhome: no bind, swipe does nothing, status says Off.
 
+- **F6 degradation + fallback (0.12.3):** with a broken/absent
+  panel path (e.g. force-stop rustyfeed, or its bind failing),
+  Settings → Feed → "Open feed now" opens the rustyfeed app
+  itself and the toast/status line names the failure stage
+  (e.g. `null_binding`, `connect_timeout`); a swipe instead
+  shows the hint panel with "Open dev.rustyhome.feed app" /
+  "Retry panel". After leaving and returning to Home
+  (activity recreated), swipe right still opens the panel
+  (re-attach on resume/open, no dead window).
+
 ## Reply template
 
 ```text

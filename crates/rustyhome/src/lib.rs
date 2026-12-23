@@ -2055,11 +2055,74 @@ fn feed_failure_reason(kind: &str, detail: Option<&str>) -> String {
         ("feed_failed", Some("attach")) => {
             "provider connected but window attach failed".to_string()
         }
+        ("feed_failed", Some("reattach")) => {
+            "provider window re-attach failed (stale window token)".to_string()
+        }
+        ("feed_failed", Some("connect_timeout")) => "provider did not connect in time".to_string(),
         ("feed_failed", Some(other)) => format!("provider failed ({other})"),
         ("feed_failed", None) => "provider failed".to_string(),
         ("feed_died", _) => "provider process died".to_string(),
         ("feed_disconnected", _) => "provider disconnected".to_string(),
         _ => "provider unavailable".to_string(),
+    }
+}
+
+/// Machine stage for a provider failure event, shown verbatim
+/// in Settings/diagnostics ("last failure stage: null_binding")
+/// so a device report names exactly where the panel path broke
+/// (0.12.3: rustyfeed's .so failed to load, bind died at
+/// null_binding, and nothing said so).
+fn feed_failure_stage(kind: &str, detail: Option<&str>) -> String {
+    match (kind, detail) {
+        ("feed_failed", Some(stage)) => stage.to_string(),
+        ("feed_failed", None) => "provider_failed".to_string(),
+        ("feed_died", _) => "provider_died".to_string(),
+        ("feed_disconnected", _) => "disconnected".to_string(),
+        _ => "unavailable".to_string(),
+    }
+}
+
+/// How long a queued open waits for `onServiceConnected`
+/// before degrading visibly (hint / fallback activity) instead
+/// of "connecting…" forever. Generous for a cold provider
+/// process, short enough that the user is not left guessing.
+const FEED_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn feed_connect_timed_out(bind_elapsed: Option<Duration>) -> bool {
+    bind_elapsed.is_some_and(|elapsed| elapsed >= FEED_CONNECT_TIMEOUT)
+}
+
+/// What a panel-path failure should degrade to. An explicit
+/// "Open feed now" tap that was waiting on the panel opens the
+/// provider's own activity directly; a swipe/open panel failure
+/// offers it in the hint panel; a background failure (eager
+/// bind/resume, nobody waiting) only records status. Nothing
+/// degrades to an app that is not installed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FeedFallback {
+    OpenApp,
+    OfferHint,
+    StatusOnly,
+}
+
+fn feed_fallback_decision(
+    explicit_pending: bool,
+    user_waiting: bool,
+    provider_installed: bool,
+) -> FeedFallback {
+    if !provider_installed {
+        // Hint panel explains install / pick another provider.
+        if user_waiting {
+            FeedFallback::OfferHint
+        } else {
+            FeedFallback::StatusOnly
+        }
+    } else if explicit_pending {
+        FeedFallback::OpenApp
+    } else if user_waiting {
+        FeedFallback::OfferHint
+    } else {
+        FeedFallback::StatusOnly
     }
 }
 
@@ -2076,6 +2139,7 @@ fn feed_status_line(
     connected: bool,
     pending_open: bool,
     last_error: Option<&str>,
+    last_failure_stage: Option<&str>,
 ) -> String {
     let Some(package) = selected else {
         return "Feed status: Off (no provider selected; swipe right does nothing)".to_string();
@@ -2100,6 +2164,9 @@ fn feed_status_line(
     }
     if let Some(error) = last_error {
         line.push_str(&format!("; last error: {error}"));
+    }
+    if let Some(stage) = last_failure_stage {
+        line.push_str(&format!("; last failure stage: {stage}"));
     }
     line
 }
@@ -3000,6 +3067,19 @@ pub struct Home {
     /// Last provider failure, for the Settings status line and
     /// diagnostics; cleared on a successful connect.
     feed_last_error: Option<String>,
+    /// Machine stage of that failure (bind / connect /
+    /// null_binding / attach / reattach / open / provider_died /
+    /// disconnected / connect_timeout / not_installed /
+    /// fallback), shown verbatim in status lines (0.12.3).
+    feed_last_failure_stage: Option<String>,
+    /// When the in-flight bind started; a queued open that
+    /// waits past FEED_CONNECT_TIMEOUT degrades to the hint /
+    /// fallback activity instead of hanging.
+    feed_bind_started_at: Option<Instant>,
+    /// The queued open came from Settings "Open feed now"
+    /// (explicit): panel failure then opens the provider's
+    /// own activity directly instead of only offering it.
+    feed_pending_explicit: bool,
     /// Provider list already refreshed for this Settings visit
     /// (reset when leaving Settings).
     feed_settings_refreshed: bool,
@@ -3489,6 +3569,9 @@ impl Home {
             feed_connected: false,
             feed_pending_open: false,
             feed_last_error: None,
+            feed_last_failure_stage: None,
+            feed_bind_started_at: None,
+            feed_pending_explicit: false,
             feed_settings_refreshed: false,
             backup_pass_mode: None,
             passphrase_text: String::new(),
@@ -4685,6 +4768,7 @@ impl Home {
                     .is_some_and(|e| e.contains("not installed"))
             {
                 self.feed_last_error = None;
+                self.feed_last_failure_stage = None;
             }
         }
     }
@@ -4695,7 +4779,88 @@ impl Home {
         self.feed_bound_package.clear();
         self.feed_connected = false;
         self.feed_pending_open = false;
+        self.feed_pending_explicit = false;
+        self.feed_bind_started_at = None;
         self.feed_open = false;
+    }
+
+    /// Record a panel-path failure with its stage, for the
+    /// Settings status line, diagnostics and the hint panel.
+    fn record_feed_failure(&mut self, stage: &str, reason: String) {
+        self.diag(format!("feed failure stage={stage}: {reason}"));
+        self.feed_last_failure_stage = Some(stage.to_string());
+        self.feed_last_error = Some(reason);
+    }
+
+    fn feed_provider_installed(&self, package: &str) -> bool {
+        self.feed_providers.iter().any(|p| p.package == package)
+    }
+
+    /// Degrade a panel-path failure visibly: explicit waiting
+    /// opens the provider's own activity, swipe/open failures
+    /// offer it in the hint panel, background failures only
+    /// update status. `stage`/`reason` must already be recorded.
+    fn degrade_feed_failure(&mut self, explicit_pending: bool, user_waiting: bool) {
+        let Some(package) = self.shell_prefs.feed_provider.clone() else {
+            return;
+        };
+        let installed = self.feed_provider_installed(&package);
+        match feed_fallback_decision(explicit_pending, user_waiting, installed) {
+            FeedFallback::OpenApp => self.open_feed_fallback_app(),
+            FeedFallback::OfferHint => {
+                self.feed_hint = true;
+                if let Some(error) = self.feed_last_error.clone() {
+                    self.set_status(format!("Feed panel unavailable: {error}"));
+                }
+            }
+            FeedFallback::StatusOnly => {
+                if let Some(error) = self.feed_last_error.clone() {
+                    self.set_status(format!(
+                        "Feed unavailable: {error} \u{2014} swipe right or Settings \u{2192} Feed \u{2192} Open feed to retry"
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Launch the selected provider's own activity
+    /// (rustyfeed: dev.rustyhome.feed/.MainActivity) as the
+    /// fallback when the -1 panel path fails. Visible either
+    /// way: success names the stage it degraded from, failure
+    /// records stage=fallback and shows the hint panel.
+    fn open_feed_fallback_app(&mut self) {
+        let package = self
+            .shell_prefs
+            .feed_provider
+            .clone()
+            .unwrap_or_else(|| platform::DEFAULT_FEED_PACKAGE.to_string());
+        let from_stage = self
+            .feed_last_failure_stage
+            .clone()
+            .unwrap_or_else(|| "unavailable".to_string());
+        match platform::feed_open_fallback(&package) {
+            Ok(()) => {
+                self.feed_hint = false;
+                self.feed_pending_open = false;
+                self.feed_pending_explicit = false;
+                self.diag(format!(
+                    "feed fallback: opened {package} activity (panel stage={from_stage})"
+                ));
+                self.set_status(format!(
+                    "Feed panel unavailable (stage: {from_stage}) \u{2014} opened the {package} app instead"
+                ));
+            }
+            Err(e) => {
+                self.record_feed_failure(
+                    "fallback",
+                    format!("fallback activity for {package} failed: {e}"),
+                );
+                self.feed_hint = true;
+                self.set_status(format!(
+                    "Feed unavailable and fallback app could not open: {e}"
+                ));
+            }
+        }
     }
 
     /// Bind the chosen provider if installed; returns true when
@@ -4719,7 +4884,37 @@ impl Home {
             return false;
         };
         if self.feed_bound_package == package {
-            return true;
+            if self.feed_connected {
+                // Connected is not enough: the activity window
+                // may have been recreated since attach (new
+                // token), leaving the panel attached to a dead
+                // window. Re-attach if stale; on failure fall
+                // through to a fresh bind below.
+                match platform::feed_reattach() {
+                    Ok(()) => return true,
+                    Err(e) => {
+                        self.record_feed_failure(
+                            "reattach",
+                            format!("window re-attach failed: {e}; rebinding"),
+                        );
+                        self.feed_connected = false;
+                        self.feed_bound_package.clear();
+                        self.feed_bind_started_at = None;
+                    }
+                }
+            } else if !feed_connect_timed_out(self.feed_bind_started_at.map(|at| at.elapsed())) {
+                return true; // bind in flight, still within budget
+            } else {
+                // Bind never connected (provider process died
+                // loading, e.g. its .so failed): do not trust
+                // the stale bound state forever — rebind.
+                self.record_feed_failure(
+                    "connect_timeout",
+                    "provider did not connect in time; rebinding".to_string(),
+                );
+                self.feed_bound_package.clear();
+                self.feed_bind_started_at = None;
+            }
         }
         if feed_needs_provider_refresh(self.feed_providers_loaded, &self.feed_providers, &package) {
             self.refresh_feed_providers();
@@ -4732,9 +4927,10 @@ impl Home {
         else {
             let reason = format!("{package} is not installed (no WINDOW_OVERLAY provider found)");
             if self.feed_last_error.as_deref() != Some(reason.as_str()) {
-                self.diag(format!("feed bind skipped: {reason}"));
+                self.record_feed_failure("not_installed", reason);
+            } else {
+                self.feed_last_failure_stage = Some("not_installed".to_string());
             }
-            self.feed_last_error = Some(reason);
             if user_initiated {
                 self.feed_hint = true;
             }
@@ -4744,7 +4940,10 @@ impl Home {
             Ok(()) => {
                 self.feed_bound_package = package;
                 self.feed_connected = false;
-                self.feed_last_error = None;
+                self.feed_bind_started_at = Some(Instant::now());
+                // Keep any previous failure stage until connect
+                // actually succeeds; clearing it here hid the
+                // stage that killed the last attempt.
                 self.diag(format!(
                     "feed bind {} (waiting for connect)",
                     provider.package
@@ -4753,11 +4952,18 @@ impl Home {
             }
             Err(e) => {
                 self.feed_connected = false;
+                self.feed_bind_started_at = None;
+                let stage = if e.contains("reattach") {
+                    "reattach"
+                } else {
+                    "bind"
+                };
                 let reason = format!("bind to {} failed: {e}", provider.package);
                 if self.feed_last_error.as_deref() != Some(reason.as_str()) {
-                    self.diag(format!("feed {reason}"));
+                    self.record_feed_failure(stage, reason);
+                } else {
+                    self.feed_last_failure_stage = Some(stage.to_string());
                 }
-                self.feed_last_error = Some(reason);
                 if user_initiated {
                     self.set_status(format!("Feed provider unavailable: {e}"));
                 }
@@ -4767,16 +4973,37 @@ impl Home {
     }
 
     /// Open the feed now, or queue the intent until the provider
-    /// connects. Shared by the swipe threshold and the Settings
-    /// "Open feed" fallback; failures are visible, never
-    /// dropped silently.
+    /// connects (swipe threshold). Failures degrade visibly:
+    /// hint panel offering the provider's own activity.
     fn request_feed_open(&mut self) {
-        if self.shell_prefs.feed_provider.is_none() {
+        self.request_feed_open_mode(false);
+    }
+
+    /// Settings "Open feed now": same panel path, but a panel
+    /// failure (bind/open/died/null-binding/connect timeout)
+    /// opens the provider's own activity directly instead of
+    /// leaving the tap dead.
+    fn request_feed_open_explicit(&mut self) {
+        self.request_feed_open_mode(true);
+    }
+
+    fn request_feed_open_mode(&mut self, explicit: bool) {
+        let Some(package) = self.shell_prefs.feed_provider.clone() else {
             self.set_status("Feed is off \u{2014} pick a provider in Settings \u{2192} Feed");
             return;
-        }
+        };
         if !self.ensure_feed_bound() {
-            return; // hint / status / last error already set
+            // Bind/not-installed failure already recorded with
+            // its stage; degrade instead of a dead tap/swipe.
+            let installed = self.feed_provider_installed(&package);
+            if explicit && installed {
+                self.open_feed_fallback_app();
+            } else if !installed {
+                self.feed_hint = true;
+            } else {
+                self.degrade_feed_failure(false, true);
+            }
+            return;
         }
         match feed_open_action(
             true,
@@ -4787,31 +5014,47 @@ impl Home {
                 Ok(()) => {
                     self.feed_open = true;
                     self.feed_pending_open = false;
+                    self.feed_pending_explicit = false;
                     self.diag("feed open".into());
                 }
                 Err(e) => {
-                    // Died between connect and open: queue and
-                    // rebind once instead of a dead swipe.
-                    let reason = format!("open failed: {e}; reconnecting");
-                    self.diag(format!("feed {reason}"));
-                    self.feed_last_error = Some(reason);
+                    let stage = if e.contains("reattach") {
+                        "reattach"
+                    } else {
+                        "open"
+                    };
+                    self.record_feed_failure(stage, format!("open failed: {e}"));
                     self.feed_connected = false;
                     self.feed_bound_package.clear();
-                    self.feed_pending_open = true;
-                    if self.ensure_feed_bound_quiet() {
-                        self.set_status(
-                            "Feed reconnecting\u{2026} will open when the provider is ready",
-                        );
+                    self.feed_bind_started_at = None;
+                    if explicit {
+                        // The user explicitly asked for the feed:
+                        // reach it via the provider activity now
+                        // rather than a reconnect loop.
+                        self.open_feed_fallback_app();
                     } else {
-                        self.feed_pending_open = false;
-                        if let Some(error) = self.feed_last_error.clone() {
-                            self.set_status(format!("Feed unavailable: {error}"));
+                        // Swipe: queue and rebind once instead of
+                        // a dead swipe; a second failure (event /
+                        // timeout) offers the fallback in the hint.
+                        self.feed_pending_open = true;
+                        self.feed_pending_explicit = false;
+                        if self.ensure_feed_bound_quiet() {
+                            self.set_status(
+                                "Feed reconnecting\u{2026} will open when the provider is ready",
+                            );
+                        } else {
+                            self.feed_pending_open = false;
+                            self.degrade_feed_failure(false, true);
                         }
                     }
                 }
             },
             FeedOpenAction::QueueUntilConnected => {
                 self.feed_pending_open = true;
+                self.feed_pending_explicit = explicit;
+                if self.feed_bind_started_at.is_none() {
+                    self.feed_bind_started_at = Some(Instant::now());
+                }
                 self.diag("feed open queued until provider connects".into());
                 self.set_status("Feed connecting\u{2026} will open when the provider is ready");
             }
@@ -4819,8 +5062,33 @@ impl Home {
         }
     }
 
+    /// Queued-open connect timeout, checked from poll_platform:
+    /// no connect within FEED_CONNECT_TIMEOUT degrades to the
+    /// fallback activity (explicit) or the hint offer (swipe),
+    /// with stage=connect_timeout in the status line.
+    fn check_feed_connect_timeout(&mut self) -> bool {
+        if !self.feed_pending_open || self.feed_connected {
+            return false;
+        }
+        if !feed_connect_timed_out(self.feed_bind_started_at.map(|at| at.elapsed())) {
+            return false;
+        }
+        let explicit = self.feed_pending_explicit;
+        self.feed_pending_open = false;
+        self.feed_pending_explicit = false;
+        self.feed_bound_package.clear();
+        self.feed_bind_started_at = None;
+        self.record_feed_failure(
+            "connect_timeout",
+            "provider did not connect in time".to_string(),
+        );
+        self.degrade_feed_failure(explicit, true);
+        true
+    }
+
     fn close_feed(&mut self) {
         self.feed_pending_open = false;
+        self.feed_pending_explicit = false;
         if self.feed_open {
             let _ = platform::feed_close();
             self.feed_open = false;
@@ -6080,6 +6348,9 @@ impl Home {
             }
         }
         let mut changed = self.drain_text();
+        if self.check_feed_connect_timeout() {
+            changed = true;
+        }
         // Refresh the feed provider list when Settings opens so
         // the Feed section never renders from the empty/stale
         // initial list ("rustyfeed \u{2014} not installed" while
@@ -6228,6 +6499,8 @@ impl Home {
                     if self.feed_open {
                         self.feed_connected = true;
                         self.feed_pending_open = false;
+                        self.feed_pending_explicit = false;
+                        self.feed_bind_started_at = None;
                     }
                     changed = true;
                 }
@@ -6250,17 +6523,23 @@ impl Home {
                         continue;
                     }
                     let reason = feed_failure_reason(kind, detail);
+                    let stage = feed_failure_stage(kind, detail);
+                    // Was the user waiting on / looking at the
+                    // panel? Then degrade to the fallback
+                    // activity (explicit) or its hint offer;
+                    // a background eager-bind death only
+                    // updates the status line + toast.
+                    let user_waiting = self.feed_pending_open || self.feed_open;
+                    let explicit = self.feed_pending_explicit;
                     self.feed_open = false;
                     self.feed_connected = false;
                     self.feed_bound_package.clear();
                     self.feed_pending_open = false;
-                    self.diag(format!(
-                        "feed provider unavailable: {reason}; home unaffected"
-                    ));
-                    self.feed_last_error = Some(reason.clone());
-                    self.set_status(format!(
-                        "Feed unavailable: {reason} \u{2014} swipe right or Settings \u{2192} Feed \u{2192} Open feed to retry"
-                    ));
+                    self.feed_pending_explicit = false;
+                    self.feed_bind_started_at = None;
+                    self.record_feed_failure(&stage, reason);
+                    self.diag("feed provider unavailable; home unaffected".to_string());
+                    self.degrade_feed_failure(explicit, user_waiting);
                     changed = true;
                 }
                 Some("feed_connected") => {
@@ -6273,21 +6552,31 @@ impl Home {
                     }
                     self.feed_connected = true;
                     self.feed_last_error = None;
+                    self.feed_last_failure_stage = None;
+                    self.feed_bind_started_at = None;
                     self.diag("feed provider connected".into());
                     if self.feed_pending_open {
                         self.feed_pending_open = false;
+                        let explicit = self.feed_pending_explicit;
+                        self.feed_pending_explicit = false;
                         match platform::feed_open() {
                             Ok(()) => {
                                 self.feed_open = true;
                                 self.diag("queued feed open fired on connect".into());
                             }
                             Err(e) => {
-                                let reason = format!("open after connect failed: {e}");
-                                self.diag(format!("feed {reason}"));
-                                self.feed_last_error = Some(reason.clone());
+                                let stage = if e.contains("reattach") {
+                                    "reattach"
+                                } else {
+                                    "open"
+                                };
+                                self.record_feed_failure(
+                                    stage,
+                                    format!("open after connect failed: {e}"),
+                                );
                                 self.feed_connected = false;
                                 self.feed_bound_package.clear();
-                                self.set_status(format!("Feed unavailable: {reason}"));
+                                self.degrade_feed_failure(explicit, true);
                             }
                         }
                     }
@@ -6321,12 +6610,15 @@ impl Home {
                         pending_reload = true;
                         pending_sweep = true;
                     }
-                    // Eagerly (re)bind the feed provider on
-                    // resume when selected and not connected
-                    // (died while away, just installed, first
-                    // resume after update). Explicit Off is
-                    // respected; quiet — no hint/toast.
-                    if self.shell_prefs.feed_provider.is_some() && !self.feed_connected {
+                    // On resume: re-attach the overlay if the
+                    // activity window token changed while away
+                    // (ensure_feed_bound_quiet re-attaches when
+                    // connected, rebinds when the bind died /
+                    // timed out, and binds eagerly when selected
+                    // and unbound). Explicit Off is respected;
+                    // quiet — failures land in the status line
+                    // with their stage, no hint/toast unprompted.
+                    if self.shell_prefs.feed_provider.is_some() {
                         self.ensure_feed_bound_quiet();
                     }
                     changed = true;
@@ -10963,7 +11255,7 @@ impl Home {
     /// Display only — never logged, persisted, or exported.
     fn diagnostics_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        lines.push("rustyhome 0.12.2 (versionCode 1202)".to_string());
+        lines.push("rustyhome 0.12.3 (versionCode 1203)".to_string());
         lines.push(format!(
             "Gestures: swipe up = {}, swipe down = {}, double-tap empty = {}, long-press empty = {}",
             self.gestures.swipe_up.label(),
@@ -11058,9 +11350,10 @@ impl Home {
             self.feed_connected,
             self.feed_pending_open,
             self.feed_last_error.as_deref(),
+            self.feed_last_failure_stage.as_deref(),
         ));
         lines.push(format!(
-            "Feed bridge (bound\\tattached\\tprogress\\tapi): {}",
+            "Feed bridge (bound\\tattached\\tprogress\\tapi\\tlastFailureStage\\ttokenAttached): {}",
             platform::feed_status()
         ));
         lines.push(format!(
@@ -11798,7 +12091,7 @@ impl Home {
                 .child(
                     self.label_node(
                         "settings-feed-note",
-                        "Swipe right on the first screen, or use Open feed below. The provider app owns the panel and any network; rustyhome stays offline. Default: rustyfeed (Reddit + Wykop).".into(),
+                        "Swipe right on the first screen, or use Open feed below. If the panel fails, Open feed opens the provider app instead and the status line names the failure stage. The provider app owns the panel and any network; rustyhome stays offline. Default: rustyfeed (Reddit + Wykop).".into(),
                     )
                     .text_xs()
                     .text_color(rgb(0xd0d0d0)),
@@ -11814,6 +12107,7 @@ impl Home {
                             self.feed_connected,
                             self.feed_pending_open,
                             self.feed_last_error.as_deref(),
+                            self.feed_last_failure_stage.as_deref(),
                         ),
                     )
                     .text_xs()
@@ -11837,7 +12131,7 @@ impl Home {
                             this.page = 0;
                             this.page_offset = 0.0;
                         }
-                        this.request_feed_open();
+                        this.request_feed_open_explicit();
                     },
                 ))
                 .child(self.menu_row_icon(
@@ -11857,6 +12151,7 @@ impl Home {
                         let _ = platform::feed_unbind();
                         this.reset_feed_binding_state();
                         this.feed_last_error = None;
+                        this.feed_last_failure_stage = None;
                         this.set_status("Feed off");
                     },
                 ))
@@ -14972,11 +15267,74 @@ impl Render for Home {
         // layer's own action (also announced via the bridge in
         // `set_status`), not underlying-body content.
         if self.feed_hint {
+            // Degraded panel path (0.12.3): name the failure and
+            // its stage, and offer the provider's own activity
+            // directly — not only the not-installed case.
+            let hint_package = self
+                .shell_prefs
+                .feed_provider
+                .clone()
+                .unwrap_or_else(|| platform::DEFAULT_FEED_PACKAGE.to_string());
+            let hint_installed = self.feed_provider_installed(&hint_package);
+            let hint_note = match (&self.feed_last_error, &self.feed_last_failure_stage) {
+                (Some(error), Some(stage)) if hint_installed => format!(
+                    "Feed panel unavailable: {error} (stage: {stage}). Open the {hint_package} app instead, retry the panel, or pick another provider in Settings \u{2192} Feed. rustyhome itself stays offline."
+                ),
+                _ => "rustyfeed (Reddit + Wykop) is not installed. Install it from your F-Droid repo, or pick another provider in Settings \u{2192} Feed. rustyhome itself stays offline.".to_string(),
+            };
+            let mut hint_row = div().flex().flex_row().flex_wrap().gap_2();
+            if hint_installed {
+                hint_row = hint_row.child(self.chip(
+                    "feed-hint-open-app",
+                    format!("Open {hint_package} app"),
+                    cx,
+                    |this, _cx| {
+                        this.open_feed_fallback_app();
+                    },
+                ));
+                hint_row = hint_row.child(self.chip(
+                    "feed-hint-retry",
+                    "Retry panel".into(),
+                    cx,
+                    |this, _cx| {
+                        this.feed_hint = false;
+                        this.request_feed_open();
+                    },
+                ));
+            }
+            hint_row = hint_row
+                .child(self.chip(
+                    "feed-hint-settings",
+                    "Feed settings".into(),
+                    cx,
+                    |this, _cx| {
+                        this.feed_hint = false;
+                        this.query = "feed".into();
+                        this.screen = Screen::Settings;
+                        this.refresh_feed_providers();
+                    },
+                ))
+                .child(
+                    self.chip("feed-hint-off", "Turn feed off".into(), cx, |this, _cx| {
+                        this.shell_prefs.feed_provider = None;
+                        this.save_shell_prefs();
+                        this.feed_hint = false;
+                        let _ = platform::feed_unbind();
+                        this.reset_feed_binding_state();
+                        this.feed_last_error = None;
+                        this.feed_last_failure_stage = None;
+                    }),
+                )
+                .child(
+                    self.chip("feed-hint-close", "Close".into(), cx, |this, _cx| {
+                        this.feed_hint = false;
+                    }),
+                );
             root = root.child(
                 div()
                     .id("feed-hint")
                     .role(gpui::Role::Dialog)
-                    .aria_label("Feed provider not installed")
+                    .aria_label("Feed unavailable")
                     .absolute()
                     .top(px(96.0))
                     .left(px(24.0))
@@ -14989,36 +15347,11 @@ impl Render for Home {
                     .gap_2()
                     .child(self.heading("feed-hint-title", "Feed".into(), 1).text_lg())
                     .child(
-                        self.label_node(
-                            "feed-hint-note",
-                            "rustyfeed (Reddit + Wykop) is not installed. Install it from your F-Droid repo, or pick another provider in Settings \u{2192} Feed. rustyhome itself stays offline.".into(),
-                        )
-                        .text_sm()
-                        .text_color(rgb(0xd0d0d0)),
+                        self.label_node("feed-hint-note", hint_note)
+                            .text_sm()
+                            .text_color(rgb(0xd0d0d0)),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .child(self.chip("feed-hint-settings", "Feed settings".into(), cx, |this, _cx| {
-                                this.feed_hint = false;
-                                this.query = "feed".into();
-                                this.screen = Screen::Settings;
-                                this.refresh_feed_providers();
-                            }))
-                            .child(self.chip("feed-hint-off", "Turn feed off".into(), cx, |this, _cx| {
-                                this.shell_prefs.feed_provider = None;
-                                this.save_shell_prefs();
-                                this.feed_hint = false;
-                                let _ = platform::feed_unbind();
-                                this.reset_feed_binding_state();
-                                this.feed_last_error = None;
-                            }))
-                            .child(self.chip("feed-hint-close", "Close".into(), cx, |this, _cx| {
-                                this.feed_hint = false;
-                            })),
-                    ),
+                    .child(hint_row),
             );
         }
         if !self.status.is_empty() && self.status_at.elapsed() < Duration::from_secs(4) {
@@ -16272,6 +16605,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         );
         assert!(line.contains("checking"), "{line}");
         assert!(!line.contains("not installed"), "{line}");
@@ -16284,8 +16618,10 @@ mod tests {
             false,
             false,
             None,
+            Some("not_installed"),
         );
         assert!(line.contains("not installed"), "{line}");
+        assert!(line.contains("last failure stage: not_installed"), "{line}");
         // Installed + bound + connected, with queued open + error.
         let providers = vec![feed_provider(platform::DEFAULT_FEED_PACKAGE)];
         let line = feed_status_line(
@@ -16296,10 +16632,12 @@ mod tests {
             true,
             true,
             Some("provider process died"),
+            Some("provider_died"),
         );
         assert!(line.contains("installed, selected and connected"), "{line}");
         assert!(line.contains("open queued"), "{line}");
         assert!(line.contains("last error: provider process died"), "{line}");
+        assert!(line.contains("last failure stage: provider_died"), "{line}");
         // Binding in flight and Off.
         let line = feed_status_line(
             Some(platform::DEFAULT_FEED_PACKAGE),
@@ -16309,9 +16647,12 @@ mod tests {
             false,
             false,
             None,
+            None,
         );
         assert!(line.contains("binding"), "{line}");
-        assert!(feed_status_line(None, true, &providers, "", false, false, None).contains("Off"));
+        assert!(
+            feed_status_line(None, true, &providers, "", false, false, None, None).contains("Off")
+        );
     }
 
     #[test]
@@ -16323,6 +16664,66 @@ mod tests {
         assert!(
             feed_failure_reason("feed_disconnected", Some("dev.rustyhome.feed"))
                 .contains("disconnected")
+        );
+        assert!(feed_failure_reason("feed_failed", Some("reattach")).contains("re-attach"));
+        assert!(
+            feed_failure_reason("feed_failed", Some("connect_timeout")).contains("did not connect")
+        );
+    }
+
+    #[test]
+    fn feed_failure_stages_are_named() {
+        assert_eq!(
+            feed_failure_stage("feed_failed", Some("null_binding")),
+            "null_binding"
+        );
+        assert_eq!(feed_failure_stage("feed_failed", Some("attach")), "attach");
+        assert_eq!(
+            feed_failure_stage("feed_died", Some("dev.rustyhome.feed")),
+            "provider_died"
+        );
+        assert_eq!(
+            feed_failure_stage("feed_disconnected", Some("dev.rustyhome.feed")),
+            "disconnected"
+        );
+        assert_eq!(feed_failure_stage("feed_failed", None), "provider_failed");
+    }
+
+    #[test]
+    fn feed_connect_timeout_bounds_the_wait() {
+        assert!(!feed_connect_timed_out(None));
+        assert!(!feed_connect_timed_out(Some(Duration::from_secs(1))));
+        assert!(feed_connect_timed_out(Some(FEED_CONNECT_TIMEOUT)));
+        assert!(feed_connect_timed_out(Some(Duration::from_secs(60))));
+    }
+
+    #[test]
+    fn feed_fallback_decision_degrades_visibly() {
+        // Explicit "Open feed now" waiting on a dead panel:
+        // open the provider's own activity.
+        assert_eq!(
+            feed_fallback_decision(true, true, true),
+            FeedFallback::OpenApp
+        );
+        // Swipe / open panel failure: offer it in the hint.
+        assert_eq!(
+            feed_fallback_decision(false, true, true),
+            FeedFallback::OfferHint
+        );
+        // Background eager-bind death: status only, no popup.
+        assert_eq!(
+            feed_fallback_decision(false, false, true),
+            FeedFallback::StatusOnly
+        );
+        // Never launch an app that is not installed; the hint
+        // explains install instead.
+        assert_eq!(
+            feed_fallback_decision(true, true, false),
+            FeedFallback::OfferHint
+        );
+        assert_eq!(
+            feed_fallback_decision(false, false, false),
+            FeedFallback::StatusOnly
         );
     }
 

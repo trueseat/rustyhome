@@ -2162,6 +2162,24 @@ mod android_impl {
         call_class_string_activity("dev.rustyhome.FeedOverlayBridge", jni::jni_str!("status"))
             .unwrap_or_default()
     }
+    /// Re-attach the overlay if the activity window token
+    /// changed / attach went stale (resume, open, bind-again).
+    pub fn feed_reattach() -> Result<(), String> {
+        status(call_class_string_activity(
+            "dev.rustyhome.FeedOverlayBridge",
+            jni::jni_str!("reattach"),
+        ))
+    }
+    /// Fallback: launch the provider's own activity
+    /// (rustyfeed: dev.rustyhome.feed/.MainActivity) when the
+    /// -1 panel path fails. No permission, no network.
+    pub fn feed_open_fallback(package: &str) -> Result<(), String> {
+        status(call_class_string_activity_str(
+            "dev.rustyhome.FeedOverlayBridge",
+            jni::jni_str!("openFallback"),
+            package,
+        ))
+    }
 
     pub fn safe_area() -> Insets {
         if let Some(platform) = jni_helpers::platform() {
@@ -2419,6 +2437,12 @@ mod stub {
     }
     pub fn feed_status() -> String {
         String::new()
+    }
+    pub fn feed_reattach() -> Result<(), String> {
+        Err("not Android".into())
+    }
+    pub fn feed_open_fallback(_package: &str) -> Result<(), String> {
+        Err("not Android".into())
     }
     pub fn encrypt_backup_payload(
         _plain: &[u8],
