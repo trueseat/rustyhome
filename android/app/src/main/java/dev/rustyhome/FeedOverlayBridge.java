@@ -75,6 +75,13 @@ public final class FeedOverlayBridge {
                     LauncherBridge.queueEvent("feed_progress " + progress);
                 }
                 @Override public void overlayStatusChanged(int status) {
+                    // Canonical semantics: bit 0 = overlay
+                    // attached/present, NOT panel open. The
+                    // shell derives open/closed from
+                    // overlayScrollChanged progress endpoints;
+                    // forwarding status verbatim keeps both
+                    // canonical and rustyfeed transition
+                    // reports (1=open, 0=closed) safe there.
                     LauncherBridge.queueEvent("feed_status " + status);
                 }
             };

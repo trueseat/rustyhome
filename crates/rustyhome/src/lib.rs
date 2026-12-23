@@ -2126,6 +2126,47 @@ fn feed_fallback_decision(
     }
 }
 
+/// Canonical `overlayStatusChanged` semantics: bit 0 means
+/// the overlay is attached/present — NOT that the panel is
+/// open. (rustyfeed historically sent 1=open / 0=closed
+/// transitions; treating status 1 as "open" poisoned the
+/// first swipe: feed_open stuck true, queued open cancelled,
+/// home gestures blocked under a closed panel.) Open/closed
+/// is derived from scroll progress endpoints and our own
+/// open/close calls, which is correct under both semantics:
+/// status 1 only marks presence, status 0 (detached, or
+/// rustyfeed's fully-closed) means not open either way, and
+/// neither touches a queued open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FeedStatusEffect {
+    Present,
+    Absent,
+}
+
+fn feed_status_effect(status: i32) -> FeedStatusEffect {
+    if status & 1 != 0 {
+        FeedStatusEffect::Present
+    } else {
+        FeedStatusEffect::Absent
+    }
+}
+
+/// Open/closed transition from `overlayScrollChanged`
+/// progress endpoints. Intermediate progress changes nothing
+/// (the panel owns input while animating). A progress-0
+/// report only closes after the panel was actually up
+/// (previous progress > 0.5), so the attach-time progress-0
+/// report cannot cancel an open that was just requested.
+fn feed_open_from_progress(previous: f32, progress: f32) -> Option<bool> {
+    if progress >= 0.99 {
+        Some(true)
+    } else if progress <= 0.01 && previous > 0.5 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// One accurate status line for Settings -> Feed and
 /// diagnostics: selected / installed / bound / connected, plus
 /// the last error when there is one. Never claims
@@ -3080,6 +3121,12 @@ pub struct Home {
     /// (explicit): panel failure then opens the provider's
     /// own activity directly instead of only offering it.
     feed_pending_explicit: bool,
+    /// Canonical overlayStatusChanged bit 0: overlay
+    /// attached/present. Never treated as "panel open".
+    feed_overlay_present: bool,
+    /// Last overlayScrollChanged progress, for endpoint
+    /// open/closed transitions (see feed_open_from_progress).
+    feed_last_progress: f32,
     /// Provider list already refreshed for this Settings visit
     /// (reset when leaving Settings).
     feed_settings_refreshed: bool,
@@ -3572,6 +3619,8 @@ impl Home {
             feed_last_failure_stage: None,
             feed_bind_started_at: None,
             feed_pending_explicit: false,
+            feed_overlay_present: false,
+            feed_last_progress: 0.0,
             feed_settings_refreshed: false,
             backup_pass_mode: None,
             passphrase_text: String::new(),
@@ -4781,6 +4830,8 @@ impl Home {
         self.feed_pending_open = false;
         self.feed_pending_explicit = false;
         self.feed_bind_started_at = None;
+        self.feed_overlay_present = false;
+        self.feed_last_progress = 0.0;
         self.feed_open = false;
     }
 
@@ -6494,13 +6545,24 @@ impl Home {
                     changed = true;
                 }
                 Some("feed_status") => {
-                    let status = parts.next().unwrap_or("0");
-                    self.feed_open = status == "1";
-                    if self.feed_open {
-                        self.feed_connected = true;
-                        self.feed_pending_open = false;
-                        self.feed_pending_explicit = false;
-                        self.feed_bind_started_at = None;
+                    // Canonical bit 0 = overlay attached/present,
+                    // NOT open (see feed_status_effect). Never
+                    // set feed_open or cancel a queued open here:
+                    // that poisoned the first swipe when a
+                    // provider reported attach status 1.
+                    let status: i32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    match feed_status_effect(status) {
+                        FeedStatusEffect::Present => {
+                            self.feed_overlay_present = true;
+                            self.diag(format!(
+                                "feed overlay present (status={status}); not treated as open"
+                            ));
+                        }
+                        FeedStatusEffect::Absent => {
+                            self.feed_overlay_present = false;
+                            self.feed_open = false;
+                            self.diag(format!("feed overlay absent/closed (status={status})"));
+                        }
                     }
                     changed = true;
                 }
@@ -6537,6 +6599,8 @@ impl Home {
                     self.feed_pending_open = false;
                     self.feed_pending_explicit = false;
                     self.feed_bind_started_at = None;
+                    self.feed_overlay_present = false;
+                    self.feed_last_progress = 0.0;
                     self.record_feed_failure(&stage, reason);
                     self.diag("feed provider unavailable; home unaffected".to_string());
                     self.degrade_feed_failure(explicit, user_waiting);
@@ -6582,7 +6646,31 @@ impl Home {
                     }
                     changed = true;
                 }
-                Some("feed_progress") => {}
+                Some("feed_progress") => {
+                    // Progress endpoints are the open/closed
+                    // authority (canonical scroll progress and
+                    // rustyfeed's transition reports agree here).
+                    if let Some(progress) = parts.next().and_then(|v| v.parse::<f32>().ok()) {
+                        if let Some(open) =
+                            feed_open_from_progress(self.feed_last_progress, progress)
+                        {
+                            self.feed_open = open;
+                            if open {
+                                self.feed_connected = true;
+                                self.feed_overlay_present = true;
+                                self.feed_pending_open = false;
+                                self.feed_pending_explicit = false;
+                                self.feed_bind_started_at = None;
+                            }
+                            self.diag(format!(
+                                "feed panel {} (progress={progress:.2})",
+                                if open { "open" } else { "closed" }
+                            ));
+                            changed = true;
+                        }
+                        self.feed_last_progress = progress;
+                    }
+                }
                 Some("trim") => {
                     self.mem_cache.clear_unpinned();
                 }
@@ -11355,6 +11443,10 @@ impl Home {
         lines.push(format!(
             "Feed bridge (bound\\tattached\\tprogress\\tapi\\tlastFailureStage\\ttokenAttached): {}",
             platform::feed_status()
+        ));
+        lines.push(format!(
+            "Feed panel: open {}, overlay present {} (status bit0, not open), last progress {:.2}",
+            self.feed_open, self.feed_overlay_present, self.feed_last_progress
         ));
         lines.push(format!(
             "Viewport {:.0}x{:.0}, insets top {:.0} bottom {:.0}, home role {}",
@@ -16725,6 +16817,31 @@ mod tests {
             feed_fallback_decision(false, false, false),
             FeedFallback::StatusOnly
         );
+    }
+
+    #[test]
+    fn feed_status_attach_is_not_open() {
+        // Canonical overlayStatusChanged(1) = attached/present.
+        // It must never be read as "panel open" (that poisoned
+        // the first swipe / cancelled queued opens).
+        assert_eq!(feed_status_effect(1), FeedStatusEffect::Present);
+        assert_eq!(feed_status_effect(3), FeedStatusEffect::Present);
+        assert_eq!(feed_status_effect(0), FeedStatusEffect::Absent);
+        assert_eq!(feed_status_effect(2), FeedStatusEffect::Absent);
+    }
+
+    #[test]
+    fn feed_open_comes_from_progress_endpoints() {
+        // Fully open endpoint opens; intermediate does nothing.
+        assert_eq!(feed_open_from_progress(0.0, 1.0), Some(true));
+        assert_eq!(feed_open_from_progress(0.0, 0.5), None);
+        assert_eq!(feed_open_from_progress(1.0, 0.5), None);
+        // Close transition only after the panel was up.
+        assert_eq!(feed_open_from_progress(1.0, 0.0), Some(false));
+        assert_eq!(feed_open_from_progress(0.8, 0.0), Some(false));
+        // Attach-time progress 0 (previous also 0) must not
+        // cancel a just-requested/queued open.
+        assert_eq!(feed_open_from_progress(0.0, 0.0), None);
     }
 
     #[test]

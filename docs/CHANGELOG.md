@@ -24,8 +24,12 @@ wording rules: [RELEASE-NOTES-TEMPLATE.md](RELEASE-NOTES-TEMPLATE.md).
   Settings and diagnostics status lines name the last failure
   stage (bind/connect/null_binding/attach/reattach/open/
   provider_died/disconnected/connect_timeout/not_installed/
-  fallback). Same three permissions, no INTERNET. Not
-  device-verified yet.
+  fallback). Canonical `overlayStatusChanged` bit 0
+  (overlay attached/present) is no longer misread as panel
+  open — open/closed comes from scroll-progress endpoints,
+  so an attach report cannot poison the first swipe or
+  cancel a queued open. Same three permissions, no
+  INTERNET. Not device-verified yet.
 
 ## [0.12.2] — 2026-12-22 (versionCode 1202)
 
